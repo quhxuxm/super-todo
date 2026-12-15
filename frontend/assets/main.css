@@ -248,6 +248,9 @@ button:focus-visible {
 }
 
 .sidebar-add {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     width: 26px;
     height: 26px;
     border-radius: 8px;
@@ -467,18 +470,54 @@ button:focus-visible {
 
 .progress-top {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
+    gap: 10px;
     margin-bottom: 10px;
 }
 
+.progress-scope {
+    position: relative;
+    flex: 0 1 auto;
+    min-width: 0;
+}
+
 .progress-label {
+    display: block;
+    max-width: 100%;
+    appearance: none;
+    border: 0;
+    padding: 3px 17px 3px 0;
+    background: transparent;
     font-size: 12px;
     letter-spacing: 0.04em;
+    color: rgba(244, 239, 230, 0.72);
+    text-overflow: ellipsis;
+    cursor: pointer;
+}
+
+.progress-label option {
+    background: var(--sidebar);
+    color: var(--sidebar-progress-option, #f4efe6);
+}
+
+.progress-label:focus-visible {
+    outline: 2px solid var(--coral);
+    outline-offset: 2px;
+    border-radius: 4px;
+}
+
+.progress-chevron {
+    position: absolute;
+    top: 50%;
+    right: 0;
     color: rgba(244, 239, 230, 0.55);
+    transform: translateY(-50%);
+    pointer-events: none;
 }
 
 .progress-percent {
+    flex: none;
     font-family: var(--font-display);
     font-size: 22px;
     font-weight: 600;
@@ -4046,6 +4085,9 @@ button:focus-visible {
     }
 
     .sidebar {
+        display: grid;
+        grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+        column-gap: 8px;
         flex: none;
         width: 100%;
         height: auto;
@@ -4054,6 +4096,15 @@ button:focus-visible {
         overflow: visible;
         border-radius: 0 0 22px 22px;
         box-shadow: 0 12px 28px rgba(20, 15, 10, 0.16);
+    }
+
+    .sidebar > .brand,
+    .sidebar > .sidebar-scroll {
+        grid-column: 1 / -1;
+    }
+
+    .sidebar > .theme-foot {
+        align-self: center;
     }
 
     .sidebar-glow {
@@ -4227,7 +4278,38 @@ button:focus-visible {
     }
 
     .progress-card {
-        display: none;
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr) auto;
+        align-items: center;
+        gap: 2px 8px;
+        margin-top: 6px;
+        padding: 3px 9px;
+        border-radius: 11px;
+    }
+
+    .progress-top {
+        display: contents;
+    }
+
+    .progress-scope {
+        grid-area: 1 / 1 / 2 / 3;
+        justify-self: start;
+    }
+
+    .progress-percent {
+        grid-area: 1 / 3;
+        font-size: 16px;
+    }
+
+    .progress-track {
+        grid-area: 2 / 2 / 3 / -1;
+        height: 4px;
+    }
+
+    .progress-note {
+        grid-area: 2 / 1;
+        margin: 0;
+        font-size: 10.5px;
     }
 
     .main {
@@ -5621,8 +5703,13 @@ button:focus-visible {
 }
 
 :root[data-theme]:not([data-theme="paper"]) .progress-card {
+    --sidebar-progress-option: var(--t-text);
     border-color: var(--t-border);
     background: var(--t-surface);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .progress-chevron {
+    color: var(--t-sidebar-muted);
 }
 
 :root[data-theme]:not([data-theme="paper"]) .progress-percent {

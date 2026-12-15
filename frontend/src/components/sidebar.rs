@@ -30,7 +30,11 @@ pub fn Sidebar(
     let (graph_todos, graph_dependencies) =
         project_graph_scope(&todos, &dependencies, graph_project);
     let graph = graph_stats(&graph_todos, &graph_dependencies);
-    let total = todos.len();
+    let progress_project = match active_view {
+        View::List(id) => Some(id),
+        View::Graph => Some(graph_project),
+        _ => None,
+    };
 
     let (sync_class, sync_label, sync_title) = if !sync_config.enabled {
         (
@@ -63,14 +67,6 @@ pub fn Sidebar(
             "打开同步设置并上传本地 SQLite".to_string(),
         )
     };
-    let done = counts.completed;
-    let open = total.saturating_sub(done);
-    let percent = if total == 0 {
-        0
-    } else {
-        ((done as f64 / total as f64) * 100.0).round() as u32
-    };
-
     let nav = [
         (View::All, "all", "全部任务", counts.all),
         (View::Today, "today", "今天", counts.today),
@@ -141,7 +137,7 @@ pub fn Sidebar(
                         }
                     }
 
-                    for list in lists {
+                    for list in &lists {
                         {
                             let list_id = list.id;
                             let name = list.name.clone();
@@ -189,23 +185,10 @@ pub fn Sidebar(
                 }
             }
 
-            div { class: "progress-card",
-                div { class: "progress-top",
-                    span { class: "progress-label", "整体进度" }
-                    span { class: "progress-percent", "{percent}%" }
-                }
-                div { class: "progress-track", aria_hidden: "true",
-                    div { class: "progress-fill", style: "width: {percent}%;" }
-                }
-                div { class: "progress-note",
-                    if total == 0 {
-                        "从第一件小事开始"
-                    } else if open == 0 {
-                        "全部完成，干得漂亮"
-                    } else {
-                        "已完成 {done} / {total} 项任务"
-                    }
-                }
+            ProgressCard {
+                lists,
+                todos,
+                default_project: progress_project,
             }
 
             button {
@@ -227,6 +210,65 @@ pub fn Sidebar(
                 span { class: "sync-foot-label", "{sync_label}" }
                 span { class: "sync-foot-icon", Icon { name: "cloud", size: 14 } }
             }
+        }
+    }
+}
+
+#[component]
+fn ProgressCard(lists: Vec<TodoList>, todos: Vec<Todo>, default_project: Option<i64>) -> Element {
+    let mut selected_project = use_signal(|| default_project);
+    use_effect(use_reactive!(|default_project| {
+        selected_project.set(default_project);
+    }));
+    let project = selected_project().filter(|id| lists.iter().any(|list| list.id == *id));
+    let (total, done) = todos
+        .iter()
+        .filter(|todo| project.is_none_or(|id| todo.list_id == id))
+        .fold((0, 0), |(total, done), todo| {
+            (total + 1, done + usize::from(todo.completed))
+        });
+    let percent = if total == 0 {
+        0
+    } else {
+        ((done as f64 / total as f64) * 100.0).round() as u32
+    };
+    let selected_value = project.map(|id| id.to_string()).unwrap_or_default();
+    let note = format!("已完成 {done} / {total} 项任务");
+
+    rsx! {
+        div { class: "progress-card",
+            div { class: "progress-top",
+                label { class: "progress-scope",
+                    select {
+                        class: "progress-label",
+                        aria_label: "选择进度范围",
+                        value: "{selected_value}",
+                        onchange: move |event| selected_project.set(event.value().parse().ok()),
+                        option { value: "", selected: project.is_none(), "整体进度" }
+                        for list in lists {
+                            option {
+                                key: "{list.id}",
+                                value: "{list.id}",
+                                selected: project == Some(list.id),
+                                "{list.name}"
+                            }
+                        }
+                    }
+                    span { class: "progress-chevron", aria_hidden: "true",
+                        Icon { name: "chevron-down", size: 13 }
+                    }
+                }
+                span { class: "progress-percent", aria_hidden: "true", "{percent}%" }
+            }
+            div {
+                class: "progress-track",
+                role: "progressbar",
+                aria_label: "任务完成进度",
+                aria_valuenow: "{percent}",
+                aria_valuetext: "{note}",
+                div { class: "progress-fill", style: "width: {percent}%;" }
+            }
+            div { class: "progress-note", "{note}" }
         }
     }
 }
