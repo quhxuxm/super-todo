@@ -165,7 +165,14 @@ fn App() -> Element {
         if !sync_config.peek().enabled {
             return;
         }
-        run_sync_worker(false, sync_config, sync_running, sync_dirty, toast);
+        run_sync_worker(
+            false,
+            sync_config,
+            sync_running,
+            sync_dirty,
+            toast,
+            snapshot,
+        );
     };
 
     let mut save_sync_settings = move |input: GithubSyncSettingsInput| {
@@ -187,7 +194,14 @@ fn App() -> Element {
                     sync_modal_open.set(false);
                     sync_modal_error.set(None);
                     if should_sync {
-                        run_sync_worker(true, sync_config, sync_running, sync_dirty, toast);
+                        run_sync_worker(
+                            true,
+                            sync_config,
+                            sync_running,
+                            sync_dirty,
+                            toast,
+                            snapshot,
+                        );
                     } else {
                         sync_dirty.set(false);
                     }
@@ -1103,6 +1117,7 @@ fn run_sync_worker(
     mut sync_running: Signal<bool>,
     mut sync_dirty: Signal<bool>,
     toast: Signal<Option<Toast>>,
+    mut snapshot: Signal<Option<AppSnapshot>>,
 ) {
     if sync_running() {
         sync_dirty.set(true);
@@ -1113,14 +1128,17 @@ fn run_sync_worker(
     spawn(async move {
         let mut report_toast = manual;
         loop {
-            match api::github_sync_now().await {
+            match api::github_sync_now(!report_toast).await {
                 Ok(result) => {
                     let mut view = sync_config();
                     view.last_sync_at = Some(result.synced_at);
                     view.last_sync_url = Some(result.url.clone());
                     view.last_sync_error = None;
                     sync_config.set(view);
-                    if report_toast {
+                    if let Some(restored) = result.restored_snapshot {
+                        snapshot.set(Some(restored));
+                        toast_now(toast, "已从 GitHub 恢复项目和任务", ToastTone::Success);
+                    } else if report_toast {
                         toast_now(toast, "已同步到 Git 仓库", ToastTone::Success);
                     }
                 }

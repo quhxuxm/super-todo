@@ -51,7 +51,7 @@ impl Default for GithubSyncConfigView {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GithubSyncResult {
     pub repository: String,
@@ -59,4 +59,6 @@ pub struct GithubSyncResult {
     pub synced_at: i64,
     pub size_bytes: u64,
     pub file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_snapshot: Option<crate::AppSnapshot>,
 }

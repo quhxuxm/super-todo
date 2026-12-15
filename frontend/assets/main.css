@@ -6208,12 +6208,121 @@ button:focus-visible {
 
 /* Dependency graph ------------------------------------------------------- */
 
+/* Critical paths use a separate color from selection and task status. */
+:root[data-theme]:not([data-theme="paper"]) {
+    --graph-critical: #6544bb;
+    --graph-critical-soft: #f0eafa;
+}
+
+:root[data-theme]:is([data-theme="github-dark"], [data-theme="vscode-dark"]) {
+    --graph-critical: #b59bf4;
+    --graph-critical-soft: rgba(181, 155, 244, 0.16);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .project-chip {
+    color: var(--t-text-soft);
+    background: var(--t-surface);
+    border-color: var(--t-border);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .project-chip:hover {
+    color: var(--t-text);
+    background: var(--t-surface-2);
+    border-color: var(--t-border-strong);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .project-chip.active {
+    color: var(--t-accent-hover);
+    background: var(--t-accent-soft);
+    border-color: var(--t-accent);
+    box-shadow: none;
+}
+
+:root[data-theme]:not([data-theme="paper"]) .project-chip-dot {
+    box-shadow: 0 0 0 2px var(--t-border-strong);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .project-chip.active .project-chip-dot {
+    box-shadow: 0 0 0 2px currentColor;
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-empty {
+    background: var(--t-surface);
+    border-color: var(--t-border-strong);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-empty-title {
+    color: var(--t-text);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-empty .empty-art::before {
+    background: radial-gradient(circle at 35% 28%, var(--t-accent-soft), var(--t-surface-2) 75%);
+    box-shadow: inset 0 0 0 1px var(--t-border);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-empty .empty-icon {
+    color: var(--t-accent-hover);
+    background: var(--t-surface);
+    box-shadow: var(--t-shadow), inset 0 0 0 1px var(--t-border);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-empty .empty-orbit {
+    border-color: var(--t-border);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-empty .spark-b {
+    background: var(--t-accent);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(
+    .graph-legend,
+    .legend-hint,
+    .graph-control,
+    .graph-zoom-value,
+    .graph-critical-toggle
+) {
+    color: var(--t-muted);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .legend-title {
+    color: var(--t-text-soft);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(.legend-line, .graph-edge, .graph-arrow) {
+    --graph-line: var(--t-success);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(.legend-line.blocking, .edge-blocking) {
+    --graph-line: var(--t-warning);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(.legend-line.critical, .graph-edge.critical, .graph-arrow.critical) {
+    --graph-line: var(--graph-critical);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(.legend-line.risk, .graph-edge.is-risk, .graph-arrow.is-risk) {
+    --graph-line: var(--t-danger);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .legend-line {
+    border-color: var(--graph-line);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-edge {
+    stroke: var(--graph-line);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-arrow {
+    fill: var(--graph-line);
+}
+
 :root[data-theme]:not([data-theme="paper"]) .graph-scroll {
     border-color: var(--t-border);
     background:
         radial-gradient(circle at 16% 8%, var(--t-accent-soft), transparent 42%),
         radial-gradient(var(--t-dot) 0.8px, transparent 0.9px) 0 0 / 20px 20px,
         var(--t-surface-2);
+    box-shadow: var(--t-shadow);
 }
 
 :root[data-theme]:not([data-theme="paper"]) .graph-node {
@@ -6223,12 +6332,12 @@ button:focus-visible {
 }
 
 :root[data-theme]:not([data-theme="paper"]) .graph-node.state-completed {
-    background: var(--t-success-soft);
+    background: linear-gradient(var(--t-success-soft), var(--t-success-soft)), var(--t-surface);
     border-color: var(--t-success);
 }
 
 :root[data-theme]:not([data-theme="paper"]) .graph-node.state-blocked {
-    background: var(--t-warning-soft);
+    background: linear-gradient(var(--t-warning-soft), var(--t-warning-soft)), var(--t-surface);
     border-color: var(--t-warning);
 }
 
@@ -6237,8 +6346,18 @@ button:focus-visible {
 }
 
 :root[data-theme]:not([data-theme="paper"]) .graph-node.at-risk {
-    background: var(--t-danger-soft);
+    background: linear-gradient(var(--t-danger-soft), var(--t-danger-soft)), var(--t-surface);
     border-color: var(--t-danger);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-node.critical {
+    border-color: var(--graph-critical);
+    box-shadow: 0 0 0 3px var(--graph-critical-soft), var(--t-shadow);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-node:is(.selected, .hovered) {
+    border-color: var(--t-accent);
+    box-shadow: 0 0 0 3px var(--t-accent-ring), var(--t-shadow);
 }
 
 :root[data-theme]:not([data-theme="paper"]) .node-title {
@@ -6258,6 +6377,45 @@ button:focus-visible {
 
 :root[data-theme]:not([data-theme="paper"]) .node-due {
     background: var(--t-surface-2);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(.state-ready .node-status, .node-due.due-today) {
+    color: var(--t-accent-hover);
+    background: var(--t-accent-soft);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(
+    .state-completed .node-state,
+    .state-completed .node-status,
+    .inspector-state.state-completed,
+    .relation-chip.done,
+    .isolated-chip.done .isolated-state
+) {
+    color: var(--t-success);
+    background: var(--t-success-soft);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(.state-completed .node-state, .isolated-chip.done .isolated-state) {
+    border-color: var(--t-success);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(
+    .state-blocked .node-state,
+    .state-blocked .node-status,
+    .inspector-state.state-blocked,
+    .relation-chip.blocked
+) {
+    color: var(--t-warning);
+    background: var(--t-warning-soft);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(.state-blocked .node-state, .inspector-state.state-blocked) {
+    border-color: var(--t-warning);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(.node-risk-flag, .node-due.due-overdue, .critical-risk-count, .inspector-risk-tag) {
+    color: var(--t-danger);
+    background: var(--t-danger-soft);
 }
 
 :root[data-theme]:not([data-theme="paper"]) .graph-controls {
@@ -6289,9 +6447,45 @@ button:focus-visible {
     color: var(--t-muted);
 }
 
+:root[data-theme]:not([data-theme="paper"]) :is(.graph-critical-toggle.active, .critical-panel-icon, .critical-index) {
+    color: var(--graph-critical);
+    background: var(--graph-critical-soft);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .critical-arrow {
+    color: var(--graph-critical);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .critical-chip {
+    color: var(--t-text-soft);
+    background: var(--t-surface);
+    border-color: var(--t-border);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .critical-chip:hover {
+    border-color: var(--graph-critical);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .critical-chip.at-risk {
+    color: var(--t-danger);
+    border-color: var(--t-danger);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .critical-chip.at-risk .critical-index {
+    color: var(--t-danger);
+    background: var(--t-danger-soft);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-inspector {
+    background: var(--t-surface);
+    border-color: var(--t-border);
+    box-shadow: var(--t-shadow);
+}
+
 :root[data-theme]:not([data-theme="paper"]) .graph-inspector-hint {
     background: var(--t-surface);
     border-color: var(--t-border);
+    box-shadow: none;
 }
 
 :root[data-theme]:not([data-theme="paper"]) .graph-inspector-hint p {
@@ -6316,6 +6510,10 @@ button:focus-visible {
 
 :root[data-theme]:not([data-theme="paper"]) .inspector-title {
     color: var(--t-text);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .inspector-relations {
+    border-color: var(--t-border-strong);
 }
 
 :root[data-theme]:not([data-theme="paper"]) .inspector-summary,
@@ -6343,6 +6541,25 @@ button:focus-visible {
 :root[data-theme]:not([data-theme="paper"]) .inspector-risk.at-risk {
     color: var(--t-danger);
     background: var(--t-danger-soft);
+}
+
+
+:root[data-theme]:not([data-theme="paper"]) :is(
+    .inspector-risk-note,
+    .relation-divider,
+    .isolated-chip.done .isolated-title,
+    .isolated-chip .icon
+) {
+    color: var(--t-muted);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .relation-chip-project {
+    color: var(--t-muted);
+    background: var(--t-surface-3);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .isolated-state {
+    border-color: var(--t-border-strong);
 }
 
 /* Sync and appearance dialogs ------------------------------------------- */

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use base64::Engine as _;
-use reqwest::header::{ACCEPT, AUTHORIZATION};
+use reqwest::header::ACCEPT;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use super_todo_core::{GithubSyncConfigView, GithubSyncSettingsInput};
@@ -39,6 +39,8 @@ struct StoredConfig {
     last_sync_url: Option<String>,
     #[serde(default)]
     last_sync_error: Option<String>,
+    #[serde(default)]
+    last_sync_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +52,8 @@ pub struct SyncTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UploadOutcome {
+pub struct SyncOutcome {
+    pub sha: String,
     pub repository: String,
     pub url: String,
     pub file_name: String,
@@ -146,6 +149,7 @@ impl GithubSyncStore {
         self.config.path = path;
         if changed {
             self.config.last_sync_at = None;
+            self.config.last_sync_sha = None;
             self.config.last_sync_url = None;
             self.config.last_sync_error = None;
         }
@@ -192,13 +196,28 @@ impl GithubSyncStore {
 
     pub fn record_sync_success(
         &mut self,
-        outcome: &UploadOutcome,
+        outcome: &SyncOutcome,
         synced_at: i64,
     ) -> Result<(), String> {
+        self.config.last_sync_sha = Some(outcome.sha.clone());
         self.config.last_sync_at = Some(synced_at);
         self.config.last_sync_url = Some(outcome.url.clone());
         self.config.last_sync_error = None;
         self.persist()
+    }
+
+    pub fn check_upload(&self, remote: Option<&str>) -> Result<(), String> {
+        if let Some(expected) = self.config.last_sync_sha.as_deref() {
+            if remote != Some(expected) {
+                return Err("GitHub 备份自上次同步后已更改，已保留本地数据和远端备份".to_string());
+            }
+        } else if remote.is_some() && self.config.last_sync_at.is_none() {
+            return Err(
+                "GitHub 已有备份，本机也有数据。可在新安装的应用中恢复，或改用其他路径备份本机数据"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     /// Best-effort persistence of the latest error so the UI can display it
@@ -337,9 +356,10 @@ struct GithubErrorBody {
 }
 
 #[derive(Deserialize)]
-struct RepositoryContentResponse {
-    #[serde(default)]
-    sha: String,
+pub struct RepositoryContentResponse {
+    pub sha: String,
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -350,6 +370,7 @@ struct RepositoryWriteResponse {
 
 #[derive(Deserialize)]
 struct RepositoryContentUrl {
+    sha: String,
     #[serde(default)]
     html_url: String,
 }
@@ -371,45 +392,45 @@ fn repository_payload<'a>(
     }
 }
 
-/// Uploads a raw SQLite snapshot to the configured repository file.
-pub async fn upload_snapshot(
-    target: &SyncTarget,
-    database: &[u8],
-) -> Result<UploadOutcome, String> {
-    let encoded = encode_backup(database);
-    let client = reqwest::Client::builder()
+pub fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
         .user_agent(format!("SuperTodo/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(45))
         .build()
-        .map_err(|error| format!("无法初始化网络客户端：{error}"))?;
-    upload_repository(
-        &client,
-        &target.token,
-        &target.repository,
-        &target.branch,
-        &target.path,
-        &encoded,
-    )
-    .await
+        .map_err(|error| format!("无法初始化网络客户端：{error}"))
 }
 
-async fn upload_repository(
-    client: &reqwest::Client,
-    token: &str,
-    repository: &str,
-    branch: &str,
-    path: &str,
-    encoded: &str,
-) -> Result<UploadOutcome, String> {
-    let auth = format!("Bearer {token}");
-    let contents_url = format!("{API_BASE}/repos/{repository}/contents/{path}");
+impl SyncTarget {
+    fn contents_url(&self) -> String {
+        format!(
+            "{API_BASE}/repos/{}/contents/{}",
+            self.repository, self.path
+        )
+    }
 
+    fn outcome(&self, sha: String) -> SyncOutcome {
+        SyncOutcome {
+            repository: self.repository.clone(),
+            url: format!(
+                "https://github.com/{}/blob/{}/{}",
+                self.repository, self.branch, self.path
+            ),
+            file_name: self.path.clone(),
+            sha,
+        }
+    }
+}
+
+pub async fn remote_sha(
+    client: &reqwest::Client,
+    target: &SyncTarget,
+) -> Result<Option<String>, String> {
     let existing = client
-        .get(&contents_url)
-        .query(&[("ref", branch)])
-        .header(AUTHORIZATION, &auth)
-        .header(ACCEPT, "application/vnd.github+json")
+        .get(target.contents_url())
+        .query(&[("ref", &target.branch)])
+        .bearer_auth(&target.token)
+        .header(ACCEPT, "application/vnd.github.object+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .await
@@ -419,20 +440,79 @@ async fn upload_repository(
         .text()
         .await
         .map_err(|error| format!("读取 GitHub 响应失败：{error}"))?;
-    let sha = if status == StatusCode::NOT_FOUND {
-        None
-    } else if status.is_success() {
-        let parsed: RepositoryContentResponse = serde_json::from_str(&body)
-            .map_err(|error| format!("无法解析仓库文件信息：{error}"))?;
-        (!parsed.sha.trim().is_empty()).then_some(parsed.sha)
-    } else {
+    if status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
         return Err(describe_github_error(status, &body));
-    };
+    }
+    let parsed: RepositoryContentResponse =
+        serde_json::from_str(&body).map_err(|error| format!("无法解析仓库文件信息：{error}"))?;
+    if parsed.kind != "file"
+        || parsed.sha.len() != 40
+        || !parsed.sha.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err("GitHub 备份路径必须指向文件".to_string());
+    }
+    Ok(Some(parsed.sha))
+}
 
-    let payload = repository_payload(encoded, branch, sha.as_deref());
+pub async fn download_snapshot(
+    client: &reqwest::Client,
+    target: &SyncTarget,
+    sha: String,
+) -> Result<(SyncOutcome, Vec<u8>), String> {
     let response = client
-        .put(&contents_url)
-        .header(AUTHORIZATION, &auth)
+        .get(format!(
+            "{API_BASE}/repos/{}/git/blobs/{sha}",
+            target.repository
+        ))
+        .bearer_auth(&target.token)
+        .header(ACCEPT, "application/vnd.github.raw+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|error| network_error(&error))?;
+    let status = response.status();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|error| network_error(&error))?;
+    if !status.is_success() {
+        return Err(describe_github_error(
+            status,
+            &String::from_utf8_lossy(&body),
+        ));
+    }
+    let bytes = decode_backup(&body)?;
+    Ok((target.outcome(sha), bytes))
+}
+
+fn decode_backup(body: &[u8]) -> Result<Vec<u8>, String> {
+    if body.starts_with(b"SQLite format 3\0") {
+        return Ok(body.to_vec());
+    }
+    let encoded: Vec<_> = body
+        .iter()
+        .copied()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| "GitHub 备份的 Base64 格式无效".to_string())
+}
+
+pub async fn upload_snapshot(
+    client: &reqwest::Client,
+    target: &SyncTarget,
+    database: &[u8],
+    sha: Option<&str>,
+) -> Result<SyncOutcome, String> {
+    let encoded = encode_backup(database);
+    let payload = repository_payload(&encoded, &target.branch, sha);
+    let response = client
+        .put(target.contents_url())
+        .bearer_auth(&target.token)
         .header(ACCEPT, "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .json(&payload)
@@ -448,17 +528,15 @@ async fn upload_repository(
         return Err(describe_github_error(status, &body));
     }
 
-    let parsed = serde_json::from_str::<RepositoryWriteResponse>(&body).ok();
-    let url = parsed
+    let content = serde_json::from_str::<RepositoryWriteResponse>(&body)
+        .ok()
         .and_then(|value| value.content)
-        .map(|content| content.html_url)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| format!("https://github.com/{repository}/blob/{branch}/{path}"));
-    Ok(UploadOutcome {
-        repository: repository.to_string(),
-        url,
-        file_name: path.to_string(),
-    })
+        .ok_or_else(|| "GitHub 未返回上传后的文件信息".to_string())?;
+    let mut outcome = target.outcome(content.sha);
+    if !content.html_url.trim().is_empty() {
+        outcome.url = content.html_url;
+    }
+    Ok(outcome)
 }
 
 fn network_error(error: &reqwest::Error) -> String {
@@ -674,7 +752,10 @@ mod tests {
             .save_settings(settings(true, "ghp_token", "acme/repo"))
             .unwrap();
 
-        let outcome = UploadOutcome {
+        assert!(store.check_upload(None).is_ok());
+        assert!(store.check_upload(Some("existing-sha")).is_err());
+        let outcome = SyncOutcome {
+            sha: "test-sha".into(),
             repository: "acme/repo".into(),
             url: "https://github.com/acme/repo/blob/main/super-todo.db.b64".into(),
             file_name: BACKUP_FILE_NAME.into(),
@@ -692,6 +773,9 @@ mod tests {
 
         store.record_sync_failure("网络不可用");
         let reloaded = GithubSyncStore::load(path.clone()).unwrap();
+        assert!(reloaded.check_upload(Some(&outcome.sha)).is_ok());
+        assert!(reloaded.check_upload(Some("new-sha")).is_err());
+        assert!(reloaded.check_upload(None).is_err());
         let view = reloaded.view();
         assert_eq!(view.last_sync_error.as_deref(), Some("网络不可用"));
         assert!(view.token_configured);
@@ -705,6 +789,15 @@ mod tests {
         assert_eq!(view.last_sync_error, None);
         assert_eq!(view.last_sync_at, Some(1_800_000_100_000));
         cleanup(&path);
+    }
+
+    #[test]
+    fn downloads_original_base64_backups_and_binary_sqlite() {
+        let bytes = b"SQLite format 3\0demo";
+        let encoded = format!("  {}\n", encode_backup(bytes));
+        assert_eq!(decode_backup(encoded.as_bytes()).unwrap(), bytes);
+        assert_eq!(decode_backup(bytes).unwrap(), bytes);
+        assert!(decode_backup(b"broken!").is_err());
     }
 
     #[test]

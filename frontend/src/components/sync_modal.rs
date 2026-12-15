@@ -47,7 +47,7 @@ pub fn SyncSettingsModal(
         (
             "running",
             "cloud",
-            "正在上传本地 SQLite…".to_string(),
+            "正在同步数据库…".to_string(),
             "请保持应用开启，完成后会自动更新同步状态。".to_string(),
         )
     } else if let Some(message) = last_sync_error.clone() {
@@ -58,14 +58,14 @@ pub fn SyncSettingsModal(
             "ok",
             "check",
             format!("上次同步：{when}"),
-            format!("本地 SQLite 已备份到 {}/{}。", saved_repository, saved_path),
+            format!("同步文件位于 {}/{}。", saved_repository, saved_path),
         )
     } else if saved_enabled {
         (
             "idle",
             "cloud",
-            "已启用，尚未上传".to_string(),
-            "点击「保存并同步」立即上传本地 SQLite。".to_string(),
+            "已启用，尚未同步".to_string(),
+            "点击「保存并同步」。新安装的应用会优先恢复已有备份。".to_string(),
         )
     } else {
         (

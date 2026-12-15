@@ -10,6 +10,12 @@ use super_todo_core::{
     INBOX_LIST_ID,
 };
 
+const DEFAULT_LISTS: [(i64, &str, &str, i64); 3] = [
+    (INBOX_LIST_ID, "默认项目", "#E8663D", 0),
+    (2, "工作", "#5B7CFA", 1),
+    (3, "生活", "#3F9B72", 2),
+];
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS lists (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -145,11 +151,7 @@ impl Database {
 
         let now = now_ms();
         let tx = self.conn.transaction().map_err(db_error)?;
-        for (id, name, color, position) in [
-            (INBOX_LIST_ID, "默认项目", "#E8663D", 0),
-            (2, "工作", "#5B7CFA", 1),
-            (3, "生活", "#3F9B72", 2),
-        ] {
+        for (id, name, color, position) in DEFAULT_LISTS {
             tx.execute(
                 "INSERT INTO lists (id, name, color, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![id, name, color, position, now],
@@ -214,6 +216,109 @@ impl Database {
         self.conn
             .execute_batch(&format!("VACUUM INTO '{path}'"))
             .map_err(db_error)
+    }
+
+    /// Returns a change counter only when the database still contains the
+    /// original seed data and has never allocated a task or custom project ID.
+    pub fn restore_checkpoint(&self) -> Result<Option<u64>, String> {
+        let used: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM todos)
+                 OR EXISTS(SELECT 1 FROM sqlite_sequence
+                           WHERE (name = 'todos' AND seq > 0) OR (name = 'lists' AND seq > 3))",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if used {
+            return Ok(None);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, color, position FROM lists ORDER BY id")
+            .map_err(db_error)?;
+        let lists = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)?;
+        let defaults = lists
+            .iter()
+            .map(|(id, name, color, position)| (*id, name.as_str(), color.as_str(), *position))
+            .eq(DEFAULT_LISTS);
+        Ok(defaults.then(|| self.conn.total_changes()))
+    }
+
+    pub fn restore_snapshot(
+        &mut self,
+        directory: &Path,
+        bytes: &[u8],
+        checkpoint: u64,
+    ) -> Result<AppSnapshot, String> {
+        if self.restore_checkpoint()? != Some(checkpoint) {
+            return Err("下载期间本地数据已更改，已取消恢复".to_string());
+        }
+        if !bytes.starts_with(b"SQLite format 3\0") {
+            return Err("GitHub 备份不是有效的 SQLite 数据库".to_string());
+        }
+        let staging =
+            tempfile::tempdir_in(directory).map_err(|e| format!("无法创建恢复目录：{e}"))?;
+        let path = staging.path().join("backup.db");
+        std::fs::write(&path, bytes).map_err(|e| format!("无法写入恢复文件：{e}"))?;
+        let conn = Connection::open(&path).map_err(db_error)?;
+        conn.execute_batch("PRAGMA trusted_schema = OFF;")
+            .map_err(db_error)?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(db_error)?;
+        if version > 3 {
+            return Err("备份来自更新版本的 Super Todo，请先升级应用".to_string());
+        }
+        let tables: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('lists', 'todos')",
+            [],
+            |row| row.get(0),
+        ).map_err(db_error)?;
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .map_err(db_error)?;
+        let unsupported_objects: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type IN ('trigger', 'view'))",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if tables != 2 || integrity != "ok" || unsupported_objects {
+            return Err("GitHub 备份损坏或不是 Super Todo 数据库".to_string());
+        }
+        let source = Self::from_connection(conn)?;
+        if source
+            .conn
+            .prepare("PRAGMA foreign_key_check")
+            .map_err(db_error)?
+            .exists([])
+            .map_err(db_error)?
+        {
+            return Err("GitHub 备份包含无效的项目或任务依赖".to_string());
+        }
+        let snapshot = source.snapshot()?;
+        self.conn
+            .restore(
+                rusqlite::MAIN_DB,
+                &path,
+                None::<fn(rusqlite::backup::Progress)>,
+            )
+            .map_err(db_error)?;
+        Ok(snapshot)
     }
 
     // ----------------------------------------------------------------- todos
@@ -804,6 +909,60 @@ mod tests {
             list_id: todo.list_id,
             depends_on_ids: Some(depends_on),
         })
+    }
+
+    #[test]
+    fn github_backup_restores_into_fresh_database_and_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.db");
+        let mut source = Database::open_in_memory().unwrap();
+        let prerequisite = create_task(&mut source, "已完成的前置");
+        let dependent = create_task(&mut source, "待办后续任务");
+        set_dependencies(&mut source, dependent, vec![prerequisite]).unwrap();
+        let expected = source.toggle_todo(prerequisite).unwrap().snapshot;
+        let exported = dir.path().join("exported.db");
+        source.export_snapshot(&exported).unwrap();
+        let bytes = std::fs::read(exported).unwrap();
+
+        let mut local = Database::open(&path).unwrap();
+        let checkpoint = local.restore_checkpoint().unwrap().unwrap();
+        assert!(local
+            .restore_snapshot(dir.path(), b"broken backup", checkpoint)
+            .is_err());
+        assert_eq!(local.restore_checkpoint().unwrap(), Some(checkpoint));
+        let restored = local
+            .restore_snapshot(dir.path(), &bytes, checkpoint)
+            .unwrap();
+        assert_eq!(restored.lists, expected.lists);
+        assert_eq!(restored.todos, expected.todos);
+        assert_eq!(restored.dependencies, expected.dependencies);
+        drop(local);
+
+        let mut local = Database::open(&path).unwrap();
+        assert_eq!(local.snapshot().unwrap().todos, expected.todos);
+        assert!(local
+            .toggle_todo(dependent)
+            .unwrap()
+            .snapshot
+            .todos
+            .iter()
+            .any(|todo| todo.id == dependent && todo.completed));
+        assert!(local.restore_checkpoint().unwrap().is_none());
+    }
+
+    #[test]
+    fn restore_will_not_overwrite_edits_made_during_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut local = Database::open_in_memory().unwrap();
+        let checkpoint = local.restore_checkpoint().unwrap().unwrap();
+        let todo = create_task(&mut local, "下载期间新增");
+        let error = local
+            .restore_snapshot(dir.path(), &[], checkpoint)
+            .unwrap_err();
+        assert!(error.contains("本地数据已更改"));
+        assert_eq!(local.snapshot().unwrap().todos[0].id, todo);
+        local.delete_todo(todo).unwrap();
+        assert!(local.restore_checkpoint().unwrap().is_none());
     }
 
     /// Dependency pairs sorted by `(todo_id, depends_on_id)` for stable assertions.

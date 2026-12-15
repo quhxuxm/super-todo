@@ -45,7 +45,7 @@ pub fn Sidebar(
     } else if sync_running {
         (
             "sync-running",
-            "正在同步到 GitHub…".to_string(),
+            "正在与 GitHub 同步…".to_string(),
             "正在上传本地 SQLite 备份".to_string(),
         )
     } else if let Some(message) = sync_config.last_sync_error.clone() {
@@ -63,8 +63,8 @@ pub fn Sidebar(
     } else {
         (
             "sync-idle",
-            "GitHub 同步已开启 · 待上传".to_string(),
-            "打开同步设置并上传本地 SQLite".to_string(),
+            "GitHub 同步已开启 · 待同步".to_string(),
+            "打开同步设置并开始同步".to_string(),
         )
     };
     let nav = [

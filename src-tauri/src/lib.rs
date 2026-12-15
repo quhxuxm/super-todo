@@ -156,21 +156,44 @@ fn github_sync_save_settings(
     state: State<'_, AppState>,
     input: GithubSyncSettingsInput,
 ) -> Result<GithubSyncConfigView, String> {
+    let _gate = state
+        .sync_gate
+        .try_lock()
+        .map_err(|_| "正在同步中，请稍候再保存".to_string())?;
     with_sync(&state, |sync| sync.save_settings(input))
 }
 
-/// Uploads a fresh SQLite snapshot to a Git repository file. The whole command
-/// is async so the network round-trip never blocks the desktop window.
+/// Restores an existing backup on a fresh install or uploads local changes.
 #[tauri::command]
-async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult, String> {
+async fn github_sync_now(
+    state: State<'_, AppState>,
+    automatic: Option<bool>,
+) -> Result<GithubSyncResult, String> {
     let _gate = state.sync_gate.lock().await;
     let target = with_sync(&state, |sync| sync.sync_target())?;
-    let bytes = snapshot_for_sync(&state)?;
-    let size_bytes = bytes.len() as u64;
-    let upload = github::upload_snapshot(&target, &bytes).await;
+    let transfer = async {
+        let checkpoint = with_db(&state, |db| db.restore_checkpoint())?;
+        let client = github::client()?;
+        let remote = github::remote_sha(&client, &target).await?;
+        if let (Some(checkpoint), Some(sha)) = (checkpoint, remote.as_ref()) {
+            if automatic.unwrap_or(false) {
+                return Err("GitHub 上已有备份，请打开同步设置并点击「保存并同步」恢复".to_string());
+            }
+            let (outcome, bytes) = github::download_snapshot(&client, &target, sha.clone()).await?;
+            let restored = with_db(&state, |db| {
+                db.restore_snapshot(&state.data_dir, &bytes, checkpoint)
+            })?;
+            return Ok((outcome, bytes.len() as u64, Some(restored)));
+        }
+        with_sync(&state, |sync| sync.check_upload(remote.as_deref()))?;
+        let bytes = snapshot_for_sync(&state)?;
+        let outcome = github::upload_snapshot(&client, &target, &bytes, remote.as_deref()).await?;
+        Ok((outcome, bytes.len() as u64, None))
+    }
+    .await;
 
-    match upload {
-        Ok(outcome) => {
+    match transfer {
+        Ok((outcome, size_bytes, restored_snapshot)) => {
             let synced_at = now_ms();
             let _ = with_sync(&state, |sync| sync.record_sync_success(&outcome, synced_at));
             Ok(GithubSyncResult {
@@ -179,6 +202,7 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
                 synced_at,
                 size_bytes,
                 file_name: outcome.file_name,
+                restored_snapshot,
             })
         }
         Err(message) => {
