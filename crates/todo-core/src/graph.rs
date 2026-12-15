@@ -1,0 +1,756 @@
+//! Task dependency graph rules and layout.
+//!
+//! An edge `todo_id -> depends_on_id` means "`todo_id` depends on
+//! `depends_on_id`", so `depends_on_id` has to be completed first. Dependencies
+//! must form a DAG (no self loops, no cycles) and completed tasks may only
+//! depend on completed tasks.
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
+
+use crate::Todo;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoDependency {
+    pub todo_id: i64,
+    pub depends_on_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphStats {
+    /// Tasks that participate in at least one dependency edge.
+    pub involved_tasks: usize,
+    pub edge_count: usize,
+}
+
+/// Tasks belonging to one project together with the dependency edges that stay
+/// inside it. Every project gets an independent view of the graph; edges that
+/// cross project boundaries are excluded here.
+pub fn project_graph_scope(
+    todos: &[Todo],
+    dependencies: &[TodoDependency],
+    list_id: i64,
+) -> (Vec<Todo>, Vec<TodoDependency>) {
+    let scoped: Vec<Todo> = todos
+        .iter()
+        .filter(|todo| todo.list_id == list_id)
+        .cloned()
+        .collect();
+    let ids: HashSet<i64> = scoped.iter().map(|todo| todo.id).collect();
+    let edges: Vec<TodoDependency> = dependencies
+        .iter()
+        .filter(|edge| ids.contains(&edge.todo_id) && ids.contains(&edge.depends_on_id))
+        .cloned()
+        .collect();
+    (scoped, edges)
+}
+
+/// Direct prerequisites of `todo_id`, sorted and deduplicated.
+pub fn direct_dependencies(todo_id: i64, dependencies: &[TodoDependency]) -> Vec<i64> {
+    let mut ids: Vec<i64> = dependencies
+        .iter()
+        .filter(|edge| edge.todo_id == todo_id && edge.todo_id != edge.depends_on_id)
+        .map(|edge| edge.depends_on_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Tasks that directly depend on `todo_id`, sorted and deduplicated.
+pub fn direct_dependents(todo_id: i64, dependencies: &[TodoDependency]) -> Vec<i64> {
+    let mut ids: Vec<i64> = dependencies
+        .iter()
+        .filter(|edge| edge.depends_on_id == todo_id && edge.todo_id != edge.depends_on_id)
+        .map(|edge| edge.todo_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn prerequisites_map(dependencies: &[TodoDependency]) -> HashMap<i64, Vec<i64>> {
+    let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
+    for edge in dependencies {
+        if edge.todo_id == edge.depends_on_id {
+            continue;
+        }
+        map.entry(edge.todo_id)
+            .or_default()
+            .push(edge.depends_on_id);
+    }
+    map
+}
+
+fn reachable(start: i64, target: i64, adjacency: &HashMap<i64, Vec<i64>>) -> bool {
+    let mut stack = vec![start];
+    let mut seen = HashSet::new();
+    while let Some(node) = stack.pop() {
+        if node == target {
+            return true;
+        }
+        if !seen.insert(node) {
+            continue;
+        }
+        if let Some(next) = adjacency.get(&node) {
+            stack.extend(next.iter().copied());
+        }
+    }
+    false
+}
+
+/// True when making `todo_id` depend on `candidate` would introduce a cycle.
+pub fn would_create_cycle(todo_id: i64, candidate: i64, dependencies: &[TodoDependency]) -> bool {
+    if todo_id == candidate {
+        return true;
+    }
+    let adjacency = prerequisites_map(dependencies);
+    reachable(candidate, todo_id, &adjacency)
+}
+
+/// Validate a proposed new prerequisite set for `todo_id`, returning a sorted,
+/// deduplicated list. Existing outgoing edges of `todo_id` are ignored for the
+/// cycle check because the whole set is replaced atomically.
+pub fn validate_dependency_ids(
+    todo_id: i64,
+    proposed: &[i64],
+    existing: &[TodoDependency],
+    todo_ids: &BTreeSet<i64>,
+) -> Result<Vec<i64>, String> {
+    let mut ids = proposed.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+
+    let existing_without_self: Vec<TodoDependency> = existing
+        .iter()
+        .filter(|edge| edge.todo_id != todo_id)
+        .cloned()
+        .collect();
+
+    for id in &ids {
+        if *id == todo_id {
+            return Err("任务不能依赖自己".to_string());
+        }
+        if !todo_ids.contains(id) {
+            return Err("所选前置任务不存在".to_string());
+        }
+        if would_create_cycle(todo_id, *id, &existing_without_self) {
+            return Err("不能添加该依赖：会形成循环依赖".to_string());
+        }
+    }
+    Ok(ids)
+}
+
+/// Incomplete direct prerequisites of `todo_id`.
+pub fn completion_blockers(
+    todo_id: i64,
+    todos: &[Todo],
+    dependencies: &[TodoDependency],
+) -> Vec<i64> {
+    let by_id: HashMap<i64, &Todo> = todos.iter().map(|todo| (todo.id, todo)).collect();
+    direct_dependencies(todo_id, dependencies)
+        .into_iter()
+        .filter(|id| by_id.get(id).is_some_and(|todo| !todo.completed))
+        .collect()
+}
+
+/// Completed tasks that directly depend on `todo_id`; reopening `todo_id`
+/// would leave those dependents in an invalid state.
+pub fn completed_dependents(
+    todo_id: i64,
+    todos: &[Todo],
+    dependencies: &[TodoDependency],
+) -> Vec<i64> {
+    let by_id: HashMap<i64, &Todo> = todos.iter().map(|todo| (todo.id, todo)).collect();
+    direct_dependents(todo_id, dependencies)
+        .into_iter()
+        .filter(|id| by_id.get(id).is_some_and(|todo| todo.completed))
+        .collect()
+}
+
+/// All transitive prerequisites of `todo_id`, excluding `todo_id` itself.
+pub fn dependency_ancestors(todo_id: i64, dependencies: &[TodoDependency]) -> BTreeSet<i64> {
+    let adjacency = prerequisites_map(dependencies);
+    let mut result = BTreeSet::new();
+    let mut stack: Vec<i64> = adjacency.get(&todo_id).cloned().unwrap_or_default();
+    while let Some(node) = stack.pop() {
+        if node == todo_id || !result.insert(node) {
+            continue;
+        }
+        if let Some(next) = adjacency.get(&node) {
+            stack.extend(next.iter().copied());
+        }
+    }
+    result
+}
+
+/// All transitive dependents of `todo_id`, excluding `todo_id` itself.
+pub fn dependency_descendants(todo_id: i64, dependencies: &[TodoDependency]) -> BTreeSet<i64> {
+    let mut reverse: HashMap<i64, Vec<i64>> = HashMap::new();
+    for edge in dependencies {
+        if edge.todo_id == edge.depends_on_id {
+            continue;
+        }
+        reverse
+            .entry(edge.depends_on_id)
+            .or_default()
+            .push(edge.todo_id);
+    }
+    let mut result = BTreeSet::new();
+    let mut stack: Vec<i64> = reverse.get(&todo_id).cloned().unwrap_or_default();
+    while let Some(node) = stack.pop() {
+        if node == todo_id || !result.insert(node) {
+            continue;
+        }
+        if let Some(next) = reverse.get(&node) {
+            stack.extend(next.iter().copied());
+        }
+    }
+    result
+}
+
+/// Tasks that take part in at least one existing dependency edge.
+pub fn involved_task_ids(dependencies: &[TodoDependency]) -> BTreeSet<i64> {
+    let mut ids = BTreeSet::new();
+    for edge in dependencies {
+        if edge.todo_id == edge.depends_on_id {
+            continue;
+        }
+        ids.insert(edge.todo_id);
+        ids.insert(edge.depends_on_id);
+    }
+    ids
+}
+
+/// Counts for badges and graph headers, ignoring edges that point at missing
+/// tasks or at themselves.
+pub fn graph_stats(todos: &[Todo], dependencies: &[TodoDependency]) -> GraphStats {
+    let valid: HashSet<i64> = todos.iter().map(|todo| todo.id).collect();
+    let mut involved = HashSet::new();
+    let mut edge_count = 0;
+    for edge in dependencies {
+        if edge.todo_id == edge.depends_on_id
+            || !valid.contains(&edge.todo_id)
+            || !valid.contains(&edge.depends_on_id)
+        {
+            continue;
+        }
+        edge_count += 1;
+        involved.insert(edge.todo_id);
+        involved.insert(edge.depends_on_id);
+    }
+    GraphStats {
+        involved_tasks: involved.len(),
+        edge_count,
+    }
+}
+
+/// The longest prerequisite-to-dependent chain in a project. When several
+/// chains tie, the one whose final task appears first in `visible_ids` wins, so
+/// the result is deterministic.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CriticalPath {
+    /// Task ids from the earliest prerequisite to the final dependent.
+    pub todo_ids: Vec<i64>,
+    pub length: usize,
+}
+
+/// Finds the longest dependency chain among the visible tasks. Edges touching
+/// hidden tasks, self loops and duplicate edges are ignored. An empty or
+/// edgeless graph yields an empty path.
+pub fn critical_path(visible_ids: &[i64], dependencies: &[TodoDependency]) -> CriticalPath {
+    let visible: HashSet<i64> = visible_ids.iter().copied().collect();
+    let order: HashMap<i64, usize> = visible_ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (*id, index))
+        .collect();
+
+    let mut dependents_of: HashMap<i64, Vec<i64>> =
+        visible_ids.iter().map(|id| (*id, Vec::new())).collect();
+    let mut indegree: HashMap<i64, usize> = visible_ids.iter().map(|id| (*id, 0_usize)).collect();
+    let mut seen_edges: BTreeSet<(i64, i64)> = BTreeSet::new();
+    for edge in dependencies {
+        if edge.todo_id == edge.depends_on_id
+            || !visible.contains(&edge.todo_id)
+            || !visible.contains(&edge.depends_on_id)
+            || !seen_edges.insert((edge.todo_id, edge.depends_on_id))
+        {
+            continue;
+        }
+        if let Some(children) = dependents_of.get_mut(&edge.depends_on_id) {
+            children.push(edge.todo_id);
+        }
+        if let Some(count) = indegree.get_mut(&edge.todo_id) {
+            *count += 1;
+        }
+    }
+
+    let mut queue: VecDeque<i64> = visible_ids
+        .iter()
+        .copied()
+        .filter(|id| indegree.get(id).copied().unwrap_or(0) == 0)
+        .collect();
+    let mut longest: HashMap<i64, usize> = visible_ids.iter().map(|id| (*id, 1)).collect();
+    let mut previous: HashMap<i64, i64> = HashMap::new();
+    let mut processed: HashSet<i64> = HashSet::new();
+
+    while let Some(node) = queue.pop_front() {
+        processed.insert(node);
+        let base = longest.get(&node).copied().unwrap_or(1);
+        if let Some(children) = dependents_of.get(&node).cloned() {
+            for child in children {
+                let candidate = base + 1;
+                let child_len = longest.get(&child).copied().unwrap_or(1);
+                let earlier_previous = previous
+                    .get(&child)
+                    .and_then(|old| order.get(old).copied())
+                    .is_some_and(|old_index| {
+                        order
+                            .get(&node)
+                            .copied()
+                            .is_some_and(|new_index| new_index < old_index)
+                    });
+                if candidate > child_len || (candidate == child_len && earlier_previous) {
+                    longest.insert(child, candidate);
+                    previous.insert(child, node);
+                }
+                if let Some(count) = indegree.get_mut(&child) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+    }
+
+    let end = processed.iter().copied().max_by(|left, right| {
+        longest
+            .get(left)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&longest.get(right).copied().unwrap_or(0))
+            .then_with(|| {
+                order
+                    .get(right)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+                    .cmp(&order.get(left).copied().unwrap_or(usize::MAX))
+            })
+    });
+
+    let Some(mut current) = end else {
+        return CriticalPath::default();
+    };
+    let mut todo_ids = vec![current];
+    while let Some(prev) = previous.get(&current).copied() {
+        todo_ids.push(prev);
+        current = prev;
+    }
+    todo_ids.reverse();
+    if todo_ids.len() < 2 {
+        return CriticalPath::default();
+    }
+    CriticalPath {
+        length: todo_ids.len(),
+        todo_ids,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphPlacement {
+    pub todo_id: i64,
+    /// Topological column: 0 for tasks without prerequisites, then one layer
+    /// after the deepest prerequisite.
+    pub layer: usize,
+    pub row: usize,
+    /// Vertical slot within the tallest column, already centered for shorter
+    /// columns (may be fractional). The frontend multiplies it by row height.
+    pub y_slot: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphLayout {
+    pub placements: Vec<GraphPlacement>,
+    pub layer_count: usize,
+    pub max_rows: usize,
+}
+
+/// Layered left-to-right layout for a DAG. `visible_ids` supplies the
+/// deterministic tie-break order; edges touching hidden tasks are ignored.
+pub fn layout_dependency_graph(
+    visible_ids: &[i64],
+    dependencies: &[TodoDependency],
+) -> GraphLayout {
+    let visible: HashSet<i64> = visible_ids.iter().copied().collect();
+    let order: HashMap<i64, usize> = visible_ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (*id, index))
+        .collect();
+
+    let mut deps_of: HashMap<i64, Vec<i64>> =
+        visible_ids.iter().map(|id| (*id, Vec::new())).collect();
+    let mut dependents_of: HashMap<i64, Vec<i64>> =
+        visible_ids.iter().map(|id| (*id, Vec::new())).collect();
+
+    let mut seen_edges: BTreeSet<(i64, i64)> = BTreeSet::new();
+    for edge in dependencies {
+        if edge.todo_id == edge.depends_on_id
+            || !visible.contains(&edge.todo_id)
+            || !visible.contains(&edge.depends_on_id)
+            || !seen_edges.insert((edge.todo_id, edge.depends_on_id))
+        {
+            continue;
+        }
+        if let Some(list) = deps_of.get_mut(&edge.todo_id) {
+            list.push(edge.depends_on_id);
+        }
+        if let Some(list) = dependents_of.get_mut(&edge.depends_on_id) {
+            list.push(edge.todo_id);
+        }
+    }
+
+    // Longest-path layering via Kahn's algorithm.
+    let mut indegree: HashMap<i64, usize> =
+        deps_of.iter().map(|(id, list)| (*id, list.len())).collect();
+    let mut layer: HashMap<i64, usize> = visible_ids.iter().map(|id| (*id, 0)).collect();
+    let mut queue: VecDeque<i64> = visible_ids
+        .iter()
+        .copied()
+        .filter(|id| indegree.get(id).copied().unwrap_or(0) == 0)
+        .collect();
+
+    while let Some(node) = queue.pop_front() {
+        let next_layer = layer.get(&node).copied().unwrap_or(0) + 1;
+        if let Some(children) = dependents_of.get(&node) {
+            for child in children.iter().copied() {
+                if next_layer > layer.get(&child).copied().unwrap_or(0) {
+                    layer.insert(child, next_layer);
+                }
+                if let Some(remaining) = indegree.get_mut(&child) {
+                    *remaining = remaining.saturating_sub(1);
+                    if *remaining == 0 {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+    }
+
+    let max_layer = visible_ids
+        .iter()
+        .map(|id| layer.get(id).copied().unwrap_or(0))
+        .max()
+        .unwrap_or(0);
+    let layer_count = if visible_ids.is_empty() {
+        0
+    } else {
+        max_layer + 1
+    };
+
+    let mut layers: Vec<Vec<i64>> = vec![Vec::new(); layer_count];
+    for id in visible_ids {
+        let index = layer.get(id).copied().unwrap_or(0).min(layer_count - 1);
+        layers[index].push(*id);
+    }
+
+    // Order each column by the average normalized position of its prerequisites
+    // so edges tend to flow without crossing.
+    let mut normalized: HashMap<i64, f32> = HashMap::new();
+    for (layer_index, nodes) in layers.iter_mut().enumerate() {
+        if layer_index == 0 {
+            nodes.sort_by_key(|id| order.get(id).copied().unwrap_or(usize::MAX));
+        } else {
+            let mut scored: Vec<(f32, usize, i64)> = nodes
+                .iter()
+                .map(|id| {
+                    let mut sum = 0.0_f32;
+                    let mut count = 0_usize;
+                    if let Some(prerequisites) = deps_of.get(id) {
+                        for prerequisite in prerequisites {
+                            if let Some(value) = normalized.get(prerequisite) {
+                                sum += *value;
+                                count += 1;
+                            }
+                        }
+                    }
+                    let barycenter = if count > 0 { sum / count as f32 } else { 0.5 };
+                    (
+                        barycenter,
+                        order.get(id).copied().unwrap_or(usize::MAX),
+                        *id,
+                    )
+                })
+                .collect();
+            scored.sort_by(|left, right| {
+                left.0
+                    .partial_cmp(&right.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| left.1.cmp(&right.1))
+            });
+            *nodes = scored.into_iter().map(|(_, _, id)| id).collect();
+        }
+
+        let len = nodes.len();
+        for (row, id) in nodes.iter().enumerate() {
+            let ratio = if len <= 1 {
+                0.5
+            } else {
+                row as f32 / (len - 1) as f32
+            };
+            normalized.insert(*id, ratio);
+        }
+    }
+
+    let max_rows = layers.iter().map(Vec::len).max().unwrap_or(0);
+    let mut placements = Vec::new();
+    for (layer_index, nodes) in layers.iter().enumerate() {
+        let offset = max_rows.saturating_sub(nodes.len()) as f32 / 2.0;
+        for (row, id) in nodes.iter().enumerate() {
+            placements.push(GraphPlacement {
+                todo_id: *id,
+                layer: layer_index,
+                row,
+                y_slot: offset + row as f32,
+            });
+        }
+    }
+
+    GraphLayout {
+        placements,
+        layer_count,
+        max_rows,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Priority, INBOX_LIST_ID};
+
+    fn edge(todo_id: i64, depends_on_id: i64) -> TodoDependency {
+        TodoDependency {
+            todo_id,
+            depends_on_id,
+        }
+    }
+
+    fn todo(id: i64, title: &str, completed: bool) -> Todo {
+        Todo {
+            id,
+            title: title.to_string(),
+            notes: String::new(),
+            completed,
+            priority: Priority::Medium,
+            due_date: None,
+            risk_date: None,
+            list_id: INBOX_LIST_ID,
+            created_at: id,
+            updated_at: id,
+            completed_at: completed.then_some(id),
+        }
+    }
+
+    #[test]
+    fn critical_path_returns_the_longest_chain() {
+        let ids = vec![1, 2, 3, 4, 5, 6];
+        let edges = vec![
+            edge(2, 1),
+            edge(3, 2),
+            edge(4, 3),
+            edge(5, 4),
+            edge(6, 5),
+            edge(3, 1),
+        ];
+        let path = critical_path(&ids, &edges);
+        assert_eq!(path.todo_ids, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(path.length, 6);
+    }
+
+    #[test]
+    fn critical_path_is_deterministic_and_ignores_hidden_edges() {
+        let ids = vec![1, 2, 3, 4, 5, 6];
+        let edges = vec![edge(2, 1), edge(3, 2), edge(5, 4), edge(6, 5), edge(9, 1)];
+        let path = critical_path(&ids, &edges);
+        assert_eq!(path.todo_ids, vec![1, 2, 3]);
+        assert_eq!(path.length, 3);
+        assert_eq!(critical_path(&ids, &[]), CriticalPath::default());
+        assert_eq!(critical_path(&[7], &[]), CriticalPath::default());
+    }
+
+    #[test]
+    fn rejects_self_missing_and_cyclic_dependencies() {
+        let ids: BTreeSet<i64> = [1, 2, 3].into_iter().collect();
+        let existing = vec![edge(2, 1)]; // task 2 depends on task 1
+
+        assert_eq!(
+            validate_dependency_ids(2, &[1, 1], &existing, &ids).unwrap(),
+            vec![1]
+        );
+        assert!(validate_dependency_ids(1, &[1], &existing, &ids).is_err());
+        assert!(validate_dependency_ids(2, &[99], &existing, &ids).is_err());
+
+        // 1 -> 2 would close the loop 1 -> 2 -> 1.
+        assert!(would_create_cycle(1, 2, &existing));
+        assert!(validate_dependency_ids(1, &[2], &existing, &ids).is_err());
+
+        // A longer chain 3 -> 2 -> 1 must not allow 1 -> 3.
+        let chain = vec![edge(3, 2), edge(2, 1)];
+        assert!(would_create_cycle(1, 3, &chain));
+        assert!(validate_dependency_ids(1, &[3], &chain, &ids).is_err());
+
+        // Replacing a task's own prerequisites is allowed when no cycle forms.
+        assert_eq!(
+            validate_dependency_ids(2, &[3], &existing, &ids).unwrap(),
+            vec![3]
+        );
+    }
+
+    #[test]
+    fn computes_blockers_dependents_and_transitive_relations() {
+        // 3 depends on 2, 2 depends on 1; 4 also depends on 1.
+        let todos = vec![
+            todo(1, "设计", false),
+            todo(2, "实现", false),
+            todo(3, "发布", false),
+            todo(4, "文档", true),
+        ];
+        let deps = vec![edge(3, 2), edge(2, 1), edge(4, 1)];
+
+        assert_eq!(direct_dependencies(2, &deps), vec![1]);
+        assert_eq!(direct_dependents(1, &deps), vec![2, 4]);
+        assert_eq!(completion_blockers(3, &todos, &deps), vec![2]);
+        assert_eq!(completion_blockers(2, &todos, &deps), vec![1]);
+        assert!(completion_blockers(1, &todos, &deps).is_empty());
+        assert_eq!(completed_dependents(1, &todos, &deps), vec![4]);
+        assert!(completed_dependents(2, &todos, &deps).is_empty());
+
+        let ancestors: Vec<i64> = dependency_ancestors(3, &deps).into_iter().collect();
+        assert_eq!(ancestors, vec![1, 2]);
+        let descendants: Vec<i64> = dependency_descendants(1, &deps).into_iter().collect();
+        assert_eq!(descendants, vec![2, 3, 4]);
+        assert!(dependency_ancestors(1, &deps).is_empty());
+        assert!(dependency_descendants(4, &deps).is_empty());
+    }
+
+    #[test]
+    fn counts_involved_tasks_and_valid_edges() {
+        let todos = vec![
+            todo(1, "a", false),
+            todo(2, "b", false),
+            todo(3, "c", false),
+        ];
+        let deps = vec![edge(2, 1), edge(3, 2), edge(1, 1), edge(99, 1), edge(1, 2)];
+        // The self edge and the edge touching missing task 99 are ignored.
+        let stats = graph_stats(&todos, &deps);
+        assert_eq!(
+            stats,
+            GraphStats {
+                involved_tasks: 3,
+                edge_count: 3
+            }
+        );
+        let ids: Vec<i64> = involved_task_ids(&deps).into_iter().collect();
+        assert_eq!(ids, vec![1, 2, 3, 99]);
+    }
+
+    #[test]
+    fn lays_out_chains_diamonds_and_parallel_components() {
+        // Chain: 3 -> 2 -> 1 (1 is the root prerequisite).
+        let visible = vec![3, 2, 1];
+        let deps = vec![edge(3, 2), edge(2, 1)];
+        let layout = layout_dependency_graph(&visible, &deps);
+        assert_eq!(layout.layer_count, 3);
+        assert_eq!(layout.max_rows, 1);
+        let layer_of = |id: i64| {
+            layout
+                .placements
+                .iter()
+                .find(|p| p.todo_id == id)
+                .unwrap()
+                .layer
+        };
+        assert_eq!((layer_of(1), layer_of(2), layer_of(3)), (0, 1, 2));
+        assert!(layout.placements.iter().all(|p| p.y_slot == 0.0));
+
+        // Diamond: 4 depends on 2 and 3; both depend on 1.
+        let visible = vec![1, 2, 3, 4];
+        let deps = vec![edge(4, 2), edge(4, 3), edge(2, 1), edge(3, 1)];
+        let layout = layout_dependency_graph(&visible, &deps);
+        assert_eq!(layout.layer_count, 3);
+        assert_eq!(layout.max_rows, 2);
+        let placement = |id: i64| {
+            layout
+                .placements
+                .iter()
+                .find(|p| p.todo_id == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(placement(1).layer, 0);
+        assert_eq!(placement(4).layer, 2);
+        assert_eq!(placement(1).y_slot, 0.5);
+        assert_eq!(placement(4).y_slot, 0.5);
+        assert_eq!(placement(2).y_slot, 0.0);
+        assert_eq!(placement(3).y_slot, 1.0);
+
+        // Two disconnected chains land side by side in two columns.
+        let visible = vec![1, 2, 3, 4];
+        let deps = vec![edge(2, 1), edge(4, 3)];
+        let layout = layout_dependency_graph(&visible, &deps);
+        assert_eq!(layout.layer_count, 2);
+        assert_eq!(layout.max_rows, 2);
+        let y: HashMap<i64, f32> = layout
+            .placements
+            .iter()
+            .map(|p| (p.todo_id, p.y_slot))
+            .collect();
+        assert_eq!(y[&1], 0.0);
+        assert_eq!(y[&3], 1.0);
+        assert_eq!(y[&2], 0.0);
+        assert_eq!(y[&4], 1.0);
+
+        // Hidden endpoints simply drop their edges.
+        let layout = layout_dependency_graph(&[2], &deps);
+        assert_eq!(layout.placements.len(), 1);
+        assert_eq!(layout.placements[0].layer, 0);
+        assert!(layout_dependency_graph(&[], &deps).placements.is_empty());
+    }
+    #[test]
+    fn project_scope_keeps_only_internal_tasks_and_edges() {
+        let mut a = todo(1, "a", true);
+        a.list_id = 2;
+        let mut b = todo(2, "b", false);
+        b.list_id = 2;
+        let mut c = todo(3, "c", false);
+        c.list_id = 3;
+        let mut d = todo(4, "d", false);
+        d.list_id = 2;
+        let todos = vec![a, b, c, d];
+        // 2 -> 1 (inside project 2), 2 -> 3 (cross project), 4 -> 2 (inside).
+        let deps = vec![edge(2, 1), edge(2, 3), edge(4, 2)];
+        let (scoped, scoped_edges) = project_graph_scope(&todos, &deps, 2);
+        let ids: Vec<i64> = scoped.iter().map(|todo| todo.id).collect();
+        assert_eq!(ids, vec![1, 2, 4]);
+        assert_eq!(
+            scoped_edges,
+            vec![edge(2, 1), edge(4, 2)],
+            "only edges with both ends in the project survive"
+        );
+
+        let (scoped, scoped_edges) = project_graph_scope(&todos, &deps, 3);
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].id, 3);
+        assert!(scoped_edges.is_empty());
+
+        let (scoped, scoped_edges) = project_graph_scope(&todos, &deps, 99);
+        assert!(scoped.is_empty());
+        assert!(scoped_edges.is_empty());
+    }
+}

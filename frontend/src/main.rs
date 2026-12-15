@@ -1,0 +1,1472 @@
+mod api;
+mod components;
+mod date;
+
+use std::collections::BTreeMap;
+
+use dioxus::prelude::*;
+use gloo_timers::future::TimeoutFuture;
+use super_todo_core::{
+    clean_todo_fields, direct_dependencies, direct_dependents, filter_todos, graph_stats,
+    list_open_count, project_graph_scope, view_counts, AppSnapshot, CreateListInput,
+    CreateTodoInput, GithubSyncConfigView, GithubSyncSettingsInput, GithubSyncTarget, Priority,
+    RestoreTodoInput, Todo, TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, View,
+    ViewCounts, INBOX_LIST_ID,
+};
+
+use components::composer::Composer;
+use components::graph::GraphView;
+use components::icons::Icon;
+use components::modals::{ListFormValues, ModalHost, ModalState, Toast, ToastTone, ToastView};
+use components::sidebar::Sidebar;
+use components::sync_modal::SyncSettingsModal;
+use components::task_row::TaskRow;
+
+static MAIN_CSS: Asset = asset!("/assets/main.css");
+
+const HOTKEY_SCRIPT: &str = r#"
+    if (!window.__superTodoHotkeys) {
+        window.__superTodoHotkeys = true;
+        window.addEventListener('keydown', function (event) {
+            const target = event.target;
+            const tag = target && target.tagName ? target.tagName : '';
+            const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (target && target.isContentEditable);
+            if (event.key === 'Escape') {
+                const datePicker = document.querySelector('.date-picker-overlay');
+                if (datePicker) {
+                    const cancel = datePicker.querySelector('.date-picker-cancel');
+                    if (cancel) {
+                        event.preventDefault();
+                        cancel.click();
+                    }
+                    return;
+                }
+                const overlays = document.querySelectorAll('.modal-overlay');
+                const topOverlay = overlays.length ? overlays[overlays.length - 1] : null;
+                const closeButton = topOverlay && topOverlay.querySelector('.modal-close, .confirm-actions .btn-secondary');
+                if (closeButton) {
+                    event.preventDefault();
+                    closeButton.click();
+                }
+                return;
+            }
+            const isSearch = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k';
+            if (isSearch) {
+                const input = document.getElementById('search-input');
+                if (input) {
+                    event.preventDefault();
+                    input.focus();
+                    input.select();
+                }
+                return;
+            }
+            if (!typing && event.key === '/') {
+                const input = document.getElementById('search-input');
+                if (input) {
+                    event.preventDefault();
+                    input.focus();
+                }
+            }
+        });
+    }
+"#;
+
+fn main() {
+    dioxus::launch(App);
+}
+
+#[component]
+fn App() -> Element {
+    let mut snapshot = use_signal(|| None::<AppSnapshot>);
+    let mut load_error = use_signal(|| None::<String>);
+
+    let mut active_view = use_signal(|| View::All);
+    // `None` means the dependency graph shows every project.
+    let mut graph_project = use_signal(|| INBOX_LIST_ID);
+    let mut search = use_signal(String::new);
+
+    let mut quick_title = use_signal(String::new);
+    let mut quick_list = use_signal(|| INBOX_LIST_ID);
+    let mut quick_priority = use_signal(|| Priority::Medium);
+    let mut quick_due = use_signal(String::new);
+    let mut composer_error = use_signal(|| None::<String>);
+    let mut submitting = use_signal(|| false);
+
+    let mut modal = use_signal(|| None::<ModalState>);
+    let mut modal_busy = use_signal(|| false);
+    // Errors returned by the backend while saving the edit modal are shown
+    // inline inside that modal instead of as a toast.
+    let mut modal_error = use_signal(|| None::<String>);
+    let mut toast = use_signal(|| None::<Toast>);
+
+    // Optional GitHub backup state. The token itself stays in the backend's
+    // local config file and is never mirrored in this UI state.
+    let mut sync_config = use_signal(GithubSyncConfigView::default);
+    let mut sync_modal_open = use_signal(|| false);
+    let mut sync_modal_error = use_signal(|| None::<String>);
+    let mut sync_saving = use_signal(|| false);
+    let sync_running = use_signal(|| false);
+    let mut sync_dirty = use_signal(|| false);
+
+    use_future(move || async move {
+        match api::bootstrap().await {
+            Ok(data) => {
+                snapshot.set(Some(data));
+                load_error.set(None);
+            }
+            Err(message) => load_error.set(Some(message)),
+        }
+        if let Ok(view) = api::github_sync_get_settings().await {
+            sync_config.set(view);
+        }
+    });
+
+    use_effect(move || {
+        spawn(async move {
+            let _ = document::eval(HOTKEY_SCRIPT).await;
+        });
+    });
+
+    // ------------------------------------------------------------- handlers
+
+    let mut open_modal = move |state: ModalState| {
+        modal_error.set(None);
+        modal.set(Some(state));
+    };
+
+    let retry_load = move |_| {
+        load_error.set(None);
+        spawn(async move {
+            match api::bootstrap().await {
+                Ok(data) => snapshot.set(Some(data)),
+                Err(message) => load_error.set(Some(message)),
+            }
+            if let Ok(view) = api::github_sync_get_settings().await {
+                sync_config.set(view);
+            }
+        });
+    };
+
+    // Called after every successful local mutation; the worker coalesces
+    // bursts of edits into at most one queued follow-up upload.
+    let auto_sync = move || {
+        if !sync_config.peek().enabled {
+            return;
+        }
+        run_sync_worker(false, sync_config, sync_running, sync_dirty, toast);
+    };
+
+    let mut save_sync_settings = move |input: GithubSyncSettingsInput| {
+        if sync_saving() {
+            return;
+        }
+        if sync_running() {
+            sync_modal_error.set(Some("正在同步中，请稍候再保存".to_string()));
+            return;
+        }
+        sync_saving.set(true);
+        sync_modal_error.set(None);
+        spawn(async move {
+            match api::github_sync_save_settings(input).await {
+                Ok(view) => {
+                    sync_saving.set(false);
+                    let should_sync = view.enabled;
+                    sync_config.set(view);
+                    sync_modal_open.set(false);
+                    sync_modal_error.set(None);
+                    if should_sync {
+                        run_sync_worker(true, sync_config, sync_running, sync_dirty, toast);
+                    } else {
+                        sync_dirty.set(false);
+                    }
+                }
+                Err(message) => {
+                    sync_saving.set(false);
+                    sync_modal_error.set(Some(message));
+                }
+            }
+        });
+    };
+
+    let mut select_view = move |view: View| {
+        let today_now = date::today_iso();
+        search.set(String::new());
+        composer_error.set(None);
+        quick_priority.set(Priority::Medium);
+        match &view {
+            View::Today => {
+                quick_list.set(INBOX_LIST_ID);
+                quick_due.set(today_now);
+            }
+            View::Upcoming => {
+                quick_list.set(INBOX_LIST_ID);
+                quick_due.set(date::add_days(&today_now, 1));
+            }
+            View::List(id) => {
+                quick_list.set(*id);
+                quick_due.set(String::new());
+                graph_project.set(*id);
+            }
+            View::All | View::Completed | View::Graph => {
+                quick_list.set(INBOX_LIST_ID);
+                quick_due.set(String::new());
+            }
+        }
+        let focus_search = matches!(view, View::Completed | View::Graph);
+        active_view.set(view);
+        // On phones/tablets, switching views should not pop up the soft keyboard.
+        if focus_search {
+            focus_id_if_desktop("search-input");
+        } else {
+            focus_id_if_desktop("quick-add-input");
+        }
+    };
+
+    let mut submit_quick = move |_| {
+        if submitting() {
+            return;
+        }
+        let view = active_view();
+        let today_now = date::today_iso();
+        let mut due = quick_due();
+        if due.trim().is_empty() {
+            match view {
+                View::Today => due = today_now,
+                View::Upcoming => due = date::add_days(&today_now, 1),
+                _ => {}
+            }
+        }
+        let due_opt = if due.trim().is_empty() {
+            None
+        } else {
+            Some(due.as_str())
+        };
+        let clean = match clean_todo_fields(&quick_title(), "", due_opt, None) {
+            Ok(clean) => clean,
+            Err(message) => {
+                composer_error.set(Some(message));
+                return;
+            }
+        };
+        let list_id = {
+            let requested = quick_list();
+            let exists = snapshot
+                .peek()
+                .as_ref()
+                .is_some_and(|data| data.lists.iter().any(|list| list.id == requested));
+            if exists {
+                requested
+            } else {
+                INBOX_LIST_ID
+            }
+        };
+        composer_error.set(None);
+        let risk_date = clean.due_date.clone();
+        let input = CreateTodoInput {
+            title: clean.title,
+            notes: String::new(),
+            priority: quick_priority(),
+            due_date: clean.due_date,
+            risk_date,
+            list_id,
+        };
+        submitting.set(true);
+        spawn(async move {
+            let result = api::create_todo(input).await;
+            submitting.set(false);
+            if apply_result(snapshot, toast, result) {
+                quick_title.set(String::new());
+                quick_priority.set(Priority::Medium);
+                if !matches!(active_view(), View::Today | View::Upcoming) {
+                    quick_due.set(String::new());
+                }
+                focus_id("quick-add-input");
+                auto_sync();
+            }
+        });
+    };
+
+    let toggle_todo = move |id: i64| {
+        let info = {
+            let current = snapshot.peek();
+            current.as_ref().and_then(|data| {
+                data.todos
+                    .iter()
+                    .find(|todo| todo.id == id)
+                    .map(|todo| (todo.title.clone(), todo.completed))
+            })
+        };
+        spawn(async move {
+            match api::toggle_todo(id).await {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    if let Some((title, was_completed)) = info {
+                        let title = shorten(&title, 16);
+                        if was_completed {
+                            toast_now(toast, format!("已恢复为待办：{title}"), ToastTone::Info);
+                        } else {
+                            toast_now(toast, format!("已完成：{title}"), ToastTone::Success);
+                        }
+                    }
+                    auto_sync();
+                }
+                Err(message) => toast_now(toast, message, ToastTone::Error),
+            }
+        });
+    };
+
+    let delete_todo = move |id: i64| {
+        // Capture the task and every edge that the delete will cascade away so
+        // the undo toast can restore the full picture.
+        let undo_input = {
+            let current = snapshot.peek();
+            current.as_ref().and_then(|data| {
+                let todo = data.todos.iter().find(|todo| todo.id == id)?.clone();
+                let depends_on_ids = data
+                    .dependencies
+                    .iter()
+                    .filter(|edge| edge.todo_id == id)
+                    .map(|edge| edge.depends_on_id)
+                    .collect();
+                let dependent_ids = data
+                    .dependencies
+                    .iter()
+                    .filter(|edge| edge.depends_on_id == id)
+                    .map(|edge| edge.todo_id)
+                    .collect();
+                Some(RestoreTodoInput {
+                    todo,
+                    depends_on_ids,
+                    dependent_ids,
+                })
+            })
+        };
+        let title = undo_input
+            .as_ref()
+            .map(|input| shorten(&input.todo.title, 18))
+            .unwrap_or_else(|| "任务".to_string());
+        spawn(async move {
+            match api::delete_todo(id).await {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    modal.set(None);
+                    if let Some(input) = undo_input {
+                        toast_with_undo(toast, format!("已删除「{title}」"), input);
+                    } else {
+                        toast_now(toast, format!("已删除「{title}」"), ToastTone::Info);
+                    }
+                    auto_sync();
+                }
+                Err(message) => toast_now(toast, message, ToastTone::Error),
+            }
+        });
+    };
+
+    let undo_delete = move |input: RestoreTodoInput| {
+        spawn(async move {
+            match api::restore_todo(input).await {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    toast_now(toast, "任务已恢复", ToastTone::Success);
+                    auto_sync();
+                }
+                Err(message) => toast_now(toast, message, ToastTone::Error),
+            }
+        });
+    };
+
+    let mut save_todo = move |input: UpdateTodoInput| {
+        if modal_busy() {
+            return;
+        }
+        modal_busy.set(true);
+        spawn(async move {
+            let result = api::update_todo(input).await;
+            modal_busy.set(false);
+            match result {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    modal.set(None);
+                    modal_error.set(None);
+                    toast_now(toast, "任务已更新", ToastTone::Success);
+                    auto_sync();
+                }
+                Err(message) => modal_error.set(Some(message)),
+            }
+        });
+    };
+
+    let mut save_list = move |values: ListFormValues| {
+        if modal_busy() {
+            return;
+        }
+        let editing = match modal() {
+            Some(ModalState::EditList(list)) => Some(list.id),
+            _ => None,
+        };
+        modal_busy.set(true);
+        let display_name = values.name.clone();
+        spawn(async move {
+            let result = if let Some(id) = editing {
+                api::update_list(UpdateListInput {
+                    id,
+                    name: values.name,
+                    color: values.color,
+                })
+                .await
+            } else {
+                api::create_list(CreateListInput {
+                    name: values.name,
+                    color: values.color,
+                })
+                .await
+            };
+            modal_busy.set(false);
+            match result {
+                Ok(data) => {
+                    let new_list_id = if editing.is_none() {
+                        data.lists
+                            .iter()
+                            .max_by_key(|list| list.id)
+                            .map(|list| list.id)
+                    } else {
+                        None
+                    };
+                    snapshot.set(Some(data));
+                    modal.set(None);
+                    if let Some(id) = new_list_id {
+                        active_view.set(View::List(id));
+                        quick_list.set(id);
+                        quick_priority.set(Priority::Medium);
+                        quick_due.set(String::new());
+                        search.set(String::new());
+                        composer_error.set(None);
+                        focus_id("quick-add-input");
+                    }
+                    if editing.is_some() {
+                        toast_now(toast, "项目已更新", ToastTone::Success);
+                    } else {
+                        toast_now(
+                            toast,
+                            format!("已创建项目「{display_name}」"),
+                            ToastTone::Success,
+                        );
+                    }
+                    auto_sync();
+                }
+                Err(message) => toast_now(toast, message, ToastTone::Error),
+            }
+        });
+    };
+
+    let mut confirm_delete_list = move |list: TodoList| {
+        if modal_busy() {
+            return;
+        }
+        modal_busy.set(true);
+        let list_id = list.id;
+        let list_name = list.name.clone();
+        spawn(async move {
+            let result = api::delete_list(list_id).await;
+            modal_busy.set(false);
+            match result {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    modal.set(None);
+                    if active_view() == View::List(list_id) {
+                        active_view.set(View::All);
+                        search.set(String::new());
+                        quick_due.set(String::new());
+                        composer_error.set(None);
+                    }
+                    if quick_list() == list_id {
+                        quick_list.set(INBOX_LIST_ID);
+                    }
+                    if graph_project() == list_id {
+                        graph_project.set(INBOX_LIST_ID);
+                    }
+                    toast_now(
+                        toast,
+                        format!("已删除项目「{list_name}」，其中的任务已移入默认项目"),
+                        ToastTone::Info,
+                    );
+                    auto_sync();
+                }
+                Err(message) => toast_now(toast, message, ToastTone::Error),
+            }
+        });
+    };
+
+    let confirm_complete_list = move |list: TodoList| {
+        if modal_busy() {
+            return;
+        }
+        modal_busy.set(true);
+        let list_id = list.id;
+        let list_name = list.name.clone();
+        spawn(async move {
+            let result = api::complete_list(list_id).await;
+            modal_busy.set(false);
+            match result {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    modal.set(None);
+                    toast_now(
+                        toast,
+                        format!("已把项目「{list_name}」中的任务全部标记为完成"),
+                        ToastTone::Success,
+                    );
+                    auto_sync();
+                }
+                Err(message) => toast_now(toast, message, ToastTone::Error),
+            }
+        });
+    };
+
+    let mut confirm_clear = move |_| {
+        if modal_busy() {
+            return;
+        }
+        let count = match modal() {
+            Some(ModalState::ClearCompleted(count)) => count,
+            _ => 0,
+        };
+        modal_busy.set(true);
+        spawn(async move {
+            let result = api::clear_completed().await;
+            modal_busy.set(false);
+            if apply_result(snapshot, toast, result) {
+                modal.set(None);
+                if count > 0 {
+                    toast_now(
+                        toast,
+                        format!("已清除 {count} 项已完成任务"),
+                        ToastTone::Info,
+                    );
+                }
+                auto_sync();
+            }
+        });
+    };
+
+    // ---------------------------------------------------------- derived view
+
+    let today = date::today_iso();
+    let today_text = date::today_label();
+    let active = active_view();
+    let search_value = search();
+    let snapshot_value = snapshot();
+    let load_error_value = load_error();
+    let modal_value = modal();
+    let toast_value = toast();
+    let sync_modal_open_value = sync_modal_open();
+
+    let lists = snapshot_value
+        .as_ref()
+        .map(|data| data.lists.clone())
+        .unwrap_or_default();
+    let todos = snapshot_value
+        .as_ref()
+        .map(|data| data.todos.clone())
+        .unwrap_or_default();
+    let dependencies = snapshot_value
+        .as_ref()
+        .map(|data| data.dependencies.clone())
+        .unwrap_or_default();
+
+    let normalized_view = match &active {
+        View::List(id) if !lists.iter().any(|list| list.id == *id) => View::All,
+        other => other.clone(),
+    };
+    let graph_project_value = if lists.iter().any(|list| list.id == graph_project()) {
+        graph_project()
+    } else if lists.iter().any(|list| list.id == INBOX_LIST_ID) {
+        INBOX_LIST_ID
+    } else {
+        lists.first().map(|list| list.id).unwrap_or(INBOX_LIST_ID)
+    };
+    let counts = view_counts(&todos, &today);
+    let visible = filter_todos(&todos, &normalized_view, &search_value, &today);
+    let search_active = !search_value.trim().is_empty();
+    let groups = if normalized_view == View::Graph {
+        Vec::new()
+    } else {
+        build_groups(&normalized_view, &visible, &today, search_active)
+    };
+    let (eyebrow, page_title, page_subtitle) = view_header(
+        &normalized_view,
+        &lists,
+        &todos,
+        &dependencies,
+        &counts,
+        &today,
+        graph_project_value,
+    );
+    let show_composer = !matches!(normalized_view, View::Completed | View::Graph);
+    let edit_modal_open = matches!(&modal_value, Some(ModalState::EditTodo(_)));
+    let hide_toast = edit_modal_open || sync_modal_open_value;
+    let show_list_in_rows = !matches!(normalized_view, View::List(_));
+    let placeholder = match &normalized_view {
+        View::Today => "为今天添加一件小事…",
+        View::Upcoming => "安排一件未来的事…",
+        _ => "添加一件新任务…",
+    };
+    let empty_list_name = match &normalized_view {
+        View::List(id) => lists
+            .iter()
+            .find(|list| list.id == *id)
+            .map(|list| list.name.clone()),
+        _ => None,
+    };
+    let active_project = match &normalized_view {
+        View::List(id) => lists.iter().find(|list| list.id == *id).cloned(),
+        _ => None,
+    };
+    let active_project_open = active_project
+        .as_ref()
+        .map(|list| {
+            todos
+                .iter()
+                .filter(|todo| todo.list_id == list.id && !todo.completed)
+                .count()
+        })
+        .unwrap_or(0);
+
+    rsx! {
+        document::Stylesheet { href: MAIN_CSS }
+
+        if let Some(message) = load_error_value {
+            div { class: "startup-screen",
+                div { class: "startup-card",
+                    div { class: "startup-mark error", Icon { name: "alert", size: 30 } }
+                    div { class: "modal-eyebrow", "SOMETHING WENT WRONG" }
+                    h1 { class: "startup-title", "无法打开 Super Todo" }
+                    p { class: "startup-message", "{message}" }
+                    button { class: "btn-primary", onclick: retry_load,
+                        Icon { name: "restore", size: 15 }
+                        "重试"
+                    }
+                }
+            }
+        } else if snapshot_value.is_none() {
+            div { class: "startup-screen",
+                div { class: "startup-card",
+                    div { class: "startup-mark",
+                        svg { view_box: "0 0 48 48",
+                            rect { x: "5", y: "7", width: "38", height: "38", rx: "12", fill: "#0E0C0B", opacity: "0.35" }
+                            rect { x: "5", y: "5", width: "38", height: "38", rx: "12", fill: "#E8663D" }
+                            path {
+                                d: "M14.5 24.2l6.2 6.2L33.5 17.6",
+                                fill: "none",
+                                stroke: "#FFF8EE",
+                                stroke_width: "4.4",
+                                stroke_linecap: "round",
+                                stroke_linejoin: "round",
+                            }
+                            circle { cx: "37", cy: "11", r: "3.2", fill: "#FFF8EE", opacity: "0.9" }
+                        }
+                    }
+                    div { class: "startup-title", "Super Todo" }
+                    div { class: "startup-sub", "正在整理你的任务…" }
+                    div { class: "startup-dots", aria_hidden: "true",
+                        span {} span {} span {}
+                    }
+                }
+            }
+        } else {
+            div { class: "app-shell",
+                Sidebar {
+                    lists: lists.clone(),
+                    todos: todos.clone(),
+                    dependencies: dependencies.clone(),
+                    graph_project: graph_project_value,
+                    active_view: normalized_view.clone(),
+                    today_iso: today.clone(),
+                    today_label: today_text.clone(),
+                    sync_config: sync_config(),
+                    sync_running: sync_running(),
+                    on_select: move |view| select_view(view),
+                    on_new_list: move |_| open_modal(ModalState::CreateList),
+                    on_edit_list: move |list| open_modal(ModalState::EditList(list)),
+                    on_delete_list: move |list| open_modal(ModalState::DeleteList(list)),
+                    on_open_sync: move |_| {
+                        sync_modal_error.set(None);
+                        sync_modal_open.set(true);
+                    },
+                }
+
+                main { class: "main",
+                    div { class: "main-scroll",
+                        div {
+                            class: if normalized_view == View::Graph { "main-inner graph-mode" } else { "main-inner" },
+                            header { class: "topbar",
+                                div { class: "topbar-copy",
+                                    div { class: "eyebrow", "{eyebrow}" }
+                                    h1 { class: "page-title", "{page_title}" }
+                                    p { class: "page-subtitle", "{page_subtitle}" }
+                                }
+                                div { class: "topbar-actions",
+                                    if let Some(list) = active_project.clone() {
+                                        if active_project_open > 0 {
+                                            button {
+                                                r#type: "button",
+                                                class: "btn-secondary btn-small project-complete-btn",
+                                                title: "完成项目",
+                                                onclick: move |_| open_modal(ModalState::CompleteList(list.clone())),
+                                                Icon { name: "check", size: 14 }
+                                                "完成项目"
+                                            }
+                                        }
+                                    }
+                                    div { class: if search_active { "search-box has-value" } else { "search-box" },
+                                        Icon { name: "search", size: 17 }
+                                        input {
+                                            id: "search-input",
+                                            class: "search-input",
+                                            r#type: "text",
+                                            placeholder: "搜索任务…",
+                                            autocomplete: "off",
+                                            value: "{search_value}",
+                                            oninput: move |event| search.set(event.value()),
+                                        }
+                                        if search_active {
+                                            button {
+                                                class: "search-clear",
+                                                title: "清空搜索",
+                                                aria_label: "清空搜索",
+                                                onclick: move |_| {
+                                                    search.set(String::new());
+                                                    focus_id("search-input");
+                                                },
+                                                Icon { name: "close", size: 14 }
+                                            }
+                                        } else {
+                                            kbd { class: "search-kbd", "/" }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if normalized_view == View::Graph {
+                                div { class: "graph-projects", role: "tablist", aria_label: "选择要查看的依赖图谱项目",
+                                    for list in lists.clone() {
+                                        {
+                                            let chip_id = list.id;
+                                            let chip_class = if graph_project_value == chip_id {
+                                                "project-chip active"
+                                            } else {
+                                                "project-chip"
+                                            };
+                                            let chip_selected = if graph_project_value == chip_id { "true" } else { "false" };
+                                            let chip_name = list.name.clone();
+                                            let chip_color = list.color.clone();
+                                            rsx! {
+                                                button {
+                                                    key: "graph-project-{chip_id}",
+                                                    class: "{chip_class}",
+                                                    role: "tab",
+                                                    aria_selected: "{chip_selected}",
+                                                    onclick: move |_| graph_project.set(chip_id),
+                                                    span { class: "project-chip-dot", style: "background: {chip_color};" }
+                                                    span { class: "project-chip-name", "{chip_name}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if show_composer {
+                                Composer {
+                                    lists: lists.clone(),
+                                    placeholder: placeholder.to_string(),
+                                    title: quick_title,
+                                    list_id: quick_list,
+                                    priority: quick_priority,
+                                    due_date: quick_due,
+                                    today: today.clone(),
+                                    submitting: submitting(),
+                                    error: composer_error(),
+                                    on_submit: move |_| submit_quick(()),
+                                }
+                            }
+
+                            if search_active && !visible.is_empty() {
+                                div { class: "result-note",
+                                    Icon { name: "search", size: 13 }
+                                    "搜索「{search_value}」找到 {visible.len()} 项任务"
+                                }
+                            }
+
+                            if normalized_view == View::Graph {
+                                if search_active && visible.is_empty() {
+                                    EmptyState {
+                                        view: normalized_view.clone(),
+                                        query: search_value.clone(),
+                                        list_name: None,
+                                        on_clear_search: move |_| {
+                                            search.set(String::new());
+                                            focus_id("search-input");
+                                        },
+                                        on_add: move |_| focus_id("quick-add-input"),
+                                    }
+                                } else {
+                                    GraphView {
+                                        key: "graph-{graph_project_value}",
+                                        todos: visible.clone(),
+                                        all_todos: todos.clone(),
+                                        lists: lists.clone(),
+                                        dependencies: dependencies.clone(),
+                                        project_id: graph_project_value,
+                                        today: today.clone(),
+                                        on_edit: move |todo| open_modal(ModalState::EditTodo(todo)),
+                                        on_toggle: move |id| toggle_todo(id),
+                                        on_open_all: move |_| select_view(View::List(graph_project_value)),
+                                    }
+                                }
+                            } else if groups.is_empty() {
+                                EmptyState {
+                                    view: normalized_view.clone(),
+                                    query: search_value.clone(),
+                                    list_name: empty_list_name,
+                                    on_clear_search: move |_| {
+                                        search.set(String::new());
+                                        focus_id("search-input");
+                                    },
+                                    on_add: move |_| focus_id("quick-add-input"),
+                                }
+                            } else {
+                                for group in groups {
+                                    {
+                                        let TaskGroup {
+                                            key: group_key,
+                                            label: group_label,
+                                            tone: group_tone,
+                                            todos: group_todos,
+                                            show_clear: group_show_clear,
+                                        } = group;
+                                        rsx! {
+                                            section { key: "{group_key}", class: "task-group",
+                                                div { class: "group-header {group_tone}",
+                                                    span { class: "group-label", "{group_label}" }
+                                                    span { class: "group-count", "{group_todos.len()}" }
+                                                    span { class: "group-rule", aria_hidden: "true" }
+                                                    if group_show_clear {
+                                                        button {
+                                                            class: "group-action",
+                                                            onclick: move |_| open_modal(ModalState::ClearCompleted(counts.completed)),
+                                                            Icon { name: "trash", size: 13 }
+                                                            "清除已完成"
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "task-list",
+                                                    for todo in group_todos {
+                                                        {
+                                                            let row_list = lists
+                                                                .iter()
+                                                                .find(|item| item.id == todo.list_id)
+                                                                .cloned();
+                                                            let row_key = format!("task-{}", todo.id);
+                                                            let prerequisite_ids =
+                                                                direct_dependencies(todo.id, &dependencies);
+                                                            let blocked_names: Vec<String> = prerequisite_ids
+                                                                .iter()
+                                                                .filter_map(|dep_id| {
+                                                                    let dep = todos.iter().find(|item| item.id == *dep_id)?;
+                                                                    if dep.completed {
+                                                                        None
+                                                                    } else {
+                                                                        Some(dep.title.clone())
+                                                                    }
+                                                                })
+                                                                .collect();
+                                                            let prerequisite_count = prerequisite_ids.len();
+                                                            let dependent_count =
+                                                                direct_dependents(todo.id, &dependencies).len();
+                                                            rsx! {
+                                                                TaskRow {
+                                                                    key: "{row_key}",
+                                                                    todo: todo.clone(),
+                                                                    list: row_list,
+                                                                    today: today.clone(),
+                                                                    show_list: show_list_in_rows,
+                                                                    blocked_names: blocked_names,
+                                                                    prerequisite_count: prerequisite_count,
+                                                                    dependent_count: dependent_count,
+                                                                    on_toggle: move |id| toggle_todo(id),
+                                                                    on_edit: move |todo| open_modal(ModalState::EditTodo(todo)),
+                                                                    on_delete: move |id| delete_todo(id),
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(current_modal) = modal_value {
+                    ModalHost {
+                        modal: current_modal,
+                        lists: lists.clone(),
+                        todos: todos.clone(),
+                        dependencies: dependencies.clone(),
+                        today: today.clone(),
+                        busy: modal_busy(),
+                        server_error: modal_error(),
+                        on_close: move |_| {
+                            if !modal_busy() {
+                                modal.set(None);
+                                modal_error.set(None);
+                            }
+                        },
+                        on_save_todo: move |input| save_todo(input),
+                        on_delete_todo: move |id| delete_todo(id),
+                        on_save_list: move |values| save_list(values),
+                        on_confirm_delete_list: move |list| confirm_delete_list(list),
+                        on_confirm_complete_list: confirm_complete_list,
+                        on_confirm_clear: move |_| confirm_clear(()),
+                        on_snapshot: move |data| {
+                            snapshot.set(Some(data));
+                            auto_sync();
+                        },
+                    }
+                }
+
+                if sync_modal_open_value {
+                    SyncSettingsModal {
+                        config: sync_config(),
+                        busy: sync_saving(),
+                        running: sync_running(),
+                        error: sync_modal_error(),
+                        on_close: move |_| {
+                            if !sync_saving() {
+                                sync_modal_open.set(false);
+                                sync_modal_error.set(None);
+                            }
+                        },
+                        on_save: move |input| save_sync_settings(input),
+                    }
+                }
+
+                if let Some(current_toast) = toast_value {
+                    // Tall modals reach the toast area and show their own errors
+                    // inline, so keep toasts out of their way.
+                    if !hide_toast {
+                        ToastView {
+                            toast: current_toast,
+                            on_dismiss: move |_| toast.set(None),
+                            on_undo: move |input| undo_delete(input),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn focus_id(id: &str) {
+    focus_selector(&format!("#{id}"));
+}
+
+fn focus_id_if_desktop(id: &str) {
+    focus_selector_if_desktop(&format!("#{id}"));
+}
+
+fn focus_selector(selector: &str) {
+    let selector = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
+    spawn(async move {
+        let _ = document::eval(&format!(
+            "requestAnimationFrame(() => {{ const el = document.querySelector({selector}); if (el) {{ el.focus(); if (el.select) el.select(); }} }});"
+        ))
+        .await;
+    });
+}
+
+/// Focus helper used for automatic view switches and status dialogs: keeps
+/// keyboard-first desktop behaviour but avoids summoning the soft keyboard on
+/// narrow mobile screens until the user taps an input explicitly.
+fn focus_selector_if_desktop(selector: &str) {
+    let selector = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
+    spawn(async move {
+        let _ = document::eval(&format!(
+            "requestAnimationFrame(() => {{ if (window.innerWidth <= 940) return; const el = document.querySelector({selector}); if (el) {{ el.focus(); if (el.select) el.select(); }} }});"
+        ))
+        .await;
+    });
+}
+
+fn shorten(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn toast_now(toast: Signal<Option<Toast>>, message: impl Into<String>, tone: ToastTone) {
+    push_toast(toast, message.into(), tone, None);
+}
+
+fn toast_with_undo(
+    toast: Signal<Option<Toast>>,
+    message: impl Into<String>,
+    input: RestoreTodoInput,
+) {
+    push_toast(toast, message.into(), ToastTone::Info, Some(input));
+}
+
+fn push_toast(
+    mut toast: Signal<Option<Toast>>,
+    message: String,
+    tone: ToastTone,
+    undo: Option<RestoreTodoInput>,
+) {
+    let id = js_sys::Date::now() as u64;
+    let delay: u32 = if undo.is_some() {
+        6500
+    } else if tone == ToastTone::Error {
+        4500
+    } else {
+        2800
+    };
+    toast.set(Some(Toast {
+        id,
+        message,
+        tone,
+        undo,
+    }));
+    spawn(async move {
+        TimeoutFuture::new(delay).await;
+        let is_current = matches!(toast.peek().as_ref(), Some(item) if item.id == id);
+        if is_current {
+            toast.set(None);
+        }
+    });
+}
+
+/// Uploads the local SQLite snapshot when GitHub sync is enabled. Automatic
+/// sync failures only update the persisted/sidebar status; manual attempts
+/// also show a toast. Edits that arrive during an upload queue exactly one
+/// follow-up upload, so the remote backup always catches up with the latest
+/// state without starting concurrent uploads.
+fn run_sync_worker(
+    manual: bool,
+    mut sync_config: Signal<GithubSyncConfigView>,
+    mut sync_running: Signal<bool>,
+    mut sync_dirty: Signal<bool>,
+    toast: Signal<Option<Toast>>,
+) {
+    if sync_running() {
+        sync_dirty.set(true);
+        return;
+    }
+    sync_running.set(true);
+    sync_dirty.set(false);
+    spawn(async move {
+        let mut report_toast = manual;
+        loop {
+            match api::github_sync_now().await {
+                Ok(result) => {
+                    let mut view = sync_config();
+                    if result.target == GithubSyncTarget::Gist {
+                        view.gist_id = Some(result.location.clone());
+                    }
+                    view.last_sync_at = Some(result.synced_at);
+                    view.last_sync_url = Some(result.url.clone());
+                    view.last_sync_error = None;
+                    sync_config.set(view);
+                    if report_toast {
+                        let message = if result.target == GithubSyncTarget::Repository {
+                            "已同步到 Git 仓库"
+                        } else {
+                            "已同步到 GitHub Gist"
+                        };
+                        toast_now(toast, message, ToastTone::Success);
+                    }
+                }
+                Err(message) => {
+                    let mut view = sync_config();
+                    view.last_sync_error = Some(message.clone());
+                    sync_config.set(view);
+                    if report_toast {
+                        toast_now(
+                            toast,
+                            format!("GitHub 同步失败：{message}"),
+                            ToastTone::Error,
+                        );
+                    }
+                }
+            }
+            if sync_dirty() {
+                sync_dirty.set(false);
+                report_toast = false;
+                continue;
+            }
+            break;
+        }
+        sync_running.set(false);
+    });
+}
+
+fn apply_result(
+    mut snapshot: Signal<Option<AppSnapshot>>,
+    toast: Signal<Option<Toast>>,
+    result: Result<AppSnapshot, String>,
+) -> bool {
+    match result {
+        Ok(data) => {
+            snapshot.set(Some(data));
+            true
+        }
+        Err(message) => {
+            toast_now(toast, message, ToastTone::Error);
+            false
+        }
+    }
+}
+
+fn view_header(
+    view: &View,
+    lists: &[TodoList],
+    todos: &[Todo],
+    dependencies: &[TodoDependency],
+    counts: &ViewCounts,
+    today: &str,
+    graph_project: i64,
+) -> (&'static str, String, String) {
+    match view {
+        View::All => (
+            "OVERVIEW",
+            "全部任务".to_string(),
+            if counts.all == 0 {
+                "还没有任务，写下第一件想完成的事吧。".to_string()
+            } else {
+                format!(
+                    "{} 件待办正等着你，分布在 {} 个项目中。",
+                    counts.all,
+                    lists.len()
+                )
+            },
+        ),
+        View::Today => {
+            let overdue = todos
+                .iter()
+                .filter(|todo| {
+                    !todo.completed && todo.due_date.as_deref().is_some_and(|due| due < today)
+                })
+                .count();
+            let due_today = counts.today.saturating_sub(overdue);
+            let subtitle = if counts.today == 0 {
+                "今天没有待办，享受从容的一天。".to_string()
+            } else if overdue > 0 && due_today > 0 {
+                format!("今天到期 {due_today} 件，另有 {overdue} 件已经逾期，先处理最要紧的。")
+            } else if overdue > 0 {
+                format!("今天没有新到期的任务，先把 {overdue} 件逾期的补上吧。")
+            } else {
+                format!("今天有 {due_today} 件事要做，一件一件来。")
+            };
+            ("TODAY", "今天".to_string(), subtitle)
+        }
+        View::Upcoming => (
+            "UPCOMING",
+            "即将到来".to_string(),
+            if counts.upcoming == 0 {
+                "接下来没有排期，留给未来一点空白。".to_string()
+            } else {
+                format!("未来有 {} 件事在等你，提前安排会更从容。", counts.upcoming)
+            },
+        ),
+        View::Completed => (
+            "ARCHIVE",
+            "已完成".to_string(),
+            if counts.completed == 0 {
+                "完成的每一件小事，都会留在这里。".to_string()
+            } else {
+                format!("已经完成 {} 件事，回头看看走过的路。", counts.completed)
+            },
+        ),
+        View::Graph => {
+            let (scope_todos, scope_dependencies) =
+                project_graph_scope(todos, dependencies, graph_project);
+            let stats = graph_stats(&scope_todos, &scope_dependencies);
+            let title = lists
+                .iter()
+                .find(|list| list.id == graph_project)
+                .map(|list| format!("依赖图谱 · {}", list.name))
+                .unwrap_or_else(|| "依赖图谱".to_string());
+            let scope_name = lists
+                .iter()
+                .find(|list| list.id == graph_project)
+                .map(|list| list.name.clone());
+            let subtitle = if stats.edge_count == 0 {
+                match &scope_name {
+                    Some(name) => format!(
+                        "「{name}」中还没有依赖关系。编辑项目里的任务并添加前置依赖，关系图会自动生成。"
+                    ),
+                    None => "还没有依赖关系。编辑任务并添加前置依赖，就能在这里看到项目关系。"
+                        .to_string(),
+                }
+            } else {
+                match &scope_name {
+                    Some(name) => format!(
+                        "「{name}」：{} 个任务 · {} 条依赖；箭头由前置任务指向后续任务。",
+                        stats.involved_tasks, stats.edge_count
+                    ),
+                    None => format!(
+                        "{} 个任务 · {} 条依赖；箭头由前置任务指向后续任务。",
+                        stats.involved_tasks, stats.edge_count
+                    ),
+                }
+            };
+            ("DEPENDENCY MAP", title, subtitle)
+        }
+        View::List(id) => {
+            let name = lists
+                .iter()
+                .find(|list| list.id == *id)
+                .map(|list| list.name.clone())
+                .unwrap_or_else(|| "项目".to_string());
+            let open = list_open_count(todos, *id);
+            let done = todos
+                .iter()
+                .filter(|todo| todo.completed && todo.list_id == *id)
+                .count();
+            let subtitle = if open == 0 && done == 0 {
+                "这个项目还是空的，添加第一件任务吧。".to_string()
+            } else {
+                format!("{open} 件待办 · {done} 件已完成")
+            };
+            ("PROJECT", name, subtitle)
+        }
+    }
+}
+
+struct TaskGroup {
+    key: String,
+    label: String,
+    tone: &'static str,
+    todos: Vec<Todo>,
+    show_clear: bool,
+}
+
+fn build_groups(view: &View, visible: &[Todo], today: &str, search_active: bool) -> Vec<TaskGroup> {
+    let mut groups = Vec::new();
+    if matches!(view, View::Graph) {
+        return groups;
+    }
+    match view {
+        View::Today => {
+            let overdue: Vec<Todo> = visible
+                .iter()
+                .filter(|todo| todo.due_date.as_deref().is_some_and(|due| due < today))
+                .cloned()
+                .collect();
+            let due_today: Vec<Todo> = visible
+                .iter()
+                .filter(|todo| todo.due_date.as_deref().is_some_and(|due| due >= today))
+                .cloned()
+                .collect();
+            if !overdue.is_empty() {
+                groups.push(TaskGroup {
+                    key: "overdue".to_string(),
+                    label: "已逾期".to_string(),
+                    tone: "overdue",
+                    todos: overdue,
+                    show_clear: false,
+                });
+            }
+            if !due_today.is_empty() {
+                groups.push(TaskGroup {
+                    key: "today".to_string(),
+                    label: if search_active {
+                        "今天 · 搜索结果".to_string()
+                    } else {
+                        "今天".to_string()
+                    },
+                    tone: "default",
+                    todos: due_today,
+                    show_clear: false,
+                });
+            }
+        }
+        View::Upcoming => {
+            let mut by_due: BTreeMap<String, Vec<Todo>> = BTreeMap::new();
+            for todo in visible {
+                if let Some(due) = todo.due_date.clone() {
+                    by_due.entry(due).or_default().push(todo.clone());
+                }
+            }
+            for (due, todos) in by_due {
+                groups.push(TaskGroup {
+                    key: format!("due-{due}"),
+                    label: date::upcoming_group_label(&due, today),
+                    tone: "default",
+                    todos,
+                    show_clear: false,
+                });
+            }
+        }
+        View::Completed => {
+            if !visible.is_empty() {
+                groups.push(TaskGroup {
+                    key: "completed".to_string(),
+                    label: if search_active {
+                        "已完成 · 搜索结果".to_string()
+                    } else {
+                        "已完成".to_string()
+                    },
+                    tone: "done",
+                    todos: visible.to_vec(),
+                    show_clear: !search_active,
+                });
+            }
+        }
+        View::All | View::List(_) => {
+            let open: Vec<Todo> = visible
+                .iter()
+                .filter(|todo| !todo.completed)
+                .cloned()
+                .collect();
+            let done: Vec<Todo> = visible
+                .iter()
+                .filter(|todo| todo.completed)
+                .cloned()
+                .collect();
+            if !open.is_empty() {
+                groups.push(TaskGroup {
+                    key: "open".to_string(),
+                    label: if search_active {
+                        "待完成 · 搜索结果".to_string()
+                    } else {
+                        "待完成".to_string()
+                    },
+                    tone: "default",
+                    todos: open,
+                    show_clear: false,
+                });
+            }
+            if !done.is_empty() {
+                groups.push(TaskGroup {
+                    key: "done".to_string(),
+                    label: if search_active {
+                        "已完成 · 搜索结果".to_string()
+                    } else {
+                        "已完成".to_string()
+                    },
+                    tone: "done",
+                    todos: done,
+                    show_clear: false,
+                });
+            }
+        }
+        View::Graph => {}
+    }
+    groups
+}
+
+#[component]
+fn EmptyState(
+    view: View,
+    query: String,
+    list_name: Option<String>,
+    on_clear_search: EventHandler<()>,
+    on_add: EventHandler<()>,
+) -> Element {
+    let searching = !query.trim().is_empty();
+    let can_add = !matches!(view, View::Completed | View::Graph);
+
+    let tone = match &view {
+        View::Today => "amber",
+        View::Upcoming => "blue",
+        View::Completed => "green",
+        View::Graph => "violet",
+        View::All | View::List(_) => "coral",
+    };
+    let icon = match &view {
+        View::Today => "today",
+        View::Upcoming => "calendar",
+        View::Completed => "completed",
+        View::Graph => "graph",
+        View::All => "sparkle",
+        View::List(_) => "list",
+    };
+    let (title, body) = if searching {
+        (
+            "没有找到相关任务".to_string(),
+            format!(
+                "没有与「{}」匹配的任务，换个关键词试试，或清空搜索查看全部内容。",
+                shorten(&query, 18)
+            ),
+        )
+    } else {
+        match &view {
+            View::All => (
+                "还没有任务".to_string(),
+                "把脑海里的第一件事写下来，一切从这里开始。".to_string(),
+            ),
+            View::Today => (
+                "今天没有待办".to_string(),
+                "享受片刻从容，或者为今天安排一件想完成的小事。".to_string(),
+            ),
+            View::Upcoming => (
+                "接下来一片空白".to_string(),
+                "给未来的自己安排一件事，它会带着日期出现在这里。".to_string(),
+            ),
+            View::Completed => (
+                "还没有完成的任务".to_string(),
+                "完成一件小事后，它会带着时间出现在这里，等你回头看看。".to_string(),
+            ),
+            View::Graph => (
+                "还没有依赖关系".to_string(),
+                "编辑任意任务并添加前置依赖，项目依赖关系图会自动生成。".to_string(),
+            ),
+            View::List(_) => {
+                let list_title = match &list_name {
+                    Some(name) => format!("「{}」里还没有任务", shorten(name, 12)),
+                    None => "这个项目还是空的".to_string(),
+                };
+                (
+                    list_title,
+                    "在上方写下第一件要完成的事，它会自动归入这个项目。".to_string(),
+                )
+            }
+        }
+    };
+
+    rsx! {
+        div { class: "empty",
+            div { class: "empty-art empty-{tone}",
+                span { class: "empty-orbit orbit-a", aria_hidden: "true" }
+                span { class: "empty-orbit orbit-b", aria_hidden: "true" }
+                div { class: "empty-icon", Icon { name: icon, size: 34 } }
+                span { class: "empty-spark spark-a", aria_hidden: "true", Icon { name: "sparkle", size: 15 } }
+                span { class: "empty-spark spark-b", aria_hidden: "true" }
+            }
+            h3 { class: "empty-title", "{title}" }
+            p { class: "empty-body", "{body}" }
+            if searching {
+                button { class: "btn-secondary", onclick: move |_| on_clear_search.call(()),
+                    Icon { name: "close", size: 15 }
+                    "清空搜索"
+                }
+            } else if can_add {
+                button { class: "btn-soft", onclick: move |_| on_add.call(()),
+                    Icon { name: "plus", size: 15 }
+                    "添加第一个任务"
+                }
+            }
+        }
+    }
+}

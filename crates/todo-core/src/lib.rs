@@ -1,0 +1,695 @@
+//! Domain models shared by the Tauri backend and the Dioxus frontend.
+//!
+//! Nothing in this crate depends on a platform, a database, or a UI toolkit, so
+//! the rules below can be exercised on the host and compiled to WebAssembly.
+
+use serde::{Deserialize, Serialize};
+
+mod graph;
+mod sync;
+pub use graph::*;
+pub use sync::*;
+
+/// The default project. It always exists, every task falls back to it when no
+/// project is chosen, and it cannot be deleted.
+pub const INBOX_LIST_ID: i64 = 1;
+pub const TITLE_MAX_CHARS: usize = 200;
+pub const NOTES_MAX_CHARS: usize = 5000;
+pub const LIST_NAME_MAX_CHARS: usize = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    Low,
+    Medium,
+    High,
+}
+
+impl Default for Priority {
+    fn default() -> Self {
+        Self::Medium
+    }
+}
+
+impl Priority {
+    pub const ALL: [Priority; 3] = [Priority::Low, Priority::Medium, Priority::High];
+
+    /// Stable identifier persisted in SQLite and used over the IPC boundary.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    /// Used when sorting: higher-priority work floats to the top.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Low => 1,
+            Self::Medium => 2,
+            Self::High => 3,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "低",
+            Self::Medium => "中",
+            Self::High => "高",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoList {
+    pub id: i64,
+    pub name: String,
+    pub color: String,
+    pub position: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Todo {
+    pub id: i64,
+    pub title: String,
+    pub notes: String,
+    pub completed: bool,
+    pub priority: Priority,
+    /// Local calendar day in `YYYY-MM-DD` form. Lexicographic order is
+    /// chronological order, which keeps date filtering cheap and testable.
+    pub due_date: Option<String>,
+    /// Calendar day after which an unfinished task is considered at risk.
+    #[serde(default)]
+    pub risk_date: Option<String>,
+    pub list_id: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+/// A complete view of persisted state. Every mutating command returns a fresh
+/// snapshot so the UI never has to reconcile partial updates.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSnapshot {
+    pub lists: Vec<TodoList>,
+    pub todos: Vec<Todo>,
+    /// Directed edges `todo_id -> depends_on_id`; always acyclic.
+    #[serde(default)]
+    pub dependencies: Vec<TodoDependency>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTodoInput {
+    pub title: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub priority: Priority,
+    #[serde(default)]
+    pub due_date: Option<String>,
+    #[serde(default)]
+    pub risk_date: Option<String>,
+    pub list_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateTodoInput {
+    pub id: i64,
+    pub title: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub priority: Priority,
+    #[serde(default)]
+    pub due_date: Option<String>,
+    #[serde(default)]
+    pub risk_date: Option<String>,
+    pub list_id: i64,
+    /// `None` keeps existing prerequisites; `Some(ids)` replaces them.
+    #[serde(default)]
+    pub depends_on_ids: Option<Vec<i64>>,
+}
+
+/// Payload for undoing a delete: the task plus every edge that was removed
+/// with it (both its own prerequisites and the tasks that depended on it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreTodoInput {
+    pub todo: Todo,
+    #[serde(default)]
+    pub depends_on_ids: Vec<i64>,
+    #[serde(default)]
+    pub dependent_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateListInput {
+    pub name: String,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateListInput {
+    pub id: i64,
+    pub name: String,
+    pub color: String,
+}
+
+/// A normalized, validated task ready to be written to storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanTodo {
+    pub title: String,
+    pub notes: String,
+    pub due_date: Option<String>,
+    pub risk_date: Option<String>,
+}
+
+/// Trim and validate user-entered task fields. Returns a message suitable for
+/// showing directly in the UI when validation fails.
+pub fn clean_todo_fields(
+    title: &str,
+    notes: &str,
+    due_date: Option<&str>,
+    risk_date: Option<&str>,
+) -> Result<CleanTodo, String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("任务标题不能为空".to_string());
+    }
+    if title.chars().count() > TITLE_MAX_CHARS {
+        return Err(format!("任务标题不能超过 {TITLE_MAX_CHARS} 个字符"));
+    }
+
+    let notes = notes.trim();
+    if notes.chars().count() > NOTES_MAX_CHARS {
+        return Err(format!("备注不能超过 {NOTES_MAX_CHARS} 个字符"));
+    }
+
+    let due_date = validate_due_date(due_date)?;
+    let risk_date = validate_risk_date(risk_date)?;
+
+    Ok(CleanTodo {
+        title: title.to_string(),
+        notes: notes.to_string(),
+        due_date,
+        risk_date,
+    })
+}
+
+/// Accepts `None`, an empty string, or a real calendar day in `YYYY-MM-DD`.
+pub fn validate_due_date(raw: Option<&str>) -> Result<Option<String>, String> {
+    validate_optional_date(raw, "截止日期")
+}
+
+/// Risk threshold dates use the same calendar format as due dates.
+pub fn validate_risk_date(raw: Option<&str>) -> Result<Option<String>, String> {
+    validate_optional_date(raw, "风险阈值日期")
+}
+
+fn validate_optional_date(raw: Option<&str>, label: &str) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if !is_valid_date(value) {
+        return Err(format!("{label}格式应为 YYYY-MM-DD"));
+    }
+    Ok(Some(value.to_string()))
+}
+
+/// An unfinished task is at risk once its threshold date is strictly in the past.
+pub fn is_at_risk(todo: &Todo, today: &str) -> bool {
+    !todo.completed && todo.risk_date.as_deref().is_some_and(|risk| risk < today)
+}
+
+pub fn is_valid_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        return false;
+    }
+
+    let year: u32 = value[0..4].parse().unwrap_or(0);
+    let month: u32 = value[5..7].parse().unwrap_or(0);
+    let day: u32 = value[8..10].parse().unwrap_or(0);
+    if year == 0 || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    day <= days_in_month(year, month)
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn is_leap_year(year: u32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// Trim and validate a project name.
+pub fn clean_list_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("项目名称不能为空".to_string());
+    }
+    if name.chars().count() > LIST_NAME_MAX_CHARS {
+        return Err(format!("项目名称不能超过 {LIST_NAME_MAX_CHARS} 个字符"));
+    }
+    Ok(name.to_string())
+}
+
+/// Validate a `#RRGGBB` color and normalize it to uppercase.
+pub fn clean_color(raw: &str) -> Result<String, String> {
+    let color = raw.trim();
+    if color.len() != 7
+        || !color.starts_with('#')
+        || !color[1..].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err("项目颜色应为 #RRGGBB 格式".to_string());
+    }
+    Ok(color.to_ascii_uppercase())
+}
+
+/// Canonical ordering used everywhere tasks are displayed:
+/// open tasks first, ordered by due date (undated last), priority, then newest;
+/// completed tasks last, most recently completed first.
+pub fn sort_todos(todos: &mut [Todo]) {
+    todos.sort_by(|a, b| {
+        a.completed.cmp(&b.completed).then_with(|| {
+            if a.completed {
+                b.completed_at
+                    .unwrap_or(0)
+                    .cmp(&a.completed_at.unwrap_or(0))
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            } else {
+                let a_due = a.due_date.as_deref().unwrap_or("9999-12-31");
+                let b_due = b.due_date.as_deref().unwrap_or("9999-12-31");
+                a_due
+                    .cmp(b_due)
+                    .then_with(|| b.priority.rank().cmp(&a.priority.rank()))
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            }
+        })
+    });
+}
+
+/// The selected sidebar destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum View {
+    All,
+    Today,
+    Upcoming,
+    Completed,
+    /// Dependency graph; matches every task (both open and completed).
+    Graph,
+    List(i64),
+}
+
+impl View {
+    pub fn matches(&self, todo: &Todo, today: &str) -> bool {
+        match self {
+            View::All => !todo.completed,
+            // "今天" intentionally includes overdue work so nothing slips through.
+            View::Today => {
+                !todo.completed && todo.due_date.as_deref().is_some_and(|due| due <= today)
+            }
+            View::Upcoming => {
+                !todo.completed && todo.due_date.as_deref().is_some_and(|due| due > today)
+            }
+            View::Completed => todo.completed,
+            View::Graph => true,
+            View::List(id) => todo.list_id == *id,
+        }
+    }
+
+    pub fn only_completed(&self) -> bool {
+        matches!(self, View::Completed)
+    }
+}
+
+/// Returns the tasks visible for `view`, narrowed by an optional search query,
+/// in canonical display order.
+pub fn filter_todos(todos: &[Todo], view: &View, query: &str, today: &str) -> Vec<Todo> {
+    let query = query.trim().to_lowercase();
+    let mut visible: Vec<Todo> = todos
+        .iter()
+        .filter(|todo| view.matches(todo, today))
+        .filter(|todo| {
+            query.is_empty()
+                || todo.title.to_lowercase().contains(&query)
+                || todo.notes.to_lowercase().contains(&query)
+        })
+        .cloned()
+        .collect();
+    sort_todos(&mut visible);
+    visible
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewCounts {
+    pub all: usize,
+    pub today: usize,
+    pub upcoming: usize,
+    pub completed: usize,
+}
+
+/// Sidebar badge counts. Only open tasks are counted for All/Today/Upcoming.
+pub fn view_counts(todos: &[Todo], today: &str) -> ViewCounts {
+    let mut counts = ViewCounts::default();
+    for todo in todos {
+        if todo.completed {
+            counts.completed += 1;
+            continue;
+        }
+        counts.all += 1;
+        match todo.due_date.as_deref() {
+            Some(due) if due <= today => counts.today += 1,
+            Some(_) => counts.upcoming += 1,
+            None => {}
+        }
+    }
+    counts
+}
+
+/// Number of open tasks inside a single list.
+pub fn list_open_count(todos: &[Todo], list_id: i64) -> usize {
+    todos
+        .iter()
+        .filter(|todo| !todo.completed && todo.list_id == list_id)
+        .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn todo(id: i64, title: &str, priority: Priority, due: Option<&str>, list: i64) -> Todo {
+        Todo {
+            id,
+            title: title.to_string(),
+            notes: String::new(),
+            completed: false,
+            priority,
+            due_date: due.map(str::to_string),
+            risk_date: None,
+            list_id: list,
+            created_at: id,
+            updated_at: id,
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn priority_round_trips_through_its_storage_form() {
+        for priority in Priority::ALL {
+            assert_eq!(Priority::from_str(priority.as_str()), Some(priority));
+        }
+        assert_eq!(Priority::from_str("urgent"), None);
+        assert!(Priority::High.rank() > Priority::Medium.rank());
+        assert!(Priority::Medium.rank() > Priority::Low.rank());
+    }
+
+    #[test]
+    fn validates_real_calendar_dates() {
+        assert!(is_valid_date("2026-12-15"));
+        assert!(is_valid_date("2028-02-29"));
+        assert!(!is_valid_date("2027-02-29"));
+        assert!(is_valid_date("2000-02-29"));
+        assert!(!is_valid_date("1900-02-29"));
+        assert!(!is_valid_date("2026-13-01"));
+        assert!(!is_valid_date("2026-04-31"));
+        assert!(!is_valid_date("2026-1-5"));
+        assert!(!is_valid_date("not-a-date"));
+        assert!(!is_valid_date("0000-01-01"));
+    }
+
+    #[test]
+    fn normalizes_task_fields_and_reports_errors() {
+        let cleaned = clean_todo_fields(
+            "  写周报  ",
+            "  先整理数据  ",
+            Some(" 2026-12-16 "),
+            Some(" 2026-12-14 "),
+        )
+        .expect("valid task");
+        assert_eq!(cleaned.title, "写周报");
+        assert_eq!(cleaned.notes, "先整理数据");
+        assert_eq!(cleaned.due_date.as_deref(), Some("2026-12-16"));
+        assert_eq!(cleaned.risk_date.as_deref(), Some("2026-12-14"));
+
+        let undated = clean_todo_fields("任务", "", Some("  "), Some(" ")).unwrap();
+        assert_eq!(undated.due_date, None);
+        assert_eq!(undated.risk_date, None);
+
+        assert!(clean_todo_fields("任务", "", None, Some("2026-02-30")).is_err());
+
+        assert!(clean_todo_fields("   ", "", None, None).is_err());
+        assert!(clean_todo_fields(&"字".repeat(TITLE_MAX_CHARS + 1), "", None, None).is_err());
+        assert!(clean_todo_fields("任务", &"字".repeat(NOTES_MAX_CHARS + 1), None, None).is_err());
+        assert!(clean_todo_fields("任务", "", Some("2026-02-30"), None).is_err());
+    }
+
+    #[test]
+    fn validates_list_name_and_color() {
+        assert_eq!(clean_list_name("  阅读清单 ").unwrap(), "阅读清单");
+        assert!(clean_list_name("   ").is_err());
+        assert!(clean_list_name(&"字".repeat(LIST_NAME_MAX_CHARS + 1)).is_err());
+
+        assert_eq!(clean_color(" #4c7df0 ").unwrap(), "#4C7DF0");
+        assert!(clean_color("4c7df0").is_err());
+        assert!(clean_color("#4C7DF").is_err());
+        assert!(clean_color("#GGGGGG").is_err());
+    }
+
+    #[test]
+    fn today_includes_overdue_tasks_and_upcoming_starts_tomorrow() {
+        let mut overdue = todo(
+            1,
+            "逾期",
+            Priority::Medium,
+            Some("2026-12-14"),
+            INBOX_LIST_ID,
+        );
+        overdue.completed = false;
+        let due_today = todo(2, "今天", Priority::High, Some("2026-12-15"), INBOX_LIST_ID);
+        let tomorrow = todo(3, "明天", Priority::Low, Some("2026-12-16"), 2);
+        let undated = todo(4, "无日期", Priority::Medium, None, 2);
+        let mut finished = todo(
+            5,
+            "已完成",
+            Priority::Medium,
+            Some("2026-12-15"),
+            INBOX_LIST_ID,
+        );
+        finished.completed = true;
+        finished.completed_at = Some(100);
+        let todos = vec![
+            overdue,
+            due_today.clone(),
+            tomorrow,
+            undated.clone(),
+            finished,
+        ];
+
+        let today = "2026-12-15";
+        let today_ids: Vec<i64> = filter_todos(&todos, &View::Today, "", today)
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(today_ids, vec![1, 2]);
+
+        let upcoming_ids: Vec<i64> = filter_todos(&todos, &View::Upcoming, "", today)
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(upcoming_ids, vec![3]);
+
+        let all_ids: Vec<i64> = filter_todos(&todos, &View::All, "", today)
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(all_ids, vec![1, 2, 3, 4]);
+
+        let completed_ids: Vec<i64> = filter_todos(&todos, &View::Completed, "", today)
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(completed_ids, vec![5]);
+
+        let list_ids: Vec<i64> = filter_todos(&todos, &View::List(2), "", today)
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(list_ids, vec![3, 4]);
+    }
+
+    #[test]
+    fn search_matches_title_and_notes_case_insensitively() {
+        let mut a = todo(
+            1,
+            "Write Release Notes",
+            Priority::Medium,
+            None,
+            INBOX_LIST_ID,
+        );
+        a.notes = "Include the SQLite migration".to_string();
+        let b = todo(2, "买菜", Priority::Low, None, INBOX_LIST_ID);
+
+        let by_title = filter_todos(&[a.clone(), b.clone()], &View::All, "release", "2026-12-15");
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_title[0].id, 1);
+
+        let by_notes = filter_todos(&[a.clone(), b.clone()], &View::All, "sqlite", "2026-12-15");
+        assert_eq!(by_notes.len(), 1);
+        assert_eq!(by_notes[0].id, 1);
+
+        let none = filter_todos(&[a, b.clone()], &View::All, "不存在", "2026-12-15");
+        assert!(none.is_empty());
+
+        let empty = filter_todos(&[b], &View::All, "  ", "2026-12-15");
+        assert_eq!(empty.len(), 1);
+    }
+
+    #[test]
+    fn sorts_by_due_date_priority_and_completion() {
+        let mut later = todo(
+            1,
+            "later",
+            Priority::High,
+            Some("2026-12-20"),
+            INBOX_LIST_ID,
+        );
+        later.created_at = 10;
+        let mut no_due = todo(2, "no due", Priority::High, None, INBOX_LIST_ID);
+        no_due.created_at = 20;
+        let mut high_today = todo(
+            3,
+            "high today",
+            Priority::High,
+            Some("2026-12-15"),
+            INBOX_LIST_ID,
+        );
+        high_today.created_at = 5;
+        let mut low_today = todo(
+            4,
+            "low today",
+            Priority::Low,
+            Some("2026-12-15"),
+            INBOX_LIST_ID,
+        );
+        low_today.created_at = 30;
+        let mut done_old = todo(
+            5,
+            "done old",
+            Priority::Low,
+            Some("2026-12-01"),
+            INBOX_LIST_ID,
+        );
+        done_old.completed = true;
+        done_old.completed_at = Some(100);
+        let mut done_new = todo(
+            6,
+            "done new",
+            Priority::Low,
+            Some("2026-12-01"),
+            INBOX_LIST_ID,
+        );
+        done_new.completed = true;
+        done_new.completed_at = Some(200);
+
+        let mut todos = vec![no_due, done_old, low_today, later, done_new, high_today];
+        sort_todos(&mut todos);
+        let ids: Vec<i64> = todos.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![3, 4, 1, 2, 6, 5]);
+    }
+
+    #[test]
+    fn risk_dates_mark_only_unfinished_overdue_tasks() {
+        let mut risky = todo(1, "有风险", Priority::Medium, None, INBOX_LIST_ID);
+        risky.risk_date = Some("2026-12-14".to_string());
+        let mut safe = todo(2, "未到期", Priority::Medium, None, INBOX_LIST_ID);
+        safe.risk_date = Some("2026-12-15".to_string());
+        let mut done = todo(3, "已完成", Priority::Medium, None, INBOX_LIST_ID);
+        done.risk_date = Some("2026-12-01".to_string());
+        done.completed = true;
+        let plain = todo(4, "无阈值", Priority::Medium, None, INBOX_LIST_ID);
+
+        assert!(is_at_risk(&risky, "2026-12-15"));
+        assert!(!is_at_risk(&safe, "2026-12-15"));
+        assert!(!is_at_risk(&done, "2026-12-15"));
+        assert!(!is_at_risk(&plain, "2026-12-15"));
+    }
+
+    #[test]
+    fn counts_tasks_for_sidebar_badges() {
+        let mut overdue_done = todo(
+            1,
+            "done",
+            Priority::Medium,
+            Some("2026-12-10"),
+            INBOX_LIST_ID,
+        );
+        overdue_done.completed = true;
+        let todos = vec![
+            todo(
+                2,
+                "overdue",
+                Priority::Medium,
+                Some("2026-12-14"),
+                INBOX_LIST_ID,
+            ),
+            todo(3, "today", Priority::High, Some("2026-12-15"), 2),
+            todo(4, "upcoming", Priority::Low, Some("2026-12-18"), 2),
+            todo(5, "someday", Priority::Medium, None, 2),
+            overdue_done,
+        ];
+
+        let counts = view_counts(&todos, "2026-12-15");
+        assert_eq!(
+            counts,
+            ViewCounts {
+                all: 4,
+                today: 2,
+                upcoming: 1,
+                completed: 1
+            }
+        );
+        assert_eq!(list_open_count(&todos, 2), 3);
+        assert_eq!(list_open_count(&todos, INBOX_LIST_ID), 1);
+    }
+}

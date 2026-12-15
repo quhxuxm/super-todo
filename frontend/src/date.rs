@@ -1,0 +1,245 @@
+//! Calendar helpers. Due dates travel as `YYYY-MM-DD` strings, so we convert
+//! to a day number for arithmetic and read "today" from the browser's local
+//! clock (which follows the user's system timezone).
+
+const WEEKDAYS: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+/// Local calendar date for right now, in `YYYY-MM-DD`.
+pub fn today_iso() -> String {
+    let now = js_sys::Date::new_0();
+    format!(
+        "{:04}-{:02}-{:02}",
+        now.get_full_year(),
+        now.get_month() + 1,
+        now.get_date()
+    )
+}
+
+/// A friendly sidebar/header date such as `12月15日 · 周二`.
+pub fn today_label() -> String {
+    let today = today_iso();
+    let (_, month, day) = parse_iso(&today).unwrap_or((2026, 1, 1));
+    format!("{month}月{day}日 · {}", weekday_cn(&today))
+}
+
+pub fn add_days(iso: &str, delta: i64) -> String {
+    let Some((year, month, day)) = parse_iso(iso) else {
+        return iso.to_string();
+    };
+    let (year, month, day) = civil_from_days(days_from_civil(year, month, day) + delta);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Difference `a - b` in whole calendar days.
+pub fn diff_days(a: &str, b: &str) -> i64 {
+    match (parse_iso(a), parse_iso(b)) {
+        (Some(a), Some(b)) => days_from_civil(a.0, a.1, a.2) - days_from_civil(b.0, b.1, b.2),
+        _ => 0,
+    }
+}
+
+/// Label for the group headers in "即将到来".
+pub fn upcoming_group_label(due: &str, today: &str) -> String {
+    let Some((year, month, day)) = parse_iso(due) else {
+        return due.to_string();
+    };
+    let delta = diff_days(due, today);
+    let weekday = weekday_cn(due);
+    let same_year = parse_iso(today).map(|t| t.0) == Some(year);
+    match delta {
+        1 => format!("明天 · {month}月{day}日"),
+        2 => format!("后天 · {month}月{day}日"),
+        3..=6 => format!("{weekday} · {month}月{day}日"),
+        _ if same_year => format!("{weekday} · {month}月{day}日"),
+        _ => format!("{year}年{month}月{day}日 · {weekday}"),
+    }
+}
+
+/// Returns the text and visual state (`normal`, `today`, `overdue`) for a due
+/// date pill. Completed tasks always use the neutral style.
+pub fn due_pill(due: &str, today: &str, completed: bool) -> (String, &'static str) {
+    let Some((year, month, day)) = parse_iso(due) else {
+        return (due.to_string(), "normal");
+    };
+    let same_year = parse_iso(today).map(|t| t.0) == Some(year);
+
+    if completed {
+        let text = if same_year {
+            format!("{month}月{day}日")
+        } else {
+            format!("{year}年{month}月{day}日")
+        };
+        return (text, "normal");
+    }
+
+    match diff_days(due, today) {
+        0 => ("今天".to_string(), "today"),
+        delta if delta < 0 => (format!("逾期 {} 天", -delta), "overdue"),
+        1 => ("明天".to_string(), "normal"),
+        2 => ("后天".to_string(), "normal"),
+        delta if (3..=6).contains(&delta) => {
+            (format!("{} · {month}月{day}日", weekday_cn(due)), "normal")
+        }
+        _ if same_year => (format!("{month}月{day}日"), "normal"),
+        _ => (format!("{year}年{month}月{day}日"), "normal"),
+    }
+}
+
+/// Short label for a risk threshold that has already been exceeded.
+pub fn risk_pill(risk: &str, today: &str) -> String {
+    let days = diff_days(today, risk);
+    if days > 0 {
+        format!("风险 · 超期 {days} 天")
+    } else {
+        "风险".to_string()
+    }
+}
+
+/// Main label and secondary hint for the prominent date field card.
+pub fn date_field_summary(iso: &str, today: &str) -> (String, String) {
+    let Some((year, month, day)) = parse_iso(iso) else {
+        return (iso.to_string(), String::new());
+    };
+    let weekday = weekday_cn(iso);
+    let relative = match diff_days(iso, today) {
+        0 => "今天".to_string(),
+        1 => "明天".to_string(),
+        2 => "后天".to_string(),
+        delta if delta < 0 => format!("已逾期 {} 天", -delta),
+        _ => String::new(),
+    };
+    let main = format!("{year}年{month}月{day}日");
+    let hint = if relative.is_empty() {
+        format!("{weekday} · 点击可修改")
+    } else {
+        format!("{weekday} · {relative}")
+    };
+    (main, hint)
+}
+
+/// Compact due label for tight spaces such as graph nodes: keeps the urgent
+/// words ("今天", "明天", "逾期 N 天") but drops weekday/long-year decoration.
+pub fn short_due_pill(due: &str, today: &str, completed: bool) -> (String, &'static str) {
+    let Some((year, month, day)) = parse_iso(due) else {
+        return (due.to_string(), "normal");
+    };
+    let same_year = parse_iso(today).map(|t| t.0) == Some(year);
+    if completed {
+        let text = if same_year {
+            format!("{month}月{day}日")
+        } else {
+            format!("{year}年{month}月{day}日")
+        };
+        return (text, "normal");
+    }
+    match diff_days(due, today) {
+        0 => ("今天".to_string(), "today"),
+        delta if delta < 0 => (format!("逾期 {} 天", -delta), "overdue"),
+        1 => ("明天".to_string(), "normal"),
+        2 => ("后天".to_string(), "normal"),
+        _ if same_year => (format!("{month}月{day}日"), "normal"),
+        _ => (format!("{year}年{month}月{day}日"), "normal"),
+    }
+}
+
+/// Local timestamp such as `12月15日 09:32`, used for the last sync label.
+pub fn format_sync_time(timestamp_ms: i64) -> String {
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp_ms as f64));
+    format!(
+        "{}月{}日 {:02}:{:02}",
+        date.get_month() + 1,
+        date.get_date(),
+        date.get_hours(),
+        date.get_minutes()
+    )
+}
+
+/// Formats a completion timestamp (milliseconds since epoch) in local time.
+pub fn format_completed(timestamp_ms: i64) -> String {
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp_ms as f64));
+    format!(
+        "完成于 {}月{}日 {:02}:{:02}",
+        date.get_month() + 1,
+        date.get_date(),
+        date.get_hours(),
+        date.get_minutes()
+    )
+}
+
+pub fn parse_iso_date(iso: &str) -> Option<(i64, i64, i64)> {
+    parse_iso(iso)
+}
+
+pub fn iso_from_parts(year: i64, month: i64, day: i64) -> String {
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Shifts a (year, month) pair by `delta` months, normalizing across years.
+pub fn shift_month(year: i64, month: i64, delta: i64) -> (i64, i64) {
+    let total = year * 12 + (month - 1) + delta;
+    (total.div_euclid(12), total.rem_euclid(12) + 1)
+}
+
+/// All day cells for a month view, Monday first. Includes adjacent-month days
+/// so the grid is complete, with only the weeks needed for that month.
+pub fn month_calendar_days(year: i64, month: i64) -> Vec<(i64, i64, i64)> {
+    let Some((y, m, _)) = parse_iso(&iso_from_parts(year, month, 1)) else {
+        return Vec::new();
+    };
+    let first_days = days_from_civil(y, m, 1);
+    let leading = (first_days + 3).rem_euclid(7); // Monday = 0 .. Sunday = 6
+    let (next_year, next_month) = shift_month(y, m, 1);
+    let days_in_month = days_from_civil(next_year, next_month, 1) - first_days;
+    let needed = leading + days_in_month;
+    let rows = (needed + 6) / 7;
+    let start = first_days - leading;
+    (0..rows * 7)
+        .map(|offset| civil_from_days(start + offset))
+        .collect()
+}
+
+pub fn weekday_cn(iso: &str) -> &'static str {
+    let Some((year, month, day)) = parse_iso(iso) else {
+        return "";
+    };
+    let days = days_from_civil(year, month, day);
+    let index = (days + 4).rem_euclid(7) as usize;
+    WEEKDAYS[index]
+}
+
+fn parse_iso(iso: &str) -> Option<(i64, i64, i64)> {
+    let mut parts = iso.split('-');
+    let year = parts.next()?.parse().ok()?;
+    let month = parts.next()?.parse().ok()?;
+    let day = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date.
+/// Algorithm by Howard Hinnant, public domain.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - if month <= 2 { 1 } else { 0 };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let month_prime = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * month_prime + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let month_prime = (5 * doy + 2) / 153;
+    let day = doy - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    let year = year + if month <= 2 { 1 } else { 0 };
+    (year, month, day)
+}

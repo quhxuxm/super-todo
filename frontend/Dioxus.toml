@@ -1,0 +1,13 @@
+[application]
+name = "super-todo"
+asset_dir = "public"
+
+[web.app]
+title = "Super Todo"
+
+[web.watcher]
+index_on_404 = false
+watch_path = ["src", "assets", "public"]
+
+[web.wasm_opt]
+level = "4"

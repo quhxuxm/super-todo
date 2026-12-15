@@ -1,1 +1,265 @@
-# super-todo
+# Super Todo
+
+一个使用 **Rust + Tauri 2 + Dioxus 0.7 + SQLite** 构建的跨平台待办应用，支持 macOS、Windows、Linux 与 Android。除了常规项目与任务管理，它支持在任务之间建立**前置依赖**（有向无环图），提供按项目切换、可拖动浏览的**项目依赖图谱**，还可以选择性地开启 **GitHub 远程同步**，把本地 SQLite 直接备份到你的私有 GitHub Gist。
+
+界面由 Dioxus 编译为 WebAssembly，后端通过 Tauri 命令读写本机 SQLite；不依赖任何在线服务，只有在你主动开启 GitHub 同步后才会访问 GitHub API。
+
+![Super Todo 项目依赖图谱](docs/graph-overview.png)
+
+## 功能
+
+### 任务依赖
+
+- **设置前置依赖**：在任务编辑弹窗的「前置依赖」区域搜索并添加必须先完成的任务；一个任务可以有多个前置，也可以被多个后续任务依赖
+- **创建依赖任务**：在前置依赖区域点击「创建依赖任务」会打开完整的新任务编辑弹窗（标题、备注、所属项目、截止日期、优先级）；保存后自动创建任务并选为当前任务的前置依赖，同时保留原编辑弹窗中尚未保存的内容；取消或按 `Esc` 仅关闭新建弹窗并返回原任务编辑框；已完成任务不提供创建入口
+- **阻塞保护**：存在未完成前置时，任务显示「等待 N 项前置」，复选框被锁定且后端会拒绝直接完成
+- **完成不变量**：已完成任务不能新增未完成的前置；要恢复一个前置任务，必须先恢复所有已完成的下游任务
+- **循环依赖防护**：后端校验 + 编辑弹窗候选列表双重拦截；会形成循环或违反完成不变量的候选任务不可选择并显示原因
+- **自动清理与撤销恢复**：删除任务会级联移除相关依赖边；点击 Toast 的「撤销」会同时恢复任务本身、它的前置依赖和依赖它的后续任务
+- **列表状态可见**：任务行显示等待 / 前置已就绪 / 被 N 项依赖等标签
+
+### 项目依赖图谱
+
+- 侧栏「依赖图谱」视图：参与依赖的任务按拓扑层级**从左到右**排布，箭头由前置任务指向后续任务
+- **按项目切换**：图谱顶部只列出各个项目，默认接续最近查看的项目；每个项目拥有独立图谱，只绘制项目内部的依赖边；跨项目前置仍计入任务状态，并在检查面板中标注所属项目
+- **大画布拖拽**：画布铺满标题下方的可用空间且不显示滚动条，按住空白处即可平移查看超出区域
+- 节点状态一目了然：绿色已完成、琥珀色虚线框等待中、珊瑚色圆点可开始
+- 连线区分「前置已完成」（绿色实线）与「前置未完成」（琥珀色虚线）
+- **点击节点聚焦完整链路**：高亮它的全部上游前置与下游后续，淡化无关任务与连线
+- 底部检查面板展示任务状态、前置/后续任务列表，可直接在面板中「标记为完成 / 恢复为待办」或「编辑任务与依赖」
+- 尚未参与依赖的任务整理为「独立任务」快捷入口，点击即可打开编辑弹窗添加依赖
+- 支持搜索过滤、空状态引导；画布无滚动条，可按住空白处拖拽平移
+
+![点击节点高亮上下游链路并打开检查面板](docs/graph.png)
+
+### GitHub 远程同步（可选）
+
+- **默认关闭**：不开启时所有数据只保存在本机 SQLite，不产生任何网络请求
+- **一键开启**：在「GitHub 远程同步」弹窗中开启开关、填写访问令牌并保存，即可把本地 SQLite 以 `VACUUM INTO` 生成一致性快照，base64 编码后上传为**私有 GitHub Gist** 中的 `super-todo.db.b64`
+- **自动同步**：开启后每次成功的数据变更（新增/编辑/完成/删除/撤销/项目变更）都会自动后台上传；上传期间的连续修改会合并为一次补传，不并发、不阻塞界面
+- **手动同步**：在同步设置中点击「保存并同步」立即上传；失败时会显示明确的 Toast 错误并保留本机数据
+- **侧栏状态**：底部常驻显示「仅保存在本机 / 正在同步 / GitHub 已同步 / GitHub 同步失败」，点击即可打开同步设置
+- **错误可读**：令牌无效（401）、缺少 `gist` 权限或限流（403）、Gist 被删除（404）、网络不可用等情况有对应中文提示
+- **令牌安全**：访问令牌只保存在本机配置文件中，不会写入 SQLite，不会返回给前端回显，也不会随备份上传
+- 当前版本为**本地 → GitHub 的单向备份上传**，不会用远端内容覆盖本地数据
+
+![GitHub 远程同步设置](docs/sync.png)
+
+### Android 应用
+
+- 与桌面端共用同一套 Dioxus 界面、Rust 后端、SQLite 数据库、依赖图谱与 GitHub 同步逻辑，使用 Android 系统 WebView 运行
+- 针对手机和平板重新排版：侧栏折叠为顶部横向导航与项目条，任务编辑/删除按钮在触屏上常驻显示，输入框使用 16px 字体避免 WebView 自动缩放，并适配刘海/手势条安全区域
+- 切换视图时不会自动弹出软键盘；依赖图谱可通过拖拽平移，弹窗与检查面板自适应窄屏并支持内部滚动
+- 支持屏幕旋转：手机竖屏/横屏与平板宽屏均使用触控友好的布局
+- 已在 Android 模拟器（API 35 / arm64-v8a）中实际安装运行，验证了任务增删修改、SQLite 持久化、依赖关系/图谱、同步设置保存与真实 GitHub API 请求（无效令牌返回 401 并正确提示）
+
+![Android 手机界面](docs/android.png)
+
+### 项目与任务
+
+- **智能视图**：全部任务、今天（含逾期）、即将到来、已完成
+- **项目组织**：每个任务都必须属于一个项目；未指定或项目不可用时自动归入「默认项目」；项目视图显示待办数量
+- **自定义项目**：新建、改名、换色、删除；删除项目时任务自动移入「默认项目」，依赖关系保持不变
+- **任务管理**：快速添加、编辑标题/备注、优先级（低/中/高）、截止日期、所属项目、完成/恢复
+- **视图分组**：今天按「已逾期 / 今天」分组，即将到来按日期分组，项目内区分「待完成 / 已完成」
+- **搜索**：按标题与备注实时过滤（不区分大小写），支持 `/` 与 `⌘K` / `Ctrl+K` 聚焦搜索框
+- **完成项目**：项目视图提供「完成项目」按钮，一次把项目内所有未完成任务标记为已完成；操作前有确认弹窗并显示任务数量，其他项目不受影响
+- **安全删除**：单条删除提供 6.5 秒「撤销」；删除项目与清除已完成均有确认弹窗
+- **本地持久化**：SQLite（WAL 模式）+ 数据库迁移 + 默认项目种子；重启后任务、项目与依赖关系仍在
+- **界面细节**：自适应窗口（最小 980×660）、自定义大尺寸日历选择器（月份切换、周一到周日网格、今天/清除快捷操作，桌面与移动端一致）、醒目的日期卡片与「今天 / 明天」快捷按钮、空状态、加载/错误重试、操作 Toast、`prefers-reduced-motion` 适配、应用图标
+
+![任务列表中的依赖状态](docs/preview.png)
+
+## 依赖规则
+
+依赖边 `todo -> depends_on` 表示「`todo` 的前置是 `depends_on`」。系统始终保持以下不变量：
+
+1. 依赖图必须是有向无环图：不能依赖自己，也不能形成直接或间接循环。
+2. 未完成的任务只有在所有直接前置都完成后才能被完成。
+3. 已完成的任务只能依赖已完成的任务；「完成项目」批量操作是唯一例外，会忽略未完成的跨项目前置依赖。
+4. 若一个已完成任务仍被某个已完成的下游任务依赖，则它不能被恢复为待办；需先恢复下游任务。
+5. 删除任务会级联删除所有相关依赖边；撤销删除时，仍有效的原始依赖边一并恢复。
+
+校验在 Rust 后端（`src-tauri/src/db.rs`）和共享核心库（`crates/todo-core/src/graph.rs`）中完成；浏览器预览用的 localStorage 模拟后端也实现了相同规则。
+
+## 技术架构
+
+```
+super-todo/
+├── crates/todo-core/               # 共享领域模型与纯逻辑（可在宿主机测试）
+│   ├── src/lib.rs                  # 任务/项目模型、校验、排序、筛选、统计、IPC 输入类型
+│   ├── src/graph.rs                # 依赖 DAG 校验、阻塞/后续计算、拓扑分层布局算法
+│   └── src/sync.rs                 # GitHub 同步设置/结果等跨前后端类型（不含令牌）
+├── src-tauri/                      # Tauri 2 后端
+│   ├── src/db.rs                   # rusqlite 数据访问、事务、级联、VACUUM INTO 快照
+│   ├── src/github.rs               # 同步配置存储、私有 Gist 上传、错误映射与单元测试
+│   ├── src/lib.rs                  # #[tauri::command]、状态管理与异步同步命令
+│   ├── tauri.conf.json             # 窗口、构建钩子与打包配置
+│   └── gen/android/                # Tauri Android 工程（Gradle、MainActivity、图标、Manifest）
+├── frontend/                       # Dioxus 0.7 Web 前端（WASM）
+│   ├── src/main.rs                 # 应用状态、事件处理、自动同步调度、Toast
+│   ├── src/components/graph.rs     # 项目依赖图谱（SVG 连线 + 节点 + 检查面板）
+│   ├── src/components/sync_modal.rs# GitHub 同步设置弹窗
+│   ├── src/components/             # Sidebar / Composer / TaskRow / Modals / Icons
+│   ├── src/api.rs                  # 类型化 IPC 调用
+│   ├── src/date.rs                 # 本地日期、相对日期与紧凑日期标签
+│   ├── assets/main.css             # 全部界面样式
+│   └── public/bridge.js            # Tauri IPC 桥接 + 浏览器预览用 localStorage mock
+└── docs/                           # README 截图
+```
+
+数据流：
+
+1. `cargo tauri dev` 启动 `dx serve`（开发服务器，端口 `1420`），随后运行桌面窗口。
+2. 前端通过 `bridge.js` 调用 `window.__TAURI_INTERNALS__.invoke`，将命令参数序列化为 JSON。
+3. Tauri 命令在 `Mutex<Database>` 上执行 SQLite 操作，并返回完整的 `AppSnapshot { lists, todos, dependencies }`；前端无需处理局部状态合并。
+4. 同步开启时，每次本地写入成功后前端调用 `github_sync_now`；后端短暂加锁导出快照，释放数据库锁后异步发起 HTTPS 请求，不阻塞窗口。
+5. `cargo tauri build` 时，`dx build --release --web` 将 WASM、JS、CSS 输出到 `frontend/target/dx/super-todo-ui/release/web/public`，Tauri 会把该目录嵌入安装包。
+
+所有 Tauri 命令：
+
+`bootstrap`、`create_todo`、`update_todo`、`toggle_todo`、`delete_todo`、`restore_todo`、`clear_completed`、`create_list`、`update_list`、`delete_list`、`github_sync_get_settings`、`github_sync_save_settings`、`github_sync_now`。
+
+其中 `update_todo` 的 `dependsOnIds` 为 `null` 时保留原有依赖，传入数组时整体替换该任务的前置依赖；`restore_todo` 接收 `{ todo, dependsOnIds, dependentIds }` 以支持带依赖的撤销。
+
+## 跨平台支持（macOS · Windows · Linux · Android）
+
+应用的全部功能（任务、依赖图谱、GitHub 同步）在四个平台上使用同一套核心代码：
+
+- 界面：Tauri 2 使用系统 WebView（macOS WKWebView、Windows WebView2、Linux WebKitGTK、Android 系统 WebView），Dioxus 输出标准 WASM/JS/CSS
+- 数据库：`rusqlite` 使用内置 `bundled` SQLite，不依赖系统 SQLite；快照导出对 Windows 路径分隔符做了归一化；Android 上同样直接使用应用私有目录中的 `super-todo.db`
+- 网络：`reqwest` + `rustls`（ring），不依赖系统 OpenSSL；桌面端与 Android 使用同一套 HTTPS 实现
+- 配置：通过 Tauri 的 `app_data_dir` / `app_config_dir` 获取各平台标准目录；Unix（macOS/Linux/Android）下同步配置文件权限设为 `0600`，Windows 下保存在当前用户配置目录
+- 移动端：Tauri Android 工程位于 `src-tauri/gen/android/`，Manifest 已声明 `INTERNET` 权限；`< 940px` 使用触控顶栏布局，`hover: none` 设备上常驻操作按钮
+- 打包：桌面端使用 `cargo tauri build`，Android 使用 `cargo tauri android build`
+
+| 平台 | 构建依赖 | 默认数据 / 配置目录 | 典型产物 |
+| --- | --- | --- | --- |
+| macOS | Xcode Command Line Tools | `~/Library/Application Support/com.supertodo.desktop/` | `.app`、`.dmg` |
+| Windows | MSVC Build Tools、WebView2 Runtime | `%APPDATA%\com.supertodo.desktop\` | `.msi`、NSIS `.exe` |
+| Linux | `libwebkit2gtk-4.1-dev`、`libgtk-3-dev`、`libayatana-appindicator3-dev`、`librsvg2-dev`、`patchelf` 等（见 Tauri prerequisites） | `~/.local/share/com.supertodo.desktop/`（数据）、`~/.config/com.supertodo.desktop/`（配置） | `.deb`、`.rpm`、`.AppImage`（取决于系统工具） |
+| Android | JDK 17+（已验证 JDK 25）、Android SDK（Platform 37 / Build Tools）、NDK 28、Rust Android targets、Gradle（wrapper 自动下载） | `/data/user/0/com.supertodo.desktop/`（`super-todo.db` 与 `github-sync.json`） | Debug/Release `.apk`、`.aab` |
+
+> 本项目在 macOS（Apple Silicon）上完成了桌面打包与真实桌面交互验证，并在 Android 模拟器（API 35）中完成了 APK 构建、安装、运行与 GitHub 请求验证。Windows 与 Linux 版本使用跨平台 API 和依赖，但未在对应系统上实际运行验证，需在对应系统准备环境后执行相同构建命令。
+
+## GitHub 远程同步配置说明
+
+1. 在 GitHub 创建 **classic Personal Access Token**，只勾选 `gist` 权限（GitHub 的 Gist API 不支持 fine-grained token）。
+2. 点击侧栏底部的「仅保存在本机 · 同步设置」，或同步状态文字。
+3. 打开「使用 GitHub 远程同步」开关，粘贴令牌。Gist ID 留空即可，首次上传会自动创建一个**私有** Gist。
+4. 点击「保存并同步」。成功后侧栏显示「GitHub 已同步」，弹窗中可看到上次同步时间与 Gist ID；之后每次本地修改都会自动上传。
+5. 如果复用已有 Gist，填入其十六进制 ID 即可；清空 Gist ID 后下次同步会创建新的私有 Gist。
+
+备份文件为 `super-todo.db.b64`，内容是 `VACUUM INTO` 导出的完整 SQLite 文件的 base64 文本，仅在私有 Gist 中可见。
+
+同步相关文件：
+
+- 配置文件（含令牌）：数据/配置目录下的 `github-sync.json`。字段包括 `enabled`、`token`、`gist_id`、`last_sync_at`、`last_sync_error`。它**不在** SQLite 中，也不会被上传；前端只能读取 `token_configured` 布尔值。
+- 本地数据库：`super-todo.db`。上传前会生成临时导出文件，读取后立即删除，不残留临时文件。
+
+## 环境要求
+
+- Rust 稳定版（本项目验证于 Rust 1.100）与 `wasm32-unknown-unknown` 目标
+- Dioxus CLI `dx` 0.7.x：`cargo binstall dioxus-cli` 或 `cargo install dioxus-cli`
+- Tauri CLI 2.x：`cargo install tauri-cli --version "^2"`
+- 平台依赖：macOS 需 Xcode Command Line Tools；Windows 需 MSVC 工具链与 WebView2；Linux 需 WebKitGTK 4.1 等（见 [Tauri prerequisites](https://tauri.app/start/prerequisites/)）
+- Android：JDK 17+、Android SDK、NDK、Gradle（Tauri CLI 会使用 `ANDROID_HOME` / `NDK_HOME`），以及 `rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android`
+
+```bash
+rustup target add wasm32-unknown-unknown
+```
+
+## 快速开始
+
+在仓库根目录执行：
+
+```bash
+# 开发模式：启动 dx serve 并打开桌面窗口（支持前端热重载）
+cargo tauri dev
+
+# 生产构建：在 macOS 上生成 .app 与 .dmg；在 Windows / Linux 上生成对应安装包
+cargo tauri build
+```
+
+macOS / Apple Silicon 构建产物：
+
+- `src-tauri/target/release/bundle/macos/Super Todo.app`
+- `src-tauri/target/release/bundle/dmg/Super Todo_0.1.0_aarch64.dmg`
+
+Windows 与 Linux 的产物位于 `src-tauri/target/release/bundle/` 下对应格式的目录。
+
+### Android 构建
+
+仓库已包含初始化好的 `src-tauri/gen/android` 工程，无需再次执行 `android init`。构建调试 APK：
+
+```bash
+cargo tauri android build --debug --apk --target aarch64
+```
+
+产物位于：
+
+- `src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk`
+
+安装到已连接设备或模拟器：
+
+```bash
+adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+adb shell am start -n com.supertodo.desktop/.MainActivity
+```
+
+开发调试可使用 `cargo tauri android dev`。正式发布执行 `cargo tauri android build --apk --aab`，并按 Tauri Android 文档配置 `keystore.properties` 签名；默认去掉 `--target` 会构建全部 ABI（arm64-v8a、armeabi-v7a、x86、x86_64）。如本机缺少 `src-tauri/gen/android`，可用 `cargo tauri android init --ci` 重新生成。
+
+### 仅浏览器预览前端
+
+没有 Tauri 运行时也可以调试界面：
+
+```bash
+cd frontend
+dx serve --web
+```
+
+此时 `bridge.js` 会自动切换到 localStorage 模拟后端（包含项目、任务、依赖图校验、撤销恢复与模拟 GitHub 同步状态），数据只保存在浏览器中；通过 `cargo tauri dev` 打开桌面应用时始终使用 Rust + SQLite + 真实 GitHub API 后端。
+
+### 测试与检查
+
+```bash
+cd crates/todo-core && cargo test                  # 校验、筛选、排序、DAG 规则与图谱布局
+cd src-tauri && cargo test --lib                   # SQLite、依赖、VACUUM 快照、同步配置/权限/错误映射、Tauri mock IPC 冒烟测试
+cd frontend && cargo check --target wasm32-unknown-unknown
+```
+
+## 键盘操作
+
+| 操作 | 快捷键 / 行为 |
+| --- | --- |
+| 快速添加任务 | 在输入框按 `Enter` |
+| 聚焦搜索 | `/`（非输入状态）或 `⌘K` / `Ctrl+K` |
+| 打开任务编辑 | 点击任务正文，或聚焦任务后按 `Enter` |
+| 关闭弹窗 | `Esc` 或点击遮罩 |
+| 保存编辑 | 在编辑弹窗中按 `Enter`（备注框内换行，使用「保存修改」按钮） |
+| 图谱聚焦节点 | 点击节点；点击空白处取消聚焦；点击检查面板中的任务标签跳转 |
+
+在「今天」视图添加任务时，截止日期默认为今天；在「即将到来」视图添加时默认为明天；在项目视图添加时自动归入当前项目；未指定项目时回落到「默认项目」。
+
+## 数据存储
+
+- 位置：Tauri 应用数据目录下的 `com.supertodo.desktop/`
+  - macOS：`~/Library/Application Support/com.supertodo.desktop/`
+  - Windows：`%APPDATA%\com.supertodo.desktop\`
+  - Linux：`~/.local/share/com.supertodo.desktop/`（数据），`~/.config/com.supertodo.desktop/`（同步配置）
+  - Android：`/data/user/0/com.supertodo.desktop/`（应用私有目录，`super-todo.db` 与 `github-sync.json` 位于此处）
+- SQLite 表：`lists`、`todos`、`todo_dependencies(todo_id, depends_on_id, created_at)`；外键 `ON DELETE CASCADE` 保证删除任务时依赖边自动清理；数据库版本 `user_version = 2`
+- 同步配置：`github-sync.json`，与数据库分开保存
+- 首次启动自动创建 3 个项目：默认项目（不可删除）、工作、生活；旧版本的「收集箱」会自动重命名为「默认项目」
+- 时间戳为 Unix 毫秒；截止日期使用本地日历日 `YYYY-MM-DD`
+
+## 说明
+
+- `dx` 0.7.12 与 crates.io 上的 `dioxus` 0.7.10 属于同一 0.7 系列，但 CLI 的补丁版本检查会打印 `dx and dioxus versions are incompatible!` 警告；这是上游已知的过严检查，不影响构建和运行（见 Dioxus 讨论 #5454）。若要消除该提示，可安装与依赖一致的 `dioxus-cli 0.7.10`。
+- `frontend/public/bridge.js` 中的 localStorage 模拟后端与模拟 GitHub 同步仅用于无 Tauri 运行时的浏览器预览；桌面端不会执行该路径。
+- 本仓库的自动化测试不会访问真实 GitHub：真实桌面与 Android 验证覆盖了快照导出、异步请求、401 鉴权失败映射与配置权限；真实 Gist 创建/更新需要你填入自己的 `gist` 权限令牌。
+- Android 验证记录：`cargo tauri android build --debug --apk --target aarch64` 成功生成 APK，在 API 35 arm64 模拟器中安装启动，通过 `adb` 实际操作验证了新增任务并写入私有 SQLite、打开同步设置并发出真实 GitHub API 请求、配置以 `0600` 权限落盘且令牌不进入 SQLite。
+
+## License
+
+[MIT](LICENSE)

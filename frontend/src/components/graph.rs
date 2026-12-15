@@ -1,0 +1,915 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
+
+use dioxus::html::geometry::PixelsVector2D;
+use dioxus::html::input_data::MouseButton;
+use dioxus::html::{MountedData, ScrollBehavior};
+use dioxus::prelude::*;
+use super_todo_core::{
+    critical_path, dependency_ancestors, dependency_descendants, direct_dependencies,
+    direct_dependents, is_at_risk, layout_dependency_graph, project_graph_scope, Todo,
+    TodoDependency, TodoList,
+};
+
+use crate::components::icons::Icon;
+use crate::{date, shorten};
+
+const NODE_WIDTH: f32 = 208.0;
+const NODE_HEIGHT: f32 = 94.0;
+const COLUMN_GAP: f32 = 86.0;
+const ROW_GAP: f32 = 26.0;
+const CANVAS_PAD: f32 = 24.0;
+
+struct GraphNodeView {
+    id: i64,
+    title: String,
+    class: String,
+    style: String,
+    completed: bool,
+    blocked: bool,
+    status: String,
+    list_name: String,
+    list_color: String,
+    due_label: Option<String>,
+    due_state: &'static str,
+    at_risk: bool,
+}
+
+struct GraphEdgeView {
+    key: String,
+    path: String,
+    arrow_path: String,
+    class: String,
+    arrow_class: String,
+}
+
+/// Dependency map for one project: tasks are placed in topological columns
+/// (prerequisites on the left, dependents on the right), joined by arrows from
+/// prerequisite to dependent. Only edges that stay inside the project are drawn;
+/// cross-project prerequisites are still counted in states and surfaced in the
+/// inspector. Selecting a node highlights its whole upstream/downstream chain.
+#[component]
+pub fn GraphView(
+    todos: Vec<Todo>,
+    all_todos: Vec<Todo>,
+    lists: Vec<TodoList>,
+    dependencies: Vec<TodoDependency>,
+    project_id: i64,
+    today: String,
+    on_edit: EventHandler<Todo>,
+    on_toggle: EventHandler<i64>,
+    on_open_all: EventHandler<()>,
+) -> Element {
+    let mut selected = use_signal(|| None::<i64>);
+    let mut mounted = use_signal(|| None::<Rc<MountedData>>);
+    let mut viewport = use_signal(|| (0.0f32, 0.0f32));
+    let mut drag_origin = use_signal(|| None::<(f64, f64, f64, f64)>);
+    let mut panning = use_signal(|| false);
+    let mut pointer_active = use_signal(|| false);
+    let mut zoom = use_signal(|| 1.0_f32);
+    let mut critical_mode = use_signal(|| false);
+
+    use_effect(move || {
+        let _ = project_id;
+        zoom.set(1.0);
+        critical_mode.set(false);
+        selected.set(None);
+    });
+
+    // Keep the project's tasks (still subject to the search box) and only the
+    // edges whose two ends belong to this project.
+    let (scoped_todos, scoped_dependencies) =
+        project_graph_scope(&todos, &dependencies, project_id);
+    let visible_ids: HashSet<i64> = scoped_todos.iter().map(|todo| todo.id).collect();
+    let mut seen_edges: BTreeSet<(i64, i64)> = BTreeSet::new();
+    let visible_deps: Vec<TodoDependency> = scoped_dependencies
+        .into_iter()
+        .filter(|edge| {
+            edge.todo_id != edge.depends_on_id
+                && visible_ids.contains(&edge.todo_id)
+                && visible_ids.contains(&edge.depends_on_id)
+                && seen_edges.insert((edge.todo_id, edge.depends_on_id))
+        })
+        .collect();
+
+    let involved: BTreeSet<i64> = visible_deps
+        .iter()
+        .flat_map(|edge| [edge.todo_id, edge.depends_on_id])
+        .collect();
+    let connected_todos: Vec<Todo> = scoped_todos
+        .iter()
+        .filter(|todo| involved.contains(&todo.id))
+        .cloned()
+        .collect();
+    let isolated_todos: Vec<Todo> = scoped_todos
+        .iter()
+        .filter(|todo| !involved.contains(&todo.id))
+        .cloned()
+        .collect();
+    let has_graph = !connected_todos.is_empty();
+    let project_empty = scoped_todos.is_empty();
+
+    let connected_ids: Vec<i64> = connected_todos.iter().map(|todo| todo.id).collect();
+    let layout = layout_dependency_graph(&connected_ids, &visible_deps);
+    let by_id: HashMap<i64, &Todo> = connected_todos.iter().map(|todo| (todo.id, todo)).collect();
+    let all_by_id: HashMap<i64, &Todo> = all_todos.iter().map(|todo| (todo.id, todo)).collect();
+    let list_by_id: HashMap<i64, &TodoList> = lists.iter().map(|list| (list.id, list)).collect();
+    let project_name = list_by_id
+        .get(&project_id)
+        .map(|list| list.name.clone())
+        .unwrap_or_else(|| "未分组".to_string());
+
+    let critical = critical_path(&connected_ids, &visible_deps);
+    let critical_ids: HashSet<i64> = critical.todo_ids.iter().copied().collect();
+    let critical_edges: BTreeSet<(i64, i64)> = critical
+        .todo_ids
+        .windows(2)
+        .map(|pair| (pair[1], pair[0]))
+        .collect();
+    let critical_todos: Vec<Todo> = critical
+        .todo_ids
+        .iter()
+        .filter_map(|id| by_id.get(id).map(|todo| (*todo).clone()))
+        .collect();
+    let critical_risk_count = critical_todos
+        .iter()
+        .filter(|todo| is_at_risk(todo, &today))
+        .count();
+    let show_critical = critical_mode() && critical.length >= 2;
+
+    let selected_id = selected().filter(|id| involved.contains(id));
+    let related: BTreeSet<i64> = match selected_id {
+        Some(id) => {
+            let mut set = dependency_ancestors(id, &visible_deps);
+            set.extend(dependency_descendants(id, &visible_deps));
+            set.insert(id);
+            set
+        }
+        None => BTreeSet::new(),
+    };
+
+    // ------------------------------------------------------------ pixel layout
+    let content_w = if layout.layer_count == 0 {
+        0.0
+    } else {
+        CANVAS_PAD * 2.0
+            + layout.layer_count as f32 * NODE_WIDTH
+            + (layout.layer_count - 1) as f32 * COLUMN_GAP
+    };
+    let content_h = if layout.max_rows == 0 {
+        0.0
+    } else {
+        CANVAS_PAD * 2.0
+            + layout.max_rows as f32 * NODE_HEIGHT
+            + (layout.max_rows - 1) as f32 * ROW_GAP
+    };
+    // Fill the viewport when the graph is smaller so the canvas uses the whole
+    // screen; keep the content centered inside it. Zooming scales a fixed
+    // coordinate layer, while the scroll container sees the scaled dimensions.
+    let zoom_value = zoom();
+    let (viewport_w, viewport_h) = viewport();
+    let canvas_w = content_w.max(viewport_w / zoom_value).max(1.0);
+    let canvas_h = content_h.max(viewport_h / zoom_value).max(1.0);
+    let offset_x = ((canvas_w - content_w) * 0.5).max(0.0);
+    let offset_y = ((canvas_h - content_h) * 0.5).max(0.0);
+    let scaled_w = canvas_w * zoom_value;
+    let scaled_h = canvas_h * zoom_value;
+    let zoom_percent = format!("{:.0}%", zoom_value * 100.0);
+
+    let mut positions: HashMap<i64, (f32, f32)> = HashMap::new();
+    for placement in &layout.placements {
+        let x = offset_x + CANVAS_PAD + placement.layer as f32 * (NODE_WIDTH + COLUMN_GAP);
+        let y = offset_y + CANVAS_PAD + placement.y_slot * (NODE_HEIGHT + ROW_GAP);
+        positions.insert(placement.todo_id, (x, y));
+    }
+
+    // ------------------------------------------------------------------ edges
+    let mut edges: Vec<GraphEdgeView> = Vec::new();
+    for edge in &visible_deps {
+        let (Some(&(source_x, source_y)), Some(&(target_x, target_y))) = (
+            positions.get(&edge.depends_on_id),
+            positions.get(&edge.todo_id),
+        ) else {
+            continue;
+        };
+        let start_x = source_x + NODE_WIDTH;
+        let start_y = source_y + NODE_HEIGHT / 2.0;
+        let tip_x = target_x - 3.0;
+        let tip_y = target_y + NODE_HEIGHT / 2.0;
+        let base_x = tip_x - 9.0;
+        let control = ((base_x - start_x) * 0.5).max(36.0);
+        let path = format!(
+            "M {start_x:.1} {start_y:.1} C {:.1} {start_y:.1}, {:.1} {tip_y:.1}, {base_x:.1} {tip_y:.1}",
+            start_x + control,
+            base_x - control
+        );
+        let arrow_path = format!(
+            "M {tip_x:.1} {tip_y:.1} L {base_x:.1} {:.1} L {base_x:.1} {:.1} Z",
+            tip_y - 4.2,
+            tip_y + 4.2
+        );
+
+        let prerequisite_done = by_id
+            .get(&edge.depends_on_id)
+            .is_some_and(|todo| todo.completed);
+        let base_class = if prerequisite_done {
+            "edge-done"
+        } else {
+            "edge-blocking"
+        };
+        let relation_class = match selected_id {
+            Some(_) => {
+                if related.contains(&edge.todo_id) && related.contains(&edge.depends_on_id) {
+                    "related"
+                } else {
+                    "dimmed"
+                }
+            }
+            None => "",
+        };
+        let risk_edge = by_id
+            .get(&edge.todo_id)
+            .is_some_and(|todo| is_at_risk(todo, &today))
+            || by_id
+                .get(&edge.depends_on_id)
+                .is_some_and(|todo| is_at_risk(todo, &today));
+        let on_critical =
+            show_critical && critical_edges.contains(&(edge.todo_id, edge.depends_on_id));
+        let critical_class = if show_critical {
+            if on_critical {
+                " critical"
+            } else {
+                " critical-dimmed"
+            }
+        } else {
+            ""
+        };
+        let risk_class = if risk_edge { " is-risk" } else { "" };
+        edges.push(GraphEdgeView {
+            key: format!("edge-{}-{}", edge.todo_id, edge.depends_on_id),
+            path,
+            arrow_path,
+            class: format!("graph-edge {base_class} {relation_class}{critical_class}{risk_class}"),
+            arrow_class: format!(
+                "graph-arrow {base_class} {relation_class}{critical_class}{risk_class}"
+            ),
+        });
+    }
+
+    // ------------------------------------------------------------------ nodes
+    let mut node_views: Vec<GraphNodeView> = Vec::new();
+    for placement in &layout.placements {
+        let Some(todo) = by_id.get(&placement.todo_id).copied() else {
+            continue;
+        };
+        let prerequisites = direct_dependencies(todo.id, &dependencies);
+        let blocked_count = prerequisites
+            .iter()
+            .filter(|id| all_by_id.get(id).is_some_and(|item| !item.completed))
+            .count();
+
+        let at_risk = is_at_risk(todo, &today);
+        let mut class = String::from("graph-node");
+        if todo.completed {
+            class.push_str(" state-completed");
+        } else if blocked_count > 0 {
+            class.push_str(" state-blocked");
+        } else {
+            class.push_str(" state-ready");
+        }
+        if at_risk {
+            class.push_str(" at-risk");
+        }
+        if show_critical {
+            if critical_ids.contains(&todo.id) {
+                class.push_str(" critical");
+            } else {
+                class.push_str(" critical-dimmed");
+            }
+        }
+        if selected_id == Some(todo.id) {
+            class.push_str(" selected");
+        }
+        if selected_id.is_some() && !related.contains(&todo.id) {
+            class.push_str(" dimmed");
+        }
+
+        let status = if todo.completed {
+            "已完成".to_string()
+        } else if blocked_count > 0 {
+            format!("等待 {blocked_count} 项")
+        } else if prerequisites.is_empty() {
+            "可开始".to_string()
+        } else {
+            "前置已就绪".to_string()
+        };
+
+        let (list_name, list_color) = list_by_id
+            .get(&todo.list_id)
+            .map(|list| (list.name.clone(), list.color.clone()))
+            .unwrap_or_else(|| ("未分组".to_string(), "#A79E91".to_string()));
+        let (due_label, due_state) = match todo.due_date.as_deref() {
+            Some(due) => {
+                let (label, state) = date::short_due_pill(due, &today, todo.completed);
+                (Some(label), state)
+            }
+            None => (None, "normal"),
+        };
+        let (x, y) = positions
+            .get(&todo.id)
+            .copied()
+            .unwrap_or((CANVAS_PAD, CANVAS_PAD));
+
+        node_views.push(GraphNodeView {
+            id: todo.id,
+            title: todo.title.clone(),
+            class,
+            style: format!("left: {x:.1}px; top: {y:.1}px;"),
+            completed: todo.completed,
+            blocked: blocked_count > 0 && !todo.completed,
+            status,
+            list_name,
+            list_color,
+            due_label,
+            due_state,
+            at_risk,
+        });
+    }
+
+    // --------------------------------------------------------------- inspector
+    let inspector: Option<(Todo, Vec<(Todo, bool)>, Vec<(Todo, bool)>, Vec<String>)> = selected_id
+        .and_then(|id| {
+            let todo = by_id.get(&id).copied()?.clone();
+            let relations = |ids: Vec<i64>| -> Vec<(Todo, bool)> {
+                ids.iter()
+                    .filter_map(|dep_id| {
+                        all_by_id
+                            .get(dep_id)
+                            .map(|item| ((*item).clone(), visible_ids.contains(dep_id)))
+                    })
+                    .collect()
+            };
+            let prerequisites = relations(direct_dependencies(id, &dependencies));
+            let dependents = relations(direct_dependents(id, &dependencies));
+            let blockers: Vec<String> = prerequisites
+                .iter()
+                .filter(|(item, _)| !item.completed)
+                .map(|(item, _)| item.title.clone())
+                .collect();
+            Some((todo, prerequisites, dependents, blockers))
+        });
+
+    let inspector_view: Element = if let Some((
+        focus,
+        prereq_todos,
+        dependent_todos,
+        blocked_names,
+    )) = inspector
+    {
+        {
+            let focus_id = focus.id;
+            let focus_completed = focus.completed;
+            let focus_title = focus.title.clone();
+            let edit_todo = focus.clone();
+            let blocked_count = blocked_names.len();
+            let state_class = if focus_completed {
+                "state-completed"
+            } else if blocked_count > 0 {
+                "state-blocked"
+            } else {
+                "state-ready"
+            };
+            let state_icon = if focus_completed {
+                "check"
+            } else if blocked_count > 0 {
+                "lock"
+            } else {
+                "sparkle"
+            };
+            let status_sentence = if focus_completed {
+                let done_at = focus
+                    .completed_at
+                    .map(date::format_completed)
+                    .unwrap_or_else(|| "已完成".to_string());
+                if dependent_todos.is_empty() {
+                    format!("{done_at}。")
+                } else {
+                    format!("{done_at}，已解锁 {} 个后续任务。", dependent_todos.len())
+                }
+            } else if blocked_count > 0 {
+                format!(
+                    "还在等待 {blocked_count} 项前置任务：{}。完成它们之后才能勾选此任务。",
+                    blocked_names.join("、")
+                )
+            } else if !prereq_todos.is_empty() {
+                "所有前置任务都已完成，可以开始处理。".to_string()
+            } else {
+                "没有前置依赖，可以随时开始。".to_string()
+            };
+            let complete_title = if blocked_count > 0 {
+                format!("先完成前置任务：{}", blocked_names.join("、"))
+            } else {
+                "标记为已完成".to_string()
+            };
+            let focus_risk = focus.risk_date.clone();
+            let focus_at_risk = is_at_risk(&focus, &today);
+
+            rsx! {
+                div { class: "modal-overlay graph-inspector-overlay", role: "presentation",
+                    div {
+                        class: "modal-backdrop",
+                        onclick: move |_| selected.set(None),
+                    }
+                    div {
+                        class: "modal-card graph-inspector",
+                        role: "dialog",
+                        aria_modal: "true",
+                        aria_label: "任务依赖详情",
+                    div { class: "inspector-head",
+                        div { class: "inspector-title-row",
+                            span { class: "inspector-state {state_class}", Icon { name: state_icon, size: 14 } }
+                            h3 { class: "inspector-title", "{focus_title}" }
+                        }
+                        div { class: "inspector-actions",
+                            if focus_completed {
+                                button {
+                                    class: "btn-secondary btn-small",
+                                    onclick: move |_| on_toggle.call(focus_id),
+                                    Icon { name: "restore", size: 14 }
+                                    "恢复为待办"
+                                }
+                            } else {
+                                button {
+                                    class: "btn-primary btn-small",
+                                    disabled: blocked_count > 0,
+                                    title: "{complete_title}",
+                                    onclick: move |_| on_toggle.call(focus_id),
+                                    Icon { name: "check", size: 14 }
+                                    if blocked_count > 0 { "等待前置完成" } else { "标记为完成" }
+                                }
+                            }
+                            button {
+                                class: "btn-secondary btn-small",
+                                onclick: move |_| on_edit.call(edit_todo.clone()),
+                                Icon { name: "edit", size: 14 }
+                                "编辑任务与依赖"
+                            }
+                            button {
+                                class: "icon-btn graph-inspector-close",
+                                title: "关闭",
+                                aria_label: "关闭任务详情",
+                                onclick: move |_| selected.set(None),
+                                Icon { name: "close", size: 17 }
+                            }
+                        }
+                    }
+
+                    p { class: "inspector-summary", "{status_sentence}" }
+
+                    if let Some(risk) = focus_risk {
+                        div { class: if focus_at_risk { "inspector-risk at-risk" } else { "inspector-risk" },
+                            Icon { name: "alert", size: 13 }
+                            span { "风险阈值：{risk}" }
+                            if focus_at_risk {
+                                span { class: "inspector-risk-tag", "{date::risk_pill(&risk, &today)}" }
+                            } else {
+                                span { class: "inspector-risk-note", "尚未超期" }
+                            }
+                        }
+                    }
+
+                    div { class: "inspector-relations",
+                        div { class: "relation-col",
+                            div { class: "relation-label", "前置任务 · {prereq_todos.len()}" }
+                            if prereq_todos.is_empty() {
+                                span { class: "relation-empty", "无，可直接开始" }
+                            }
+                            for (pre, internal) in prereq_todos {
+                                {
+                                    let pre_id = pre.id;
+                                    let pre_title = shorten(&pre.title, 18);
+                                    let pre_done = pre.completed;
+                                    let pre_project = list_by_id
+                                        .get(&pre.list_id)
+                                        .map(|list| list.name.clone())
+                                        .unwrap_or_else(|| "未分组".to_string());
+                                    rsx! {
+                                        if internal {
+                                            button {
+                                                key: "pre-{pre_id}",
+                                                class: if pre_done { "relation-chip done" } else { "relation-chip blocked" },
+                                                title: "{pre.title}",
+                                                onclick: move |_| selected.set(Some(pre_id)),
+                                                if pre_done {
+                                                    Icon { name: "check", size: 11 }
+                                                } else {
+                                                    Icon { name: "lock", size: 11 }
+                                                }
+                                                span { class: "relation-chip-title", "{pre_title}" }
+                                            }
+                                        } else {
+                                            span {
+                                                key: "pre-ext-{pre_id}",
+                                                class: if pre_done { "relation-chip external done" } else { "relation-chip external blocked" },
+                                                title: "{pre.title} · 属于「{pre_project}」",
+                                                if pre_done {
+                                                    Icon { name: "check", size: 11 }
+                                                } else {
+                                                    Icon { name: "lock", size: 11 }
+                                                }
+                                                span { class: "relation-chip-title", "{pre_title}" }
+                                                span { class: "relation-chip-project", "{pre_project}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "relation-divider", Icon { name: "arrow-right", size: 16 } }
+                        div { class: "relation-col",
+                            div { class: "relation-label", "后续任务 · {dependent_todos.len()}" }
+                            if dependent_todos.is_empty() {
+                                span { class: "relation-empty", "暂无任务依赖它" }
+                            }
+                            for (dep, internal) in dependent_todos {
+                                {
+                                    let dep_id = dep.id;
+                                    let dep_title = shorten(&dep.title, 18);
+                                    let dep_done = dep.completed;
+                                    let dep_project = list_by_id
+                                        .get(&dep.list_id)
+                                        .map(|list| list.name.clone())
+                                        .unwrap_or_else(|| "未分组".to_string());
+                                    rsx! {
+                                        if internal {
+                                            button {
+                                                key: "dep-{dep_id}",
+                                                class: if dep_done { "relation-chip done" } else { "relation-chip" },
+                                                title: "{dep.title}",
+                                                onclick: move |_| selected.set(Some(dep_id)),
+                                                if dep_done {
+                                                    Icon { name: "check", size: 11 }
+                                                } else {
+                                                    Icon { name: "arrow-right", size: 11 }
+                                                }
+                                                span { class: "relation-chip-title", "{dep_title}" }
+                                            }
+                                        } else {
+                                            span {
+                                                key: "dep-ext-{dep_id}",
+                                                class: if dep_done { "relation-chip external done" } else { "relation-chip external" },
+                                                title: "{dep.title} · 属于「{dep_project}」",
+                                                if dep_done {
+                                                    Icon { name: "check", size: 11 }
+                                                } else {
+                                                    Icon { name: "arrow-right", size: 11 }
+                                                }
+                                                span { class: "relation-chip-title", "{dep_title}" }
+                                                span { class: "relation-chip-project", "{dep_project}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    }
+                }
+            }
+        }
+    } else if has_graph {
+        rsx! {
+            div { class: "graph-inspector graph-inspector-hint",
+                span { class: "hint-icon", Icon { name: "graph", size: 20 } }
+                div {
+                    p { "{project_name} · {scoped_todos.len()} 个任务 · {visible_deps.len()} 条依赖" }
+                    span { "点击任务查看前置与后续链路；拖拽画布平移查看其他区域。" }
+                }
+            }
+        }
+    } else {
+        rsx! {}
+    };
+
+    rsx! {
+        if has_graph {
+            div { class: "graph-legend",
+                span { class: "legend-title", "依赖流向" }
+                span { class: "legend-item",
+                    span { class: "legend-line done" }
+                    "前置已完成"
+                }
+                span { class: "legend-item",
+                    span { class: "legend-line blocking" }
+                    "前置未完成"
+                }
+                span { class: "legend-item",
+                    span { class: "legend-line risk" }
+                    "风险关联"
+                }
+                span { class: "legend-item",
+                    span { class: "legend-line critical" }
+                    "关键路径"
+                }
+                span { class: "legend-hint", "拖拽平移 · 点击任务查看链路" }
+                div { class: "graph-controls",
+                    button {
+                        class: "graph-control",
+                        r#type: "button",
+                        title: "缩小画布",
+                        aria_label: "缩小画布",
+                        disabled: zoom_value <= 0.5,
+                        onclick: move |_| zoom.set((zoom() - 0.1).max(0.5)),
+                        Icon { name: "minus", size: 14 }
+                    }
+                    button {
+                        class: "graph-zoom-value",
+                        r#type: "button",
+                        title: "重置缩放",
+                        aria_label: "重置缩放",
+                        onclick: move |_| zoom.set(1.0),
+                        "{zoom_percent}"
+                    }
+                    button {
+                        class: "graph-control",
+                        r#type: "button",
+                        title: "放大画布",
+                        aria_label: "放大画布",
+                        disabled: zoom_value >= 2.0,
+                        onclick: move |_| zoom.set((zoom() + 0.1).min(2.0)),
+                        Icon { name: "plus", size: 14 }
+                    }
+                    button {
+                        class: if show_critical { "graph-critical-toggle active" } else { "graph-critical-toggle" },
+                        r#type: "button",
+                        title: "高亮项目内最长依赖链",
+                        aria_label: "显示关键路径",
+                        disabled: critical.length < 2,
+                        onclick: move |_| critical_mode.set(!critical_mode()),
+                        Icon { name: "sparkle", size: 13 }
+                        "关键路径"
+                    }
+                }
+            }
+
+            if show_critical {
+                div { class: "graph-critical-panel",
+                    div { class: "critical-panel-head",
+                        span { class: "critical-panel-icon", Icon { name: "sparkle", size: 16 } }
+                        div {
+                            p { "关键路径 · {critical.length} 个任务" }
+                            span { "项目内最长的前置依赖链" }
+                        }
+                        if critical_risk_count > 0 {
+                            span { class: "critical-risk-count", Icon { name: "alert", size: 12 } "{critical_risk_count} 项风险" }
+                        }
+                    }
+                    div { class: "critical-route",
+                        for (index, task) in critical_todos.iter().enumerate() {
+                            {
+                                let task_id = task.id;
+                                let task_title = shorten(&task.title, 18);
+                                let task_risk = is_at_risk(task, &today);
+                                let task_done = task.completed;
+                                rsx! {
+                                    if index > 0 {
+                                        span { class: "critical-arrow", aria_hidden: "true", Icon { name: "arrow-right", size: 12 } }
+                                    }
+                                    button {
+                                        class: if task_done {
+                                            "critical-chip done"
+                                        } else if task_risk {
+                                            "critical-chip at-risk"
+                                        } else {
+                                            "critical-chip"
+                                        },
+                                        title: "{task.title}",
+                                        onclick: move |_| selected.set(Some(task_id)),
+                                        span { class: "critical-index", "{index + 1}" }
+                                        span { class: "critical-chip-title", "{task_title}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            div { class: "graph-board",
+                div { class: "graph-main",
+                div {
+                class: if panning() { "graph-scroll panning" } else { "graph-scroll" },
+                onmounted: move |event| {
+                    let data = event.data();
+                    mounted.set(Some(data.clone()));
+                    spawn(async move {
+                        if let Ok(rect) = data.get_client_rect().await {
+                            viewport.set((rect.width() as f32, rect.height() as f32));
+                        }
+                    });
+                },
+                onpointerdown: move |event| {
+                    if event.trigger_button() != Some(MouseButton::Primary) {
+                        return;
+                    }
+                    event.prevent_default();
+                    let start = event.client_coordinates();
+                    panning.set(false);
+                    pointer_active.set(true);
+                    if let Some(data) = mounted() {
+                        spawn(async move {
+                            if let Ok(offset) = data.get_scroll_offset().await {
+                                if pointer_active() {
+                                    drag_origin.set(Some((
+                                        start.x,
+                                        start.y,
+                                        offset.x,
+                                        offset.y,
+                                    )));
+                                }
+                            }
+                        });
+                    }
+                },
+                onpointermove: move |event| {
+                    let Some((start_x, start_y, origin_x, origin_y)) = drag_origin() else {
+                        return;
+                    };
+                    let point = event.client_coordinates();
+                    let dx = point.x - start_x;
+                    let dy = point.y - start_y;
+                    if dx.abs() > 1.0 || dy.abs() > 1.0 {
+                        panning.set(true);
+                    }
+                    if let Some(data) = mounted() {
+                        let coordinates = PixelsVector2D::new(
+                            (origin_x - dx).max(0.0),
+                            (origin_y - dy).max(0.0),
+                        );
+                        let future = data.scroll(coordinates, ScrollBehavior::Instant);
+                        spawn(async move {
+                            let _ = future.await;
+                        });
+                    }
+                },
+                onpointerup: move |_| {
+                    pointer_active.set(false);
+                    panning.set(false);
+                    drag_origin.set(None);
+                },
+                onpointercancel: move |_| {
+                    pointer_active.set(false);
+                    panning.set(false);
+                    drag_origin.set(None);
+                },
+                onpointerleave: move |_| {
+                    pointer_active.set(false);
+                    panning.set(false);
+                    drag_origin.set(None);
+                },
+
+                div {
+                    class: "graph-canvas",
+                    style: "width: {scaled_w}px; height: {scaled_h}px;",
+                    onclick: move |_| selected.set(None),
+
+                    div {
+                        class: "graph-zoom-layer",
+                        style: "width: {canvas_w}px; height: {canvas_h}px; transform: scale({zoom_value});",
+
+                    svg {
+                        class: "graph-edges",
+                        width: "{canvas_w}",
+                        height: "{canvas_h}",
+                        view_box: "0 0 {canvas_w} {canvas_h}",
+                        for edge in edges {
+                            g { key: "{edge.key}",
+                                path { class: "{edge.class}", d: "{edge.path}" }
+                                path { class: "{edge.arrow_class}", d: "{edge.arrow_path}" }
+                            }
+                        }
+                    }
+
+                    for node in node_views {
+                        {
+                            let node_id = node.id;
+                            let aria = format!("查看依赖关系：{}", node.title);
+                            rsx! {
+                                button {
+                                    key: "graph-node-{node_id}",
+                                    class: "{node.class}",
+                                    style: "{node.style}",
+                                    title: "{aria}",
+                                    onpointerdown: move |event| event.stop_propagation(),
+                                    onclick: move |event| {
+                                        event.stop_propagation();
+                                        selected.set(Some(node_id));
+                                    },
+                                    if node.at_risk {
+                                        span {
+                                            class: "node-risk-flag",
+                                            title: "已超过风险阈值",
+                                            aria_label: "风险任务",
+                                            Icon { name: "alert", size: 12 }
+                                        }
+                                    }
+                                    div { class: "node-head",
+                                        span { class: "node-state", aria_hidden: "true",
+                                            if node.completed {
+                                                Icon { name: "check", size: 12 }
+                                            } else if node.blocked {
+                                                Icon { name: "lock", size: 11 }
+                                            }
+                                        }
+                                        span { class: "node-title", "{node.title}" }
+                                    }
+                                    div { class: "node-meta",
+                                        span { class: "node-list",
+                                            span { class: "node-list-dot", style: "background: {node.list_color};" }
+                                            span { class: "node-list-name", "{node.list_name}" }
+                                        }
+                                        if let Some(label) = node.due_label {
+                                            span { class: "node-due due-{node.due_state}", "{label}" }
+                                        }
+                                        span { class: "node-status", "{node.status}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    }
+                }
+                }
+                }
+            }
+            {inspector_view}
+        } else {
+            div { class: "graph-empty",
+                div { class: "empty-art violet",
+                    span { class: "empty-orbit orbit-a", aria_hidden: "true" }
+                    span { class: "empty-orbit orbit-b", aria_hidden: "true" }
+                    div { class: "empty-icon", Icon { name: "graph", size: 34 } }
+                    span { class: "empty-spark spark-a", aria_hidden: "true", Icon { name: "sparkle", size: 15 } }
+                    span { class: "empty-spark spark-b", aria_hidden: "true" }
+                }
+                h3 { class: "graph-empty-title",
+                    if project_empty {
+                        "这个项目还没有任务"
+                    } else {
+                        "还没有项目内的依赖关系"
+                    }
+                }
+                p { class: "graph-empty-body",
+                    if project_empty {
+                        "先在这个项目里创建任务，再回到这里为它们建立前置依赖。"
+                    } else {
+                        "点击下方任意任务，在「前置依赖」里选择它必须先完成的任务。关系图会按项目独立展示。"
+                    }
+                }
+                if project_empty {
+                    button { class: "btn-soft", onclick: move |_| on_open_all.call(()),
+                        Icon { name: "plus", size: 15 }
+                        "去添加任务"
+                    }
+                }
+            }
+        }
+
+        if !isolated_todos.is_empty() {
+            div { class: "graph-isolated",
+                div { class: "graph-isolated-head",
+                    span { class: "graph-isolated-title",
+                        if has_graph { "独立任务" } else { "项目任务" }
+                    }
+                    span { class: "graph-isolated-count", "{isolated_todos.len()} 项 · 尚未参与项目内依赖关系，点击即可添加" }
+                }
+                div { class: "isolated-list",
+                    for task in isolated_todos {
+                        {
+                            let task_id = task.id;
+                            let task_title = task.title.clone();
+                            let aria = format!("编辑任务并添加依赖：{}", task.title);
+                            let task_done = task.completed;
+                            let edit_todo = task.clone();
+                            rsx! {
+                                button {
+                                    key: "isolated-{task_id}",
+                                    class: if task_done { "isolated-chip done" } else { "isolated-chip" },
+                                    title: "{aria}",
+                                    onclick: move |_| on_edit.call(edit_todo.clone()),
+                                    span { class: "isolated-state", aria_hidden: "true",
+                                        if task_done {
+                                            Icon { name: "check", size: 10 }
+                                        }
+                                    }
+                                    span { class: "isolated-title", "{task_title}" }
+                                    Icon { name: "plus", size: 13 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

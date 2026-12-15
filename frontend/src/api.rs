@@ -1,0 +1,115 @@
+//! Typed wrappers around the JavaScript IPC bridge (`public/bridge.js`).
+
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use super_todo_core::{
+    AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncResult,
+    GithubSyncSettingsInput, RestoreTodoInput, UpdateListInput, UpdateTodoInput,
+};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = __superTodoInvoke, catch)]
+    fn raw_invoke(cmd: &str, args_json: &str) -> Result<JsValue, JsValue>;
+}
+
+#[derive(serde::Deserialize)]
+struct BridgeResponse<T> {
+    ok: bool,
+    data: Option<T>,
+    error: Option<String>,
+}
+
+async fn call<T: DeserializeOwned>(cmd: &str, args: serde_json::Value) -> Result<T, String> {
+    let args_json = args.to_string();
+    let raw = raw_invoke(cmd, &args_json).map_err(|error| js_error("无法调用桌面桥接", &error))?;
+    let promise: js_sys::Promise = raw.unchecked_into();
+    let value = JsFuture::from(promise)
+        .await
+        .map_err(|error| js_error("桥接调用失败", &error))?;
+    let payload = value
+        .as_string()
+        .ok_or_else(|| "桌面桥接返回了无法识别的内容".to_string())?;
+    let response: BridgeResponse<T> =
+        serde_json::from_str(&payload).map_err(|error| format!("无法解析后端响应：{error}"))?;
+    if response.ok {
+        response.data.ok_or_else(|| "后端没有返回数据".to_string())
+    } else {
+        Err(response
+            .error
+            .unwrap_or_else(|| "发生了未知错误".to_string()))
+    }
+}
+
+fn js_error(context: &str, error: &JsValue) -> String {
+    let detail = error
+        .as_string()
+        .or_else(|| {
+            js_sys::Reflect::get(error, &JsValue::from_str("message"))
+                .ok()
+                .and_then(|message| message.as_string())
+        })
+        .unwrap_or_else(|| format!("{error:?}"));
+    format!("{context}：{detail}")
+}
+
+pub async fn bootstrap() -> Result<AppSnapshot, String> {
+    call("bootstrap", json!({})).await
+}
+
+pub async fn create_todo(input: CreateTodoInput) -> Result<AppSnapshot, String> {
+    call("create_todo", json!({ "input": input })).await
+}
+
+pub async fn update_todo(input: UpdateTodoInput) -> Result<AppSnapshot, String> {
+    call("update_todo", json!({ "input": input })).await
+}
+
+pub async fn toggle_todo(id: i64) -> Result<AppSnapshot, String> {
+    call("toggle_todo", json!({ "id": id })).await
+}
+
+pub async fn delete_todo(id: i64) -> Result<AppSnapshot, String> {
+    call("delete_todo", json!({ "id": id })).await
+}
+
+pub async fn restore_todo(input: RestoreTodoInput) -> Result<AppSnapshot, String> {
+    call("restore_todo", json!({ "input": input })).await
+}
+
+pub async fn clear_completed() -> Result<AppSnapshot, String> {
+    call("clear_completed", json!({})).await
+}
+
+pub async fn create_list(input: CreateListInput) -> Result<AppSnapshot, String> {
+    call("create_list", json!({ "input": input })).await
+}
+
+pub async fn update_list(input: UpdateListInput) -> Result<AppSnapshot, String> {
+    call("update_list", json!({ "input": input })).await
+}
+
+pub async fn complete_list(id: i64) -> Result<AppSnapshot, String> {
+    call("complete_list", json!({ "id": id })).await
+}
+
+pub async fn delete_list(id: i64) -> Result<AppSnapshot, String> {
+    call("delete_list", json!({ "id": id })).await
+}
+
+pub async fn github_sync_get_settings() -> Result<GithubSyncConfigView, String> {
+    call("github_sync_get_settings", json!({})).await
+}
+
+pub async fn github_sync_save_settings(
+    input: GithubSyncSettingsInput,
+) -> Result<GithubSyncConfigView, String> {
+    call("github_sync_save_settings", json!({ "input": input })).await
+}
+
+pub async fn github_sync_now() -> Result<GithubSyncResult, String> {
+    call("github_sync_now", json!({})).await
+}

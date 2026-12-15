@@ -1,0 +1,1422 @@
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use super_todo_core::{
+    clean_color, clean_list_name, clean_todo_fields, sort_todos, validate_dependency_ids,
+    would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput, Priority, RestoreTodoInput,
+    Todo, TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, INBOX_LIST_ID,
+};
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS lists (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT    NOT NULL,
+    color      TEXT    NOT NULL,
+    position   INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS todos (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    title        TEXT    NOT NULL,
+    notes        TEXT    NOT NULL DEFAULT '',
+    completed    INTEGER NOT NULL DEFAULT 0,
+    priority     TEXT    NOT NULL DEFAULT 'medium',
+    due_date     TEXT,
+    risk_date    TEXT,
+    list_id      INTEGER NOT NULL REFERENCES lists(id) ON DELETE RESTRICT,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    completed_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS todo_dependencies (
+    todo_id       INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+    depends_on_id INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+    created_at    INTEGER NOT NULL,
+    PRIMARY KEY (todo_id, depends_on_id),
+    CHECK (todo_id != depends_on_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_todos_list_id ON todos(list_id);
+CREATE INDEX IF NOT EXISTS idx_todos_completed ON todos(completed);
+CREATE INDEX IF NOT EXISTS idx_todo_dependencies_depends_on
+    ON todo_dependencies(depends_on_id);
+PRAGMA user_version = 3;
+"#;
+
+const TODO_COLUMNS: &str =
+    "id, title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date";
+
+/// SQLite-backed store. A single connection lives behind a mutex in Tauri
+/// state; every operation is quick and local.
+pub struct Database {
+    conn: Connection,
+}
+
+impl Database {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        let conn = Connection::open(path).map_err(db_error)?;
+        Self::from_connection(conn)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory().map_err(db_error)?;
+        Self::from_connection(conn)
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self, String> {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;",
+        )
+        .map_err(db_error)?;
+        let mut db = Self { conn };
+        db.migrate()?;
+        db.seed_defaults()?;
+        Ok(db)
+    }
+
+    fn migrate(&self) -> Result<(), String> {
+        let previous_version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(db_error)?;
+        self.conn.execute_batch(SCHEMA).map_err(db_error)?;
+        self.ensure_column("todos", "risk_date", "TEXT")?;
+        if previous_version < 3 {
+            // Existing tasks adopt their due date as the default risk threshold.
+            self.conn
+                .execute(
+                    "UPDATE todos SET risk_date = due_date
+                     WHERE risk_date IS NULL AND due_date IS NOT NULL",
+                    [],
+                )
+                .map_err(db_error)?;
+        }
+        // The inbox list is now presented as the default project. Rename only
+        // the untouched legacy name so custom renames are preserved.
+        self.conn
+            .execute(
+                "UPDATE lists SET name = '默认项目' WHERE id = ?1 AND name = '收集箱'",
+                [INBOX_LIST_ID],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    fn ensure_column(&self, table: &str, column: &str, definition: &str) -> Result<(), String> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(db_error)?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(db_error)?;
+        let exists = names
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)?
+            .iter()
+            .any(|name| name == column);
+        if !exists {
+            self.conn
+                .execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                    [],
+                )
+                .map_err(db_error)?;
+        }
+        Ok(())
+    }
+
+    fn seed_defaults(&mut self) -> Result<(), String> {
+        let list_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM lists", [], |row| row.get(0))
+            .map_err(db_error)?;
+        if list_count > 0 {
+            return Ok(());
+        }
+
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        for (id, name, color, position) in [
+            (INBOX_LIST_ID, "默认项目", "#E8663D", 0),
+            (2, "工作", "#5B7CFA", 1),
+            (3, "生活", "#3F9B72", 2),
+        ] {
+            tx.execute(
+                "INSERT INTO lists (id, name, color, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, name, color, position, now],
+            )
+            .map_err(db_error)?;
+        }
+        tx.commit().map_err(db_error)
+    }
+
+    pub fn snapshot(&self) -> Result<AppSnapshot, String> {
+        let lists = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, name, color, position, created_at FROM lists ORDER BY position ASC, id ASC")
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(TodoList {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        color: row.get(2)?,
+                        position: row.get(3)?,
+                        created_at: row.get(4)?,
+                    })
+                })
+                .map_err(db_error)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db_error)?
+        };
+
+        let mut todos = {
+            let sql = format!("SELECT {TODO_COLUMNS} FROM todos");
+            let mut stmt = self.conn.prepare(&sql).map_err(db_error)?;
+            let rows = stmt.query_map([], row_to_todo).map_err(db_error)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db_error)?
+        };
+        sort_todos(&mut todos);
+
+        let dependencies = self.load_dependencies()?;
+
+        Ok(AppSnapshot {
+            lists,
+            todos,
+            dependencies,
+        })
+    }
+
+    /// Writes a consistent, standalone copy of the database (including any
+    /// committed WAL contents) to `destination`. Used before uploading to GitHub.
+    pub fn export_snapshot(&self, destination: &Path) -> Result<(), String> {
+        if destination.exists() {
+            std::fs::remove_file(destination)
+                .map_err(|error| format!("无法清理旧的同步快照：{error}"))?;
+        }
+        // `VACUUM INTO` takes a string literal, so quote the path for SQL and
+        // normalize separators so the statement also works on Windows.
+        let path = destination
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace('\'', "''");
+        self.conn
+            .execute_batch(&format!("VACUUM INTO '{path}'"))
+            .map_err(db_error)
+    }
+
+    // ----------------------------------------------------------------- todos
+
+    pub fn create_todo(&mut self, input: CreateTodoInput) -> Result<AppSnapshot, String> {
+        let clean = clean_todo_fields(
+            &input.title,
+            &input.notes,
+            input.due_date.as_deref(),
+            input.risk_date.as_deref(),
+        )?;
+        let list_id = self.resolve_list_id(input.list_id)?;
+
+        let now = now_ms();
+        self.conn
+            .execute(
+                "INSERT INTO todos (title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date)
+                 VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?6, NULL, ?7)",
+                params![
+                    clean.title,
+                    clean.notes,
+                    input.priority.as_str(),
+                    clean.due_date,
+                    list_id,
+                    now,
+                    clean.risk_date
+                ],
+            )
+            .map_err(db_error)?;
+        self.snapshot()
+    }
+
+    pub fn update_todo(&mut self, input: UpdateTodoInput) -> Result<AppSnapshot, String> {
+        let clean = clean_todo_fields(
+            &input.title,
+            &input.notes,
+            input.due_date.as_deref(),
+            input.risk_date.as_deref(),
+        )?;
+        let list_id = self.resolve_list_id(input.list_id)?;
+
+        let completed: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT completed FROM todos WHERE id = ?1",
+                [input.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some(completed) = completed else {
+            return Err("任务不存在或已被删除".to_string());
+        };
+        let completed = completed != 0;
+
+        // Validate any replacement prerequisites before touching the database.
+        let replacement_dependencies = match input.depends_on_ids.as_deref() {
+            Some(proposed) => {
+                let existing = self.load_dependencies()?;
+                let todo_ids = self.load_todo_ids()?;
+                let validated = validate_dependency_ids(input.id, proposed, &existing, &todo_ids)?;
+                if completed {
+                    let incomplete = self.incomplete_titles(&validated)?;
+                    if !incomplete.is_empty() {
+                        return Err(format!(
+                            "已完成的任务不能依赖未完成的任务：{}",
+                            incomplete.join("、")
+                        ));
+                    }
+                }
+                Some(validated)
+            }
+            None => None,
+        };
+
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        tx.execute(
+            "UPDATE todos
+             SET title = ?1, notes = ?2, priority = ?3, due_date = ?4, risk_date = ?5,
+                 list_id = ?6, updated_at = ?7
+             WHERE id = ?8",
+            params![
+                clean.title,
+                clean.notes,
+                input.priority.as_str(),
+                clean.due_date,
+                clean.risk_date,
+                list_id,
+                now,
+                input.id
+            ],
+        )
+        .map_err(db_error)?;
+
+        if let Some(dependency_ids) = replacement_dependencies {
+            tx.execute(
+                "DELETE FROM todo_dependencies WHERE todo_id = ?1",
+                [input.id],
+            )
+            .map_err(db_error)?;
+            for depends_on_id in dependency_ids {
+                tx.execute(
+                    "INSERT INTO todo_dependencies (todo_id, depends_on_id, created_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![input.id, depends_on_id, now],
+                )
+                .map_err(db_error)?;
+            }
+        }
+        tx.commit().map_err(db_error)?;
+        self.snapshot()
+    }
+
+    pub fn toggle_todo(&mut self, id: i64) -> Result<AppSnapshot, String> {
+        let completed: Option<i64> = self
+            .conn
+            .query_row("SELECT completed FROM todos WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(db_error)?;
+        let Some(completed) = completed else {
+            return Err("任务不存在或已被删除".to_string());
+        };
+
+        let now = now_ms();
+        if completed != 0 {
+            let blocking_dependents = self.query_titles(
+                "SELECT t.title
+                 FROM todo_dependencies d
+                 JOIN todos t ON t.id = d.todo_id
+                 WHERE d.depends_on_id = ?1 AND t.completed = 1
+                 ORDER BY t.id",
+                id,
+            )?;
+            if !blocking_dependents.is_empty() {
+                return Err(format!(
+                    "无法恢复为待办：已完成的任务「{}」依赖它，请先恢复那些任务",
+                    blocking_dependents.join("」「")
+                ));
+            }
+            self.conn
+                .execute(
+                    "UPDATE todos SET completed = 0, completed_at = NULL, updated_at = ?1 WHERE id = ?2",
+                    params![now, id],
+                )
+                .map_err(db_error)?;
+        } else {
+            let blockers = self.query_titles(
+                "SELECT t.title
+                 FROM todo_dependencies d
+                 JOIN todos t ON t.id = d.depends_on_id
+                 WHERE d.todo_id = ?1 AND t.completed = 0
+                 ORDER BY t.id",
+                id,
+            )?;
+            if !blockers.is_empty() {
+                return Err(format!("还有未完成的前置任务：{}", blockers.join("、")));
+            }
+            self.conn
+                .execute(
+                    "UPDATE todos SET completed = 1, completed_at = ?1, updated_at = ?1 WHERE id = ?2",
+                    params![now, id],
+                )
+                .map_err(db_error)?;
+        }
+        self.snapshot()
+    }
+
+    pub fn delete_todo(&mut self, id: i64) -> Result<AppSnapshot, String> {
+        self.conn
+            .execute("DELETE FROM todos WHERE id = ?1", [id])
+            .map_err(db_error)?;
+        self.snapshot()
+    }
+
+    /// Re-inserts a previously deleted task, used by the undo action. The
+    /// original id and timestamps are kept; if its list disappeared in the
+    /// meantime the task falls back to the inbox. Dependency edges that were
+    /// cascaded away with the delete are restored when they are still valid.
+    pub fn restore_todo(&mut self, input: RestoreTodoInput) -> Result<AppSnapshot, String> {
+        let RestoreTodoInput {
+            todo,
+            depends_on_ids,
+            dependent_ids,
+        } = input;
+        let clean = clean_todo_fields(
+            &todo.title,
+            &todo.notes,
+            todo.due_date.as_deref(),
+            todo.risk_date.as_deref(),
+        )?;
+
+        let existing: Option<i64> = self
+            .conn
+            .query_row("SELECT id FROM todos WHERE id = ?1", [todo.id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(db_error)?;
+        if existing.is_some() {
+            return Err("无法撤销：该任务已经存在".to_string());
+        }
+
+        let list_id = if todo.list_id > 0 && self.list_exists(todo.list_id)? {
+            todo.list_id
+        } else {
+            INBOX_LIST_ID
+        };
+        let now = now_ms();
+        let completed_at = if todo.completed {
+            Some(todo.completed_at.unwrap_or(now))
+        } else {
+            None
+        };
+        let created_at = if todo.created_at > 0 {
+            todo.created_at
+        } else {
+            now
+        };
+
+        // Work out which of the original edges can safely come back, keeping a
+        // working graph so each accepted edge is considered by the next check.
+        let mut graph = self.load_dependencies()?;
+        let completion = self.load_completion_map()?;
+        let mut edges: Vec<TodoDependency> = Vec::new();
+
+        let mut candidate_prerequisites = depends_on_ids;
+        candidate_prerequisites.sort_unstable();
+        candidate_prerequisites.dedup();
+        for depends_on_id in candidate_prerequisites {
+            if depends_on_id == todo.id || !completion.contains_key(&depends_on_id) {
+                continue;
+            }
+            // A completed task may only rely on tasks that are already done.
+            if todo.completed && !completion.get(&depends_on_id).copied().unwrap_or(false) {
+                continue;
+            }
+            let candidate = TodoDependency {
+                todo_id: todo.id,
+                depends_on_id,
+            };
+            if would_create_cycle(todo.id, depends_on_id, &graph) {
+                continue;
+            }
+            graph.push(candidate.clone());
+            edges.push(candidate);
+        }
+
+        let mut candidate_dependents = dependent_ids;
+        candidate_dependents.sort_unstable();
+        candidate_dependents.dedup();
+        for dependent_id in candidate_dependents {
+            if dependent_id == todo.id || !completion.contains_key(&dependent_id) {
+                continue;
+            }
+            let dependent_completed = completion.get(&dependent_id).copied().unwrap_or(false);
+            // A completed dependent cannot rely on a task that is being reopened.
+            if dependent_completed && !todo.completed {
+                continue;
+            }
+            let candidate = TodoDependency {
+                todo_id: dependent_id,
+                depends_on_id: todo.id,
+            };
+            if would_create_cycle(dependent_id, todo.id, &graph) {
+                continue;
+            }
+            graph.push(candidate.clone());
+            edges.push(candidate);
+        }
+
+        let tx = self.conn.transaction().map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO todos (id, title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                todo.id,
+                clean.title,
+                clean.notes,
+                i64::from(todo.completed),
+                todo.priority.as_str(),
+                clean.due_date,
+                list_id,
+                created_at,
+                now,
+                completed_at,
+                clean.risk_date
+            ],
+        )
+        .map_err(db_error)?;
+        for edge in edges {
+            tx.execute(
+                "INSERT OR IGNORE INTO todo_dependencies (todo_id, depends_on_id, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![edge.todo_id, edge.depends_on_id, now],
+            )
+            .map_err(db_error)?;
+        }
+        tx.commit().map_err(db_error)?;
+        self.snapshot()
+    }
+
+    pub fn clear_completed(&mut self) -> Result<AppSnapshot, String> {
+        self.conn
+            .execute("DELETE FROM todos WHERE completed = 1", [])
+            .map_err(db_error)?;
+        self.snapshot()
+    }
+
+    // ----------------------------------------------------------------- lists
+
+    pub fn create_list(&mut self, input: CreateListInput) -> Result<AppSnapshot, String> {
+        let name = clean_list_name(&input.name)?;
+        let color = clean_color(&input.color)?;
+        self.ensure_unique_list_name(&name, None)?;
+
+        let next_position: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM lists",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+
+        self.conn
+            .execute(
+                "INSERT INTO lists (name, color, position, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![name, color, next_position, now_ms()],
+            )
+            .map_err(db_error)?;
+        self.snapshot()
+    }
+
+    pub fn update_list(&mut self, input: UpdateListInput) -> Result<AppSnapshot, String> {
+        let name = clean_list_name(&input.name)?;
+        let color = clean_color(&input.color)?;
+        self.ensure_list(input.id)?;
+        self.ensure_unique_list_name(&name, Some(input.id))?;
+
+        self.conn
+            .execute(
+                "UPDATE lists SET name = ?1, color = ?2 WHERE id = ?3",
+                params![name, color, input.id],
+            )
+            .map_err(db_error)?;
+        self.snapshot()
+    }
+
+    /// Marks every open task in a project complete in one step. Used by the
+    /// "finish project" action, which intentionally ignores outstanding
+    /// prerequisites so a whole project can be closed out at once.
+    pub fn complete_list(&mut self, id: i64) -> Result<AppSnapshot, String> {
+        self.ensure_list(id)?;
+        let now = now_ms();
+        self.conn
+            .execute(
+                "UPDATE todos SET completed = 1, completed_at = ?1, updated_at = ?1 \
+                 WHERE list_id = ?2 AND completed = 0",
+                params![now, id],
+            )
+            .map_err(db_error)?;
+        self.snapshot()
+    }
+
+    /// Deletes a custom list, moving its tasks to the inbox first so no work is
+    /// silently lost.
+    pub fn delete_list(&mut self, id: i64) -> Result<AppSnapshot, String> {
+        if id == INBOX_LIST_ID {
+            return Err("默认项目不能删除".to_string());
+        }
+        self.ensure_list(id)?;
+
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        tx.execute(
+            "UPDATE todos SET list_id = ?1, updated_at = ?2 WHERE list_id = ?3",
+            params![INBOX_LIST_ID, now, id],
+        )
+        .map_err(db_error)?;
+        tx.execute("DELETE FROM lists WHERE id = ?1", [id])
+            .map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        self.snapshot()
+    }
+
+    // --------------------------------------------------------------- helpers
+
+    fn load_dependencies(&self) -> Result<Vec<TodoDependency>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT todo_id, depends_on_id
+                 FROM todo_dependencies
+                 ORDER BY todo_id ASC, depends_on_id ASC",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(TodoDependency {
+                    todo_id: row.get(0)?,
+                    depends_on_id: row.get(1)?,
+                })
+            })
+            .map_err(db_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+    }
+
+    fn load_todo_ids(&self) -> Result<BTreeSet<i64>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM todos")
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, i64>(0))
+            .map_err(db_error)?;
+        rows.collect::<rusqlite::Result<BTreeSet<_>>>()
+            .map_err(db_error)
+    }
+
+    fn load_completion_map(&self) -> Result<HashMap<i64, bool>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, completed FROM todos")
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? != 0))
+            })
+            .map_err(db_error)?;
+        rows.collect::<rusqlite::Result<HashMap<_, _>>>()
+            .map_err(db_error)
+    }
+
+    fn incomplete_titles(&self, ids: &[i64]) -> Result<Vec<String>, String> {
+        let mut titles = Vec::new();
+        for id in ids {
+            let row: Option<(String, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT title, completed FROM todos WHERE id = ?1",
+                    [*id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if let Some((title, 0)) = row {
+                titles.push(title);
+            }
+        }
+        Ok(titles)
+    }
+
+    fn query_titles(&self, sql: &str, id: i64) -> Result<Vec<String>, String> {
+        let mut stmt = self.conn.prepare(sql).map_err(db_error)?;
+        let rows = stmt
+            .query_map([id], |row| row.get::<_, String>(0))
+            .map_err(db_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+    }
+
+    fn resolve_list_id(&self, requested: i64) -> Result<i64, String> {
+        if requested <= 0 {
+            return Ok(INBOX_LIST_ID);
+        }
+        self.ensure_list(requested)?;
+        Ok(requested)
+    }
+
+    fn ensure_list(&self, id: i64) -> Result<(), String> {
+        if self.list_exists(id)? {
+            Ok(())
+        } else {
+            Err("所选项目不存在".to_string())
+        }
+    }
+
+    fn list_exists(&self, id: i64) -> Result<bool, String> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row("SELECT id FROM lists WHERE id = ?1", [id], |row| row.get(0))
+            .optional()
+            .map_err(db_error)?;
+        Ok(exists.is_some())
+    }
+
+    fn ensure_unique_list_name(&self, name: &str, excluding: Option<i64>) -> Result<(), String> {
+        let existing: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM lists WHERE name = ?1 COLLATE NOCASE AND id != ?2",
+                params![name, excluding.unwrap_or(0)],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if existing.is_some() {
+            return Err(format!("已存在名为「{name}」的项目"));
+        }
+        Ok(())
+    }
+}
+
+fn row_to_todo(row: &Row<'_>) -> rusqlite::Result<Todo> {
+    let priority: String = row.get(4)?;
+    Ok(Todo {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        notes: row.get(2)?,
+        completed: row.get::<_, i64>(3)? != 0,
+        priority: Priority::from_str(&priority).unwrap_or_default(),
+        due_date: row.get(5)?,
+        list_id: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+        completed_at: row.get(9)?,
+        risk_date: row.get(10)?,
+    })
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+fn db_error(error: rusqlite::Error) -> String {
+    format!("数据库错误：{error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_input(title: &str) -> CreateTodoInput {
+        CreateTodoInput {
+            title: title.to_string(),
+            notes: String::new(),
+            priority: Priority::Medium,
+            due_date: None,
+            risk_date: None,
+            list_id: INBOX_LIST_ID,
+        }
+    }
+
+    fn temp_db_path(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "super-todo-{label}-{}-{nanos}.db",
+            std::process::id()
+        ))
+    }
+
+    fn create_task(db: &mut Database, title: &str) -> i64 {
+        let snapshot = db.create_todo(create_input(title)).unwrap();
+        snapshot
+            .todos
+            .into_iter()
+            .find(|todo| todo.title == title)
+            .expect("created task present in snapshot")
+            .id
+    }
+
+    fn set_dependencies(
+        db: &mut Database,
+        id: i64,
+        depends_on: Vec<i64>,
+    ) -> Result<AppSnapshot, String> {
+        let snapshot = db.snapshot()?;
+        let todo = snapshot
+            .todos
+            .into_iter()
+            .find(|todo| todo.id == id)
+            .expect("task exists");
+        db.update_todo(UpdateTodoInput {
+            id,
+            title: todo.title,
+            notes: todo.notes,
+            priority: todo.priority,
+            due_date: todo.due_date,
+            risk_date: todo.risk_date,
+            list_id: todo.list_id,
+            depends_on_ids: Some(depends_on),
+        })
+    }
+
+    /// Dependency pairs sorted by `(todo_id, depends_on_id)` for stable assertions.
+    fn edge_pairs(dependencies: &[TodoDependency]) -> Vec<(i64, i64)> {
+        let mut pairs: Vec<(i64, i64)> = dependencies
+            .iter()
+            .map(|edge| (edge.todo_id, edge.depends_on_id))
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
+    fn sorted_pairs(mut pairs: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+        pairs.sort_unstable();
+        pairs
+    }
+
+    #[test]
+    fn seeds_default_lists_once() {
+        let db = Database::open_in_memory().unwrap();
+        let snapshot = db.snapshot().unwrap();
+        assert_eq!(snapshot.lists.len(), 3);
+        assert_eq!(snapshot.lists[0].id, INBOX_LIST_ID);
+        assert_eq!(snapshot.lists[0].name, "默认项目");
+        assert!(snapshot.todos.is_empty());
+    }
+
+    #[test]
+    fn creates_updates_toggles_and_deletes_todos() {
+        let mut db = Database::open_in_memory().unwrap();
+
+        let snapshot = db
+            .create_todo(CreateTodoInput {
+                title: "  写周报  ".into(),
+                notes: "  汇总本周进展 ".into(),
+                priority: Priority::High,
+                due_date: Some("2026-12-16".into()),
+                risk_date: None,
+                list_id: 2,
+            })
+            .unwrap();
+        assert_eq!(snapshot.todos.len(), 1);
+        let created = &snapshot.todos[0];
+        assert_eq!(created.title, "写周报");
+        assert_eq!(created.notes, "汇总本周进展");
+        assert_eq!(created.priority, Priority::High);
+        assert_eq!(created.due_date.as_deref(), Some("2026-12-16"));
+        assert!(!created.completed);
+        assert_eq!(created.completed_at, None);
+        let id = created.id;
+
+        let snapshot = db
+            .update_todo(UpdateTodoInput {
+                id,
+                title: "写周报并发送".into(),
+                notes: String::new(),
+                priority: Priority::Low,
+                due_date: None,
+                risk_date: None,
+                list_id: 3,
+                depends_on_ids: None,
+            })
+            .unwrap();
+        let updated = &snapshot.todos[0];
+        assert_eq!(updated.title, "写周报并发送");
+        assert_eq!(updated.notes, "");
+        assert_eq!(updated.priority, Priority::Low);
+        assert_eq!(updated.due_date, None);
+        assert_eq!(updated.list_id, 3);
+        assert!(updated.updated_at >= updated.created_at);
+
+        let snapshot = db.toggle_todo(id).unwrap();
+        assert!(snapshot.todos[0].completed);
+        assert!(snapshot.todos[0].completed_at.is_some());
+
+        let snapshot = db.toggle_todo(id).unwrap();
+        assert!(!snapshot.todos[0].completed);
+        assert_eq!(snapshot.todos[0].completed_at, None);
+
+        let snapshot = db.delete_todo(id).unwrap();
+        assert!(snapshot.todos.is_empty());
+    }
+
+    #[test]
+    fn complete_list_finishes_project_tasks_and_ignores_open_prereqs() {
+        let mut db = Database::open_in_memory().unwrap();
+        let prereq = create_task(&mut db, "跨项目前置");
+        let target = db
+            .create_todo(CreateTodoInput {
+                title: "项目任务".into(),
+                notes: String::new(),
+                priority: Priority::Medium,
+                due_date: None,
+                risk_date: None,
+                list_id: 2,
+            })
+            .unwrap()
+            .todos
+            .into_iter()
+            .find(|todo| todo.title == "项目任务")
+            .unwrap()
+            .id;
+        set_dependencies(&mut db, target, vec![prereq]).unwrap();
+        let untouched = create_task(&mut db, "默认项目任务");
+
+        let snapshot = db.complete_list(2).unwrap();
+        let finished = snapshot
+            .todos
+            .iter()
+            .find(|todo| todo.id == target)
+            .unwrap();
+        assert!(finished.completed);
+        assert!(finished.completed_at.is_some());
+        assert!(
+            !snapshot
+                .todos
+                .iter()
+                .find(|t| t.id == prereq)
+                .unwrap()
+                .completed
+        );
+        assert!(
+            !snapshot
+                .todos
+                .iter()
+                .find(|t| t.id == untouched)
+                .unwrap()
+                .completed
+        );
+
+        let completed_at = finished.completed_at;
+        let again = db.complete_list(2).unwrap();
+        assert_eq!(
+            again
+                .todos
+                .iter()
+                .find(|todo| todo.id == target)
+                .unwrap()
+                .completed_at,
+            completed_at
+        );
+        assert!(db.complete_list(999).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_task_input() {
+        let mut db = Database::open_in_memory().unwrap();
+
+        assert!(db.create_todo(create_input("   ")).is_err());
+        assert!(db
+            .create_todo(CreateTodoInput {
+                due_date: Some("2026-02-30".into()),
+                risk_date: None,
+                ..create_input("坏日期")
+            })
+            .is_err());
+
+        let missing_list = db
+            .create_todo(CreateTodoInput {
+                list_id: 999,
+                ..create_input("不存在的清单")
+            })
+            .unwrap_err();
+        assert!(missing_list.contains("项目不存在"));
+        assert!(db.snapshot().unwrap().todos.is_empty());
+
+        let snapshot = db.create_todo(create_input("保留我")).unwrap();
+        let id = snapshot.todos[0].id;
+        assert!(db
+            .update_todo(UpdateTodoInput {
+                id,
+                title: "  ".into(),
+                notes: String::new(),
+                priority: Priority::Medium,
+                due_date: None,
+                risk_date: None,
+                list_id: INBOX_LIST_ID,
+                depends_on_ids: Some(vec![id]),
+            })
+            .is_err());
+        assert!(db.toggle_todo(9999).is_err());
+    }
+
+    #[test]
+    fn tasks_without_a_project_fall_back_to_the_default_project() {
+        let mut db = Database::open_in_memory().unwrap();
+        let snapshot = db
+            .create_todo(CreateTodoInput {
+                list_id: 0,
+                ..create_input("没有选项目")
+            })
+            .unwrap();
+        let created = snapshot.todos.last().unwrap();
+        assert_eq!(created.list_id, INBOX_LIST_ID);
+
+        let snapshot = db
+            .update_todo(UpdateTodoInput {
+                id: created.id,
+                title: created.title.clone(),
+                notes: created.notes.clone(),
+                priority: created.priority,
+                due_date: created.due_date.clone(),
+                risk_date: None,
+                list_id: -3,
+                depends_on_ids: None,
+            })
+            .unwrap();
+        assert_eq!(snapshot.todos[0].list_id, INBOX_LIST_ID);
+    }
+
+    #[test]
+    fn clear_completed_only_removes_finished_tasks() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.create_todo(create_input("任务一")).unwrap();
+        db.create_todo(create_input("任务二")).unwrap();
+        db.create_todo(create_input("任务三")).unwrap();
+        let snapshot = db.snapshot().unwrap();
+        let first = snapshot.todos[0].id;
+        let second = snapshot.todos[1].id;
+
+        db.toggle_todo(first).unwrap();
+        db.toggle_todo(second).unwrap();
+
+        let snapshot = db.clear_completed().unwrap();
+        assert_eq!(snapshot.todos.len(), 1);
+        assert!(!snapshot.todos[0].completed);
+    }
+
+    #[test]
+    fn manages_lists_and_moves_tasks_to_inbox_on_delete() {
+        let mut db = Database::open_in_memory().unwrap();
+
+        let snapshot = db
+            .create_list(CreateListInput {
+                name: "  阅读  ".into(),
+                color: "#c05ddb".into(),
+            })
+            .unwrap();
+        let reading = snapshot.lists.last().unwrap();
+        assert_eq!(reading.name, "阅读");
+        assert_eq!(reading.color, "#C05DDB");
+        let reading_id = reading.id;
+
+        let duplicate = db
+            .create_list(CreateListInput {
+                name: "阅读".into(),
+                color: "#3D9FB8".into(),
+            })
+            .unwrap_err();
+        assert!(duplicate.contains("已存在"));
+
+        let renamed = db
+            .update_list(UpdateListInput {
+                id: reading_id,
+                name: "读书清单".into(),
+                color: "#3D9FB8".into(),
+            })
+            .unwrap();
+        assert_eq!(renamed.lists.last().unwrap().name, "读书清单");
+        assert_eq!(renamed.lists.last().unwrap().color, "#3D9FB8");
+
+        let snapshot = db
+            .create_todo(CreateTodoInput {
+                list_id: reading_id,
+                ..create_input("读完《海风中失落的血色馈赠》")
+            })
+            .unwrap();
+        let task_id = snapshot.todos[0].id;
+
+        assert!(db.delete_list(INBOX_LIST_ID).is_err());
+        assert!(db.delete_list(999).is_err());
+
+        let snapshot = db.delete_list(reading_id).unwrap();
+        assert!(snapshot.lists.iter().all(|list| list.id != reading_id));
+        let moved = snapshot
+            .todos
+            .iter()
+            .find(|todo| todo.id == task_id)
+            .unwrap();
+        assert_eq!(moved.list_id, INBOX_LIST_ID);
+    }
+
+    #[test]
+    fn restores_a_deleted_task_with_undo_semantics() {
+        let mut db = Database::open_in_memory().unwrap();
+        let snapshot = db
+            .create_todo(CreateTodoInput {
+                title: "写完发布说明".into(),
+                notes: "附上截图".into(),
+                priority: Priority::High,
+                due_date: Some("2026-12-18".into()),
+                risk_date: None,
+                list_id: 2,
+            })
+            .unwrap();
+        let original = snapshot.todos[0].clone();
+        let undo_payload = || RestoreTodoInput {
+            todo: original.clone(),
+            depends_on_ids: Vec::new(),
+            dependent_ids: Vec::new(),
+        };
+
+        db.delete_todo(original.id).unwrap();
+        assert!(db.snapshot().unwrap().todos.is_empty());
+
+        let restored = db.restore_todo(undo_payload()).unwrap();
+        assert_eq!(restored.todos.len(), 1);
+        let task = &restored.todos[0];
+        assert_eq!(task.id, original.id);
+        assert_eq!(task.title, original.title);
+        assert_eq!(task.notes, "附上截图");
+        assert_eq!(task.priority, Priority::High);
+        assert_eq!(task.due_date.as_deref(), Some("2026-12-18"));
+        assert_eq!(task.list_id, 2);
+        assert!(!task.completed);
+
+        // Restoring twice is rejected instead of silently duplicating the task.
+        assert!(db.restore_todo(undo_payload()).is_err());
+
+        // A task whose list vanished falls back to the inbox.
+        db.delete_list(2).unwrap();
+        db.delete_todo(original.id).unwrap();
+        let restored = db.restore_todo(undo_payload()).unwrap();
+        assert_eq!(restored.todos[0].list_id, INBOX_LIST_ID);
+    }
+
+    #[test]
+    fn manages_dependencies_and_guards_cycles() {
+        let mut db = Database::open_in_memory().unwrap();
+        let top = create_task(&mut db, "发布版本");
+        let middle = create_task(&mut db, "完成测试");
+        let base = create_task(&mut db, "修复登录");
+
+        // Duplicate ids are deduplicated.
+        let snapshot = set_dependencies(&mut db, top, vec![middle, middle]).unwrap();
+        assert_eq!(edge_pairs(&snapshot.dependencies), vec![(top, middle)]);
+        set_dependencies(&mut db, middle, vec![base]).unwrap();
+
+        // base -> top would close the cycle base -> middle -> top -> base.
+        let cycle = set_dependencies(&mut db, base, vec![top]).unwrap_err();
+        assert!(cycle.contains("循环依赖"), "{cycle}");
+        assert_eq!(
+            edge_pairs(&db.snapshot().unwrap().dependencies),
+            sorted_pairs(vec![(top, middle), (middle, base)]),
+            "failed update must not modify stored prerequisites"
+        );
+
+        let self_dependency = set_dependencies(&mut db, top, vec![top]).unwrap_err();
+        assert!(self_dependency.contains("不能依赖自己"));
+        let missing = set_dependencies(&mut db, top, vec![9999]).unwrap_err();
+        assert!(missing.contains("前置任务不存在"));
+
+        // Editing fields without `depends_on_ids` leaves prerequisites alone.
+        db.update_todo(UpdateTodoInput {
+            id: top,
+            title: "发布 v1.0".into(),
+            notes: "先完成测试再发布".into(),
+            priority: Priority::High,
+            due_date: None,
+            risk_date: None,
+            list_id: INBOX_LIST_ID,
+            depends_on_ids: None,
+        })
+        .unwrap();
+        assert_eq!(
+            edge_pairs(&db.snapshot().unwrap().dependencies),
+            sorted_pairs(vec![(top, middle), (middle, base)])
+        );
+
+        // Some(vec![]) clears the prerequisites of just that task.
+        let snapshot = set_dependencies(&mut db, top, vec![]).unwrap();
+        assert_eq!(edge_pairs(&snapshot.dependencies), vec![(middle, base)]);
+    }
+
+    #[test]
+    fn completion_and_reopen_respect_dependencies() {
+        let mut db = Database::open_in_memory().unwrap();
+        let top = create_task(&mut db, "发布版本");
+        let middle = create_task(&mut db, "完成测试");
+        let base = create_task(&mut db, "修复登录");
+        set_dependencies(&mut db, top, vec![middle]).unwrap();
+        set_dependencies(&mut db, middle, vec![base]).unwrap();
+
+        let top_blocked = db.toggle_todo(top).unwrap_err();
+        assert!(
+            top_blocked.contains("还有未完成的前置任务：完成测试"),
+            "{top_blocked}"
+        );
+        assert!(
+            !db.snapshot()
+                .unwrap()
+                .todos
+                .iter()
+                .find(|t| t.id == top)
+                .unwrap()
+                .completed
+        );
+
+        let middle_blocked = db.toggle_todo(middle).unwrap_err();
+        assert!(
+            middle_blocked.contains("还有未完成的前置任务：修复登录"),
+            "{middle_blocked}"
+        );
+
+        // Completing in dependency order unlocks the chain.
+        db.toggle_todo(base).unwrap();
+        db.toggle_todo(middle).unwrap();
+        let snapshot = db.toggle_todo(top).unwrap();
+        assert!(
+            snapshot
+                .todos
+                .iter()
+                .find(|t| t.id == top)
+                .unwrap()
+                .completed
+        );
+        assert!(snapshot.dependencies.iter().any(|edge| edge.todo_id == top));
+
+        // A completed task cannot gain an incomplete prerequisite afterwards.
+        let extra = create_task(&mut db, "补充文档");
+        let invalid = set_dependencies(&mut db, top, vec![middle, extra]).unwrap_err();
+        assert!(
+            invalid.contains("已完成的任务不能依赖未完成的任务：补充文档"),
+            "{invalid}"
+        );
+        assert_eq!(
+            edge_pairs(&db.snapshot().unwrap().dependencies),
+            sorted_pairs(vec![(top, middle), (middle, base)])
+        );
+
+        // Reopening a prerequisite while a completed dependent still relies on
+        // it would break the invariant, so it is rejected.
+        let reopen = db.toggle_todo(middle).unwrap_err();
+        assert!(
+            reopen.contains("已完成的任务「发布版本」依赖它"),
+            "{reopen}"
+        );
+
+        // Reopening in reverse dependency order succeeds.
+        db.toggle_todo(top).unwrap();
+        let snapshot = db.toggle_todo(middle).unwrap();
+        assert!(
+            !snapshot
+                .todos
+                .iter()
+                .find(|t| t.id == middle)
+                .unwrap()
+                .completed
+        );
+    }
+
+    #[test]
+    fn undo_restores_dependencies_and_filters_invalid_edges() {
+        let mut db = Database::open_in_memory().unwrap();
+        let top = create_task(&mut db, "发布版本");
+        let middle = create_task(&mut db, "完成测试");
+        let base = create_task(&mut db, "修复登录");
+        set_dependencies(&mut db, middle, vec![base]).unwrap();
+        set_dependencies(&mut db, top, vec![middle]).unwrap();
+
+        let middle_todo = db
+            .snapshot()
+            .unwrap()
+            .todos
+            .into_iter()
+            .find(|todo| todo.id == middle)
+            .unwrap();
+        let undo_payload = RestoreTodoInput {
+            todo: middle_todo,
+            depends_on_ids: vec![base],
+            dependent_ids: vec![top],
+        };
+
+        // Deleting a task cascades every edge touching it.
+        let snapshot = db.delete_todo(middle).unwrap();
+        assert!(snapshot.dependencies.is_empty());
+        assert_eq!(snapshot.todos.len(), 2);
+
+        // Undo restores both the task and the edges in both directions.
+        let restored = db.restore_todo(undo_payload.clone()).unwrap();
+        assert_eq!(
+            edge_pairs(&restored.dependencies),
+            sorted_pairs(vec![(middle, base), (top, middle)])
+        );
+        assert!(db.restore_todo(undo_payload).is_err());
+
+        // A completed task restored as-is drops prerequisites that are still incomplete.
+        let done_prerequisite = create_task(&mut db, "写发布说明");
+        db.toggle_todo(done_prerequisite).unwrap();
+        let done_todo = db
+            .snapshot()
+            .unwrap()
+            .todos
+            .into_iter()
+            .find(|todo| todo.id == done_prerequisite)
+            .unwrap();
+        db.delete_todo(done_prerequisite).unwrap();
+        let restored = db
+            .restore_todo(RestoreTodoInput {
+                todo: done_todo,
+                depends_on_ids: vec![base], // `base` is still open
+                dependent_ids: vec![],
+            })
+            .unwrap();
+        assert!(
+            restored
+                .todos
+                .iter()
+                .find(|todo| todo.id == done_prerequisite)
+                .unwrap()
+                .completed
+        );
+        assert!(restored
+            .dependencies
+            .iter()
+            .all(|edge| edge.todo_id != done_prerequisite));
+        // Existing edges were preserved.
+        assert!(restored
+            .dependencies
+            .iter()
+            .any(|edge| edge.todo_id == middle && edge.depends_on_id == base));
+    }
+
+    #[test]
+    fn clearing_completed_and_deleting_lists_keep_edges_consistent() {
+        let mut db = Database::open_in_memory().unwrap();
+        let base = create_task(&mut db, "前置任务");
+        let dependent = create_task(&mut db, "后续任务");
+        set_dependencies(&mut db, dependent, vec![base]).unwrap();
+
+        db.delete_list(INBOX_LIST_ID).unwrap_err();
+        let snapshot = db
+            .update_todo(UpdateTodoInput {
+                id: dependent,
+                title: "后续任务".into(),
+                notes: String::new(),
+                priority: Priority::Medium,
+                due_date: None,
+                risk_date: None,
+                list_id: 2,
+                depends_on_ids: None,
+            })
+            .unwrap();
+        assert_eq!(snapshot.dependencies.len(), 1);
+        // Moving the task to another list and deleting that list keeps the edge.
+        let moved = db.delete_list(2).unwrap();
+        assert_eq!(moved.dependencies.len(), 1);
+
+        // Clearing completed prerequisites removes their edges and leaves the
+        // open dependent in place.
+        db.toggle_todo(base).unwrap();
+        let snapshot = db.clear_completed().unwrap();
+        assert_eq!(snapshot.todos.len(), 1);
+        assert_eq!(snapshot.todos[0].id, dependent);
+        assert!(!snapshot.todos[0].completed);
+        assert!(snapshot.dependencies.is_empty());
+    }
+
+    #[test]
+    fn exports_a_consistent_standalone_snapshot() {
+        let mut db = Database::open_in_memory().unwrap();
+        let base = create_task(&mut db, "同步前置");
+        let dependent = create_task(&mut db, "同步后续");
+        set_dependencies(&mut db, dependent, vec![base]).unwrap();
+
+        let path = temp_db_path("export");
+        db.export_snapshot(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            &bytes[..16],
+            b"SQLite format 3\0",
+            "snapshot is a standalone SQLite file"
+        );
+
+        let copy = Database::open(&path).unwrap();
+        let snapshot = copy.snapshot().unwrap();
+        assert_eq!(snapshot.todos.len(), 2);
+        assert_eq!(snapshot.lists.len(), 3);
+        assert_eq!(edge_pairs(&snapshot.dependencies), vec![(dependent, base)]);
+
+        // Exporting again overwrites the old snapshot.
+        drop(copy);
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn persists_across_reopen() {
+        let path = temp_db_path("persist");
+        let (base, dependent) = {
+            let mut db = Database::open(&path).unwrap();
+            let base = create_task(&mut db, "重启后仍在");
+            let dependent = create_task(&mut db, "依赖它");
+            set_dependencies(&mut db, dependent, vec![base]).unwrap();
+            (base, dependent)
+        };
+
+        let db = Database::open(&path).unwrap();
+        let snapshot = db.snapshot().unwrap();
+        assert_eq!(snapshot.lists.len(), 3, "seeding must not run twice");
+        assert_eq!(snapshot.todos.len(), 2);
+        let base_todo = snapshot
+            .todos
+            .iter()
+            .find(|todo| todo.id == base)
+            .expect("restored prerequisite");
+        assert_eq!(base_todo.title, "重启后仍在");
+        assert_eq!(edge_pairs(&snapshot.dependencies), vec![(dependent, base)]);
+        drop(db);
+
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+}

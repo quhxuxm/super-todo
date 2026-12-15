@@ -1,0 +1,19 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="128" y1="96" x2="896" y2="928" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#302B27"/>
+      <stop offset="1" stop-color="#171513"/>
+    </linearGradient>
+    <linearGradient id="coral" x1="300" y1="260" x2="720" y2="760" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F68B5F"/>
+      <stop offset="1" stop-color="#DB5530"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="212" fill="url(#bg)"/>
+  <circle cx="844" cy="190" r="164" fill="#E8663D" fill-opacity="0.16"/>
+  <circle cx="160" cy="874" r="214" fill="#F4EFE6" fill-opacity="0.06"/>
+  <rect x="276" y="286" width="476" height="476" rx="146" fill="#0B0A09" fill-opacity="0.38"/>
+  <rect x="252" y="250" width="476" height="476" rx="146" fill="url(#coral)"/>
+  <path d="M368 496L464 592L624 412" stroke="#FFF8EE" stroke-width="74" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="772" cy="280" r="30" fill="#FFF8EE" fill-opacity="0.92"/>
+</svg>

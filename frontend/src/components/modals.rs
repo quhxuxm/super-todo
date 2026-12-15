@@ -1,0 +1,1322 @@
+use dioxus::prelude::*;
+use super_todo_core::{
+    clean_color, clean_list_name, clean_todo_fields, direct_dependents, would_create_cycle,
+    AppSnapshot, CreateTodoInput, Priority, RestoreTodoInput, Todo, TodoDependency, TodoList,
+    UpdateTodoInput, NOTES_MAX_CHARS, TITLE_MAX_CHARS,
+};
+
+use crate::api;
+use crate::components::date_field::DateField;
+use crate::components::icons::Icon;
+use crate::{date, focus_selector, shorten};
+
+const PALETTE: [&str; 7] = [
+    "#E8663D", "#E0A128", "#3F9B72", "#3D9FB8", "#5B7CFA", "#8B62D9", "#D85C7A",
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModalState {
+    EditTodo(Todo),
+    CreateList,
+    EditList(TodoList),
+    DeleteList(TodoList),
+    CompleteList(TodoList),
+    ClearCompleted(usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListFormValues {
+    pub name: String,
+    pub color: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastTone {
+    Success,
+    Error,
+    Info,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Toast {
+    pub id: u64,
+    pub message: String,
+    pub tone: ToastTone,
+    /// Restores the deleted task together with its removed dependency edges.
+    pub undo: Option<RestoreTodoInput>,
+}
+
+#[component]
+pub fn ToastView(
+    toast: Toast,
+    on_dismiss: EventHandler<()>,
+    on_undo: EventHandler<RestoreTodoInput>,
+) -> Element {
+    let tone_class = match toast.tone {
+        ToastTone::Success => "toast toast-success",
+        ToastTone::Error => "toast toast-error",
+        ToastTone::Info => "toast toast-info",
+    };
+    let icon = match toast.tone {
+        ToastTone::Success => "check",
+        ToastTone::Error => "alert",
+        ToastTone::Info => "sparkle",
+    };
+    let message = toast.message.clone();
+    let undo_value = toast.undo.clone();
+
+    rsx! {
+        div { class: "{tone_class}", role: "status",
+            span { class: "toast-icon", Icon { name: icon, size: 16 } }
+            span { class: "toast-msg", "{message}" }
+            if let Some(input) = undo_value {
+                button {
+                    class: "toast-undo",
+                    onclick: move |_| on_undo.call(input.clone()),
+                    "撤销"
+                }
+            }
+            button {
+                class: "toast-close",
+                aria_label: "关闭提示",
+                onclick: move |_| on_dismiss.call(()),
+                Icon { name: "close", size: 14 }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn ModalHost(
+    modal: ModalState,
+    lists: Vec<TodoList>,
+    todos: Vec<Todo>,
+    dependencies: Vec<TodoDependency>,
+    today: String,
+    busy: bool,
+    server_error: Option<String>,
+    on_close: EventHandler<()>,
+    on_save_todo: EventHandler<UpdateTodoInput>,
+    on_delete_todo: EventHandler<i64>,
+    on_save_list: EventHandler<ListFormValues>,
+    on_confirm_delete_list: EventHandler<TodoList>,
+    on_confirm_complete_list: EventHandler<TodoList>,
+    on_confirm_clear: EventHandler<()>,
+    on_snapshot: EventHandler<AppSnapshot>,
+) -> Element {
+    match modal {
+        ModalState::EditTodo(todo) => {
+            let key = format!("edit-todo-{}", todo.id);
+            rsx! {
+                EditTodoModal {
+                    key: "{key}",
+                    todo: todo,
+                    lists: lists,
+                    todos: todos,
+                    dependencies: dependencies,
+                    today: today,
+                    busy: busy,
+                    server_error: server_error,
+                    on_close: on_close,
+                    on_save: on_save_todo,
+                    on_delete: on_delete_todo,
+                    on_snapshot: on_snapshot,
+                }
+            }
+        }
+        ModalState::CreateList => rsx! {
+            ListFormModal {
+                editing: None,
+                busy: busy,
+                on_close: on_close,
+                on_save: on_save_list,
+            }
+        },
+        ModalState::EditList(list) => {
+            let key = format!("edit-list-{}", list.id);
+            rsx! {
+                ListFormModal {
+                    key: "{key}",
+                    editing: Some(list),
+                    busy: busy,
+                    on_close: on_close,
+                    on_save: on_save_list,
+                }
+            }
+        }
+        ModalState::DeleteList(list) => {
+            let key = format!("delete-list-{}", list.id);
+            let task_count = todos.iter().filter(|todo| todo.list_id == list.id).count();
+            let list_for_confirm = list.clone();
+            rsx! {
+                ConfirmDeleteListModal {
+                    key: "{key}",
+                    list: list,
+                    task_count: task_count,
+                    busy: busy,
+                    on_close: on_close,
+                    on_confirm: move |_| on_confirm_delete_list.call(list_for_confirm.clone()),
+                }
+            }
+        }
+        ModalState::CompleteList(list) => {
+            let key = format!("complete-list-{}", list.id);
+            let open_count = todos
+                .iter()
+                .filter(|todo| todo.list_id == list.id && !todo.completed)
+                .count();
+            let list_for_confirm = list.clone();
+            rsx! {
+                ConfirmCompleteListModal {
+                    key: "{key}",
+                    list: list,
+                    open_count: open_count,
+                    busy: busy,
+                    on_close: on_close,
+                    on_confirm: move |_| on_confirm_complete_list.call(list_for_confirm.clone()),
+                }
+            }
+        }
+        ModalState::ClearCompleted(count) => rsx! {
+            ConfirmClearCompletedModal {
+                count: count,
+                busy: busy,
+                on_close: on_close,
+                on_confirm: move |_| on_confirm_clear.call(()),
+            }
+        },
+    }
+}
+
+#[component]
+fn EditTodoModal(
+    todo: Todo,
+    lists: Vec<TodoList>,
+    todos: Vec<Todo>,
+    dependencies: Vec<TodoDependency>,
+    today: String,
+    busy: bool,
+    server_error: Option<String>,
+    on_close: EventHandler<()>,
+    on_save: EventHandler<UpdateTodoInput>,
+    on_delete: EventHandler<i64>,
+    on_snapshot: EventHandler<AppSnapshot>,
+) -> Element {
+    let todo_id = todo.id;
+    let todo_completed = todo.completed;
+    let mut title = use_signal(|| todo.title.clone());
+    let mut notes = use_signal(|| todo.notes.clone());
+    let mut priority = use_signal(|| todo.priority);
+    let mut due_date = use_signal(|| todo.due_date.clone().unwrap_or_default());
+    let mut risk_date = use_signal(|| {
+        todo.risk_date
+            .clone()
+            .or_else(|| todo.due_date.clone())
+            .unwrap_or_default()
+    });
+    let mut list_id = use_signal(|| todo.list_id);
+    let mut depends_on = use_signal(|| {
+        let mut ids: Vec<i64> = dependencies
+            .iter()
+            .filter(|edge| edge.todo_id == todo_id)
+            .map(|edge| edge.depends_on_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    });
+    let mut dep_search = use_signal(String::new);
+    let mut creating_task = use_signal(|| false);
+    let mut form_error = use_signal(|| None::<String>);
+    let mut confirming_delete = use_signal(|| false);
+
+    use_effect(move || focus_selector("#edit-title"));
+
+    let today_chip = today.clone();
+    let tomorrow_chip = date::add_days(&today, 1);
+
+    let current_title = title();
+    let current_notes = notes();
+    let current_priority = priority();
+    let current_due = due_date();
+    let current_risk = risk_date();
+    let current_list = list_id();
+    let current_error = form_error().or(server_error);
+    let delete_armed = confirming_delete();
+
+    // ------------------------------ dependency picker state
+    let selected_deps = depends_on();
+    let current_dep_search = dep_search();
+    let dep_query = current_dep_search.trim().to_lowercase();
+
+    let selected_todos: Vec<Todo> = todos
+        .iter()
+        .filter(|item| selected_deps.contains(&item.id))
+        .cloned()
+        .collect();
+
+    let dependent_todos: Vec<Todo> = {
+        let ids = direct_dependents(todo_id, &dependencies);
+        todos
+            .iter()
+            .filter(|item| ids.contains(&item.id))
+            .cloned()
+            .collect()
+    };
+    let dependents_text = dependent_todos
+        .iter()
+        .map(|item| shorten(&item.title, 14))
+        .collect::<Vec<_>>()
+        .join("、");
+
+    // Each candidate carries whether it can be picked and, if not, why.
+    let candidates: Vec<(Todo, bool, &'static str)> = todos
+        .iter()
+        .filter(|item| item.id != todo_id && !selected_deps.contains(&item.id))
+        .filter(|item| {
+            dep_query.is_empty()
+                || item.title.to_lowercase().contains(&dep_query)
+                || item.notes.to_lowercase().contains(&dep_query)
+        })
+        .map(|item| {
+            let cycle = would_create_cycle(todo_id, item.id, &dependencies);
+            let violates_completion = todo_completed && !item.completed;
+            let allowed = !cycle && !violates_completion;
+            let reason = if cycle {
+                "会形成循环"
+            } else if violates_completion {
+                "任务未完成"
+            } else {
+                ""
+            };
+            (item.clone(), allowed, reason)
+        })
+        .collect();
+
+    let selected_count = selected_todos.len();
+    let dependents_count = dependent_todos.len();
+    let dep_cand_empty_text = if dep_query.is_empty() {
+        "没有更多可添加的任务"
+    } else {
+        "没有匹配的任务"
+    };
+
+    // Clicking this card opens the full task editor for a new prerequisite;
+    // saving it adds the new task to the selected prerequisites automatically.
+    let create_card_title = if todo_completed {
+        "新建前置任务"
+    } else {
+        "创建依赖任务"
+    };
+    let create_card_sub = if todo_completed {
+        "已完成任务不能新增未完成前置".to_string()
+    } else {
+        "打开任务编辑框，保存后自动选为前置依赖".to_string()
+    };
+    let create_card_action = if todo_completed {
+        "任务已完成"
+    } else {
+        "新建"
+    };
+    let create_card_class = if todo_completed {
+        "dep-candidate dep-create disabled"
+    } else {
+        "dep-candidate dep-create dep-create-prompt"
+    };
+    let lists_for_child = lists.clone();
+    rsx! {
+        div {
+            class: "modal-overlay",
+            div { class: "modal-backdrop", onclick: move |_| { if !busy { on_close.call(()); } } }
+
+            div { class: "modal-card edit-modal", role: "dialog", aria_label: "编辑任务",
+                div { class: "modal-head",
+                    div {
+                        div { class: "modal-eyebrow", "EDIT TASK" }
+                        h2 { class: "modal-title", "编辑任务" }
+                    }
+                    button {
+                        class: "icon-btn modal-close",
+                        title: "关闭",
+                        aria_label: "关闭",
+                        onclick: move |_| { if !busy { on_close.call(()); } },
+                        Icon { name: "close", size: 18 }
+                    }
+                }
+
+                form {
+                    class: "modal-form",
+                    onsubmit: move |event| {
+                        event.prevent_default();
+                        let due = due_date();
+                        let due_opt = if due.trim().is_empty() { None } else { Some(due.as_str()) };
+                        let risk = risk_date();
+                        let risk_opt = if risk.trim().is_empty() { None } else { Some(risk.as_str()) };
+                        match clean_todo_fields(&title(), &notes(), due_opt, risk_opt) {
+                            Ok(clean) => {
+                                form_error.set(None);
+                                on_save.call(UpdateTodoInput {
+                                    id: todo_id,
+                                    title: clean.title,
+                                    notes: clean.notes,
+                                    priority: priority(),
+                                    due_date: clean.due_date,
+                                    risk_date: clean.risk_date,
+                                    list_id: list_id(),
+                                    depends_on_ids: Some(depends_on()),
+                                });
+                            }
+                            Err(message) => form_error.set(Some(message)),
+                        }
+                    },
+
+                    div { class: "field",
+                        label { class: "field-label", r#for: "edit-title", "任务标题" }
+                        input {
+                            id: "edit-title",
+                            class: "text-input title-input",
+                            r#type: "text",
+                            maxlength: "{TITLE_MAX_CHARS}",
+                            autocomplete: "off",
+                            autofocus: true,
+                            placeholder: "想完成什么？",
+                            value: "{current_title}",
+                            oninput: move |event| {
+                                title.set(event.value());
+                                form_error.set(None);
+                            },
+                        }
+                    }
+
+                    div { class: "field",
+                        label { class: "field-label", r#for: "edit-notes", "备注" }
+                        textarea {
+                            id: "edit-notes",
+                            class: "text-input notes-input",
+                            rows: "2",
+                            maxlength: "{NOTES_MAX_CHARS}",
+                            placeholder: "补充细节、链接或下一步行动…",
+                            value: "{current_notes}",
+                            oninput: move |event| notes.set(event.value()),
+                        }
+                    }
+
+                    div { class: "field-grid",
+                        div { class: "field",
+                            label { class: "field-label", r#for: "edit-list", "所属项目" }
+                            select {
+                                id: "edit-list",
+                                class: "select-input",
+                                value: "{current_list}",
+                                onchange: move |event| {
+                                    if let Ok(id) = event.value().parse::<i64>() {
+                                        list_id.set(id);
+                                    }
+                                },
+                                for list in lists {
+                                    option {
+                                        key: "{list.id}",
+                                        value: "{list.id}",
+                                        selected: list.id == current_list,
+                                        "{list.name}"
+                                    }
+                                }
+                            }
+                        }
+
+                        div { class: "field",
+                            label { class: "field-label", r#for: "edit-due", "截止日期" }
+                            DateField {
+                                id: "edit-due".to_string(),
+                                label: "截止日期".to_string(),
+                                value: current_due.clone(),
+                                today: today.clone(),
+                                compact: false,
+                                on_change: move |value: String| {
+                                    let previous_due = due_date();
+                                    let previous_risk = risk_date();
+                                    due_date.set(value.clone());
+                                    if previous_risk.trim().is_empty() || previous_risk == previous_due {
+                                        risk_date.set(value);
+                                    }
+                                },
+                            }
+                            div { class: "date-chips",
+                                button {
+                                    r#type: "button",
+                                    class: "chip",
+                                    onclick: {
+                                        let value = today_chip.clone();
+                                        move |_| {
+                                            let previous_due = due_date();
+                                            let previous_risk = risk_date();
+                                            due_date.set(value.clone());
+                                            if previous_risk.trim().is_empty() || previous_risk == previous_due {
+                                                risk_date.set(value.clone());
+                                            }
+                                        }
+                                    },
+                                    "今天"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "chip",
+                                    onclick: {
+                                        let value = tomorrow_chip.clone();
+                                        move |_| {
+                                            let previous_due = due_date();
+                                            let previous_risk = risk_date();
+                                            due_date.set(value.clone());
+                                            if previous_risk.trim().is_empty() || previous_risk == previous_due {
+                                                risk_date.set(value.clone());
+                                            }
+                                        }
+                                    },
+                                    "明天"
+                                }
+                                if !current_due.is_empty() {
+                                    button {
+                                        r#type: "button",
+                                        class: "chip chip-muted",
+                                        onclick: move |_| {
+                                            let previous_due = due_date();
+                                            let previous_risk = risk_date();
+                                            due_date.set(String::new());
+                                            if previous_risk.trim().is_empty() || previous_risk == previous_due {
+                                                risk_date.set(String::new());
+                                            }
+                                        },
+                                        "清除"
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    div { class: "field",
+                        div { class: "field-label-row",
+                            label { class: "field-label", r#for: "edit-risk", "风险阈值日期" }
+                            span { class: "field-hint", "默认与截止日期一致；超过该日期仍未完成会标记为风险" }
+                        }
+                        DateField {
+                            id: "edit-risk".to_string(),
+                            label: "风险阈值".to_string(),
+                            value: current_risk.clone(),
+                            today: today.clone(),
+                            compact: true,
+                            on_change: move |value| risk_date.set(value),
+                        }
+                    }
+
+                    div { class: "field",
+                        span { class: "field-label", "优先级" }
+                        div { class: "priority-picker", role: "group", aria_label: "优先级",
+                            for level in Priority::ALL {
+                                button {
+                                    key: "{level.as_str()}",
+                                    r#type: "button",
+                                    class: if level == current_priority {
+                                        format!("prio-option active {}", level.as_str())
+                                    } else {
+                                        format!("prio-option {}", level.as_str())
+                                    },
+                                    onclick: move |_| priority.set(level),
+                                    Icon { name: "flag", size: 14 }
+                                    span { "{level.label()}优先级" }
+                                }
+                            }
+                        }
+                    }
+
+                    div { class: "field deps-field",
+                        div { class: "field-label-row",
+                            span { class: "field-label",
+                                if selected_count > 0 {
+                                    "前置依赖 · {selected_count}"
+                                } else {
+                                    "前置依赖"
+                                }
+                            }
+                            span { class: "field-hint", "必须先完成这些任务，当前任务才能完成" }
+                        }
+
+                        div { class: "dep-selected",
+                            if selected_todos.is_empty() {
+                                div { class: "dep-empty", "还没有前置依赖，这个任务可以直接完成。" }
+                            }
+                            for dep in selected_todos {
+                                {
+                                    let dep_id = dep.id;
+                                    let dep_title = shorten(&dep.title, 18);
+                                    let dep_done = dep.completed;
+                                    let chip_key = format!("dep-chip-{dep_id}");
+                                    rsx! {
+                                        span {
+                                            key: "{chip_key}",
+                                            class: if dep_done { "dep-chip done" } else { "dep-chip" },
+                                            span { class: "dep-chip-state",
+                                                if dep_done {
+                                                    Icon { name: "check", size: 10 }
+                                                }
+                                            }
+                                            span { class: "dep-chip-title", "{dep_title}" }
+                                            button {
+                                                r#type: "button",
+                                                class: "dep-chip-remove",
+                                                title: "移除依赖",
+                                                aria_label: "移除依赖",
+                                                onclick: move |_| {
+                                                    let next: Vec<i64> = depends_on()
+                                                        .into_iter()
+                                                        .filter(|id| *id != dep_id)
+                                                        .collect();
+                                                    depends_on.set(next);
+                                                },
+                                                Icon { name: "close", size: 11 }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        div { class: "dep-picker",
+                            div { class: "dep-search",
+                                Icon { name: "search", size: 14 }
+                                input {
+                                    id: "dep-search",
+                                    r#type: "text",
+                                    autocomplete: "off",
+                                    placeholder: "搜索要添加的任务…",
+                                    value: "{current_dep_search}",
+                                    oninput: move |event| dep_search.set(event.value()),
+                                    onkeydown: move |event| {
+                                        if event.key() == Key::Enter {
+                                            event.prevent_default();
+                                        }
+                                    },
+                                }
+                            }
+                            div { class: "dep-cand-list",
+                                button {
+                                    r#type: "button",
+                                    class: "{create_card_class}",
+                                    disabled: todo_completed,
+                                    title: if todo_completed { "已完成任务不能新增前置依赖" } else { "打开任务编辑框创建依赖任务" },
+                                    onclick: move |_| {
+                                        if !todo_completed {
+                                            creating_task.set(true);
+                                        }
+                                    },
+                                    span { class: "dep-create-icon", Icon { name: "plus", size: 14 } }
+                                    span { class: "dep-create-copy",
+                                        span { class: "dep-create-title", "{create_card_title}" }
+                                        span { class: "dep-create-sub", "{create_card_sub}" }
+                                    }
+                                    span { class: "dep-create-action", "{create_card_action}" }
+                                }
+                                if candidates.is_empty() {
+                                    div { class: "dep-cand-empty", "{dep_cand_empty_text}" }
+                                }
+                                for (candidate, allowed, reason) in candidates {
+                                    {
+                                        let candidate_id = candidate.id;
+                                        let candidate_title = candidate.title.clone();
+                                        let candidate_done = candidate.completed;
+                                        let candidate_key = format!("cand-{candidate_id}");
+                                        rsx! {
+                                            button {
+                                                key: "{candidate_key}",
+                                                r#type: "button",
+                                                class: if allowed { "dep-candidate" } else { "dep-candidate disabled" },
+                                                disabled: !allowed,
+                                                onclick: move |_| {
+                                                    let mut next = depends_on();
+                                                    if !next.contains(&candidate_id) {
+                                                        next.push(candidate_id);
+                                                        depends_on.set(next);
+                                                    }
+                                                },
+                                                span { class: if candidate_done { "dep-cand-state done" } else { "dep-cand-state" },
+                                                    if candidate_done {
+                                                        Icon { name: "check", size: 10 }
+                                                    }
+                                                }
+                                                span { class: "dep-cand-title", "{candidate_title}" }
+                                                if reason.is_empty() {
+                                                    span { class: "dep-cand-add", Icon { name: "plus", size: 13 } }
+                                                } else {
+                                                    span { class: "dep-cand-reason", "{reason}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if dependents_count > 0 {
+                            div { class: "dependents-note",
+                                Icon { name: "graph", size: 13 }
+                                span { "被 {dependents_count} 个任务依赖：{dependents_text}" }
+                            }
+                        }
+                    }
+
+                    if let Some(message) = current_error {
+                        div { class: "form-error",
+                            Icon { name: "alert", size: 15 }
+                            span { "{message}" }
+                        }
+                    }
+
+                    div { class: "modal-foot",
+                        button {
+                            r#type: "button",
+                            class: if delete_armed { "btn-ghost-danger armed" } else { "btn-ghost-danger" },
+                            disabled: busy,
+                            onclick: move |_| {
+                                if confirming_delete() {
+                                    on_delete.call(todo_id);
+                                } else {
+                                    confirming_delete.set(true);
+                                }
+                            },
+                            Icon { name: "trash", size: 15 }
+                            if delete_armed { "再次点击确认删除" } else { "删除任务" }
+                        }
+                        div { class: "modal-foot-right",
+                            button {
+                                r#type: "button",
+                                class: "btn-secondary",
+                                disabled: busy,
+                                onclick: move |_| { if !busy { on_close.call(()); } },
+                                "取消"
+                            }
+                            button {
+                                r#type: "submit",
+                                class: "btn-primary",
+                                disabled: busy,
+                                if busy { "保存中…" } else { "保存修改" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if creating_task() {
+            CreateTaskModal {
+                lists: lists_for_child,
+                default_list_id: current_list,
+                today: today.clone(),
+                on_cancel: move |_| creating_task.set(false),
+                on_snapshot: on_snapshot,
+                on_created: move |new_id| {
+                    let mut next = depends_on();
+                    if !next.contains(&new_id) {
+                        next.push(new_id);
+                        depends_on.set(next);
+                    }
+                    dep_search.set(String::new());
+                    creating_task.set(false);
+                },
+            }
+        }
+    }
+}
+
+#[component]
+fn CreateTaskModal(
+    lists: Vec<TodoList>,
+    default_list_id: i64,
+    today: String,
+    on_cancel: EventHandler<()>,
+    on_snapshot: EventHandler<AppSnapshot>,
+    on_created: EventHandler<i64>,
+) -> Element {
+    let mut title = use_signal(String::new);
+    let mut notes = use_signal(String::new);
+    let mut priority = use_signal(|| Priority::Medium);
+    let mut due_date = use_signal(String::new);
+    let mut risk_date = use_signal(String::new);
+    let mut list_id = use_signal(|| default_list_id);
+    let mut creating = use_signal(|| false);
+    let mut form_error = use_signal(|| None::<String>);
+
+    use_effect(move || focus_selector("#create-title"));
+
+    let today_chip = today.clone();
+    let tomorrow_chip = date::add_days(&today, 1);
+
+    let current_title = title();
+    let current_notes = notes();
+    let current_priority = priority();
+    let current_due = due_date();
+    let current_risk = risk_date();
+    let current_list = list_id();
+    let current_error = form_error();
+    let busy = creating();
+
+    rsx! {
+        div {
+            class: "modal-overlay modal-overlay-top",
+
+            div { class: "modal-backdrop", onclick: move |_| { if !creating() { on_cancel.call(()); } } }
+
+            div { class: "modal-card create-modal", role: "dialog", aria_label: "创建依赖任务",
+                div { class: "modal-head",
+                    div {
+                        div { class: "modal-eyebrow", "NEW PREREQUISITE" }
+                        h2 { class: "modal-title", "创建依赖任务" }
+                    }
+                    button {
+                        class: "icon-btn modal-close",
+                        title: "关闭",
+                        aria_label: "关闭",
+                        onclick: move |_| { if !creating() { on_cancel.call(()); } },
+                        Icon { name: "close", size: 18 }
+                    }
+                }
+
+                form {
+                    class: "modal-form",
+                    onsubmit: move |event| {
+                        event.prevent_default();
+                        if creating() {
+                            return;
+                        }
+                        let due = due_date();
+                        let due_opt = if due.trim().is_empty() { None } else { Some(due.as_str()) };
+                        let risk = risk_date();
+                        let risk_opt = if risk.trim().is_empty() { None } else { Some(risk.as_str()) };
+                        match clean_todo_fields(&title(), &notes(), due_opt, risk_opt) {
+                            Ok(clean) => {
+                                form_error.set(None);
+                                creating.set(true);
+                                let input = CreateTodoInput {
+                                    title: clean.title,
+                                    notes: clean.notes,
+                                    priority: priority(),
+                                    due_date: clean.due_date,
+                                    risk_date: clean.risk_date,
+                                    list_id: list_id(),
+                                };
+                                spawn(async move {
+                                    let result = api::create_todo(input).await;
+                                    creating.set(false);
+                                    match result {
+                                        Ok(snapshot) => {
+                                            let new_id = snapshot
+                                                .todos
+                                                .iter()
+                                                .map(|todo| todo.id)
+                                                .max()
+                                                .unwrap_or_default();
+                                            on_snapshot.call(snapshot);
+                                            on_created.call(new_id);
+                                        }
+                                        Err(message) => form_error.set(Some(message)),
+                                    }
+                                });
+                            }
+                            Err(message) => form_error.set(Some(message)),
+                        }
+                    },
+
+                    div { class: "sync-intro",
+                        span { class: "sync-intro-icon", Icon { name: "graph", size: 20 } }
+                        p {
+                            "保存后会立即创建任务并自动选为当前任务的前置依赖；回到原任务编辑框后点击「保存修改」即可让依赖生效。"
+                        }
+                    }
+
+                    div { class: "field",
+                        label { class: "field-label", r#for: "create-title", "任务标题" }
+                        input {
+                            id: "create-title",
+                            class: "text-input title-input",
+                            r#type: "text",
+                            maxlength: "{TITLE_MAX_CHARS}",
+                            autocomplete: "off",
+                            placeholder: "想完成什么？",
+                            value: "{current_title}",
+                            oninput: move |event| {
+                                title.set(event.value());
+                                form_error.set(None);
+                            },
+                        }
+                    }
+
+                    div { class: "field",
+                        label { class: "field-label", r#for: "create-notes", "备注" }
+                        textarea {
+                            id: "create-notes",
+                            class: "text-input notes-input",
+                            rows: "2",
+                            maxlength: "{NOTES_MAX_CHARS}",
+                            placeholder: "补充细节、链接或下一步行动…",
+                            value: "{current_notes}",
+                            oninput: move |event| notes.set(event.value()),
+                        }
+                    }
+
+                    div { class: "field-grid",
+                        div { class: "field",
+                            label { class: "field-label", r#for: "create-list", "所属项目" }
+                            select {
+                                id: "create-list",
+                                class: "select-input",
+                                value: "{current_list}",
+                                onchange: move |event| {
+                                    if let Ok(id) = event.value().parse::<i64>() {
+                                        list_id.set(id);
+                                    }
+                                },
+                                for list in lists {
+                                    option {
+                                        key: "{list.id}",
+                                        value: "{list.id}",
+                                        selected: list.id == current_list,
+                                        "{list.name}"
+                                    }
+                                }
+                            }
+                        }
+
+                        div { class: "field",
+                            label { class: "field-label", r#for: "create-due", "截止日期" }
+                            DateField {
+                                id: "create-due".to_string(),
+                                label: "截止日期".to_string(),
+                                value: current_due.clone(),
+                                today: today.clone(),
+                                compact: false,
+                                on_change: move |value: String| {
+                                    let previous_due = due_date();
+                                    let previous_risk = risk_date();
+                                    due_date.set(value.clone());
+                                    if previous_risk.trim().is_empty() || previous_risk == previous_due {
+                                        risk_date.set(value);
+                                    }
+                                },
+                            }
+                            div { class: "date-chips",
+                                button {
+                                    r#type: "button",
+                                    class: "chip",
+                                    onclick: {
+                                        let value = today_chip.clone();
+                                        move |_| {
+                                            let previous_due = due_date();
+                                            let previous_risk = risk_date();
+                                            due_date.set(value.clone());
+                                            if previous_risk.trim().is_empty() || previous_risk == previous_due {
+                                                risk_date.set(value.clone());
+                                            }
+                                        }
+                                    },
+                                    "今天"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "chip",
+                                    onclick: {
+                                        let value = tomorrow_chip.clone();
+                                        move |_| {
+                                            let previous_due = due_date();
+                                            let previous_risk = risk_date();
+                                            due_date.set(value.clone());
+                                            if previous_risk.trim().is_empty() || previous_risk == previous_due {
+                                                risk_date.set(value.clone());
+                                            }
+                                        }
+                                    },
+                                    "明天"
+                                }
+                                if !current_due.is_empty() {
+                                    button {
+                                        r#type: "button",
+                                        class: "chip chip-muted",
+                                        onclick: move |_| {
+                                            let previous_due = due_date();
+                                            let previous_risk = risk_date();
+                                            due_date.set(String::new());
+                                            if previous_risk.trim().is_empty() || previous_risk == previous_due {
+                                                risk_date.set(String::new());
+                                            }
+                                        },
+                                        "清除"
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    div { class: "field",
+                        div { class: "field-label-row",
+                            label { class: "field-label", r#for: "create-risk", "风险阈值日期" }
+                            span { class: "field-hint", "默认与截止日期一致；超过该日期仍未完成会标记为风险" }
+                        }
+                        DateField {
+                            id: "create-risk".to_string(),
+                            label: "风险阈值".to_string(),
+                            value: current_risk.clone(),
+                            today: today.clone(),
+                            compact: true,
+                            on_change: move |value| risk_date.set(value),
+                        }
+                    }
+
+                    div { class: "field",
+                        span { class: "field-label", "优先级" }
+                        div { class: "priority-picker", role: "group", aria_label: "优先级",
+                            for level in Priority::ALL {
+                                button {
+                                    key: "{level.as_str()}",
+                                    r#type: "button",
+                                    class: if level == current_priority {
+                                        format!("prio-option active {}", level.as_str())
+                                    } else {
+                                        format!("prio-option {}", level.as_str())
+                                    },
+                                    onclick: move |_| priority.set(level),
+                                    Icon { name: "flag", size: 14 }
+                                    span { "{level.label()}优先级" }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(message) = current_error {
+                        div { class: "form-error",
+                            Icon { name: "alert", size: 15 }
+                            span { "{message}" }
+                        }
+                    }
+
+                    div { class: "modal-foot",
+                        span { class: "modal-foot-hint", "保存后自动选为前置依赖" }
+                        div { class: "modal-foot-right",
+                            button {
+                                r#type: "button",
+                                class: "btn-secondary",
+                                disabled: busy,
+                                onclick: move |_| { if !busy { on_cancel.call(()); } },
+                                "取消"
+                            }
+                            button {
+                                r#type: "submit",
+                                class: "btn-primary",
+                                disabled: busy,
+                                if busy { "创建中…" } else { "保存并设为前置" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ListFormModal(
+    editing: Option<TodoList>,
+    busy: bool,
+    on_close: EventHandler<()>,
+    on_save: EventHandler<ListFormValues>,
+) -> Element {
+    let is_edit = editing.is_some();
+    let initial_name = editing
+        .as_ref()
+        .map(|list| list.name.clone())
+        .unwrap_or_default();
+    let initial_color = editing
+        .as_ref()
+        .map(|list| list.color.to_ascii_uppercase())
+        .unwrap_or_else(|| PALETTE[0].to_string());
+
+    let mut name = use_signal(|| initial_name);
+    let mut color = use_signal(|| initial_color);
+    let mut form_error = use_signal(|| None::<String>);
+
+    use_effect(move || focus_selector("#list-name"));
+
+    let current_name = name();
+    let current_color = color();
+    let current_error = form_error();
+    let preview_name = {
+        let trimmed = current_name.trim();
+        if trimmed.is_empty() {
+            "新项目".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let heading = if is_edit {
+        "编辑项目"
+    } else {
+        "新建项目"
+    };
+    let eyebrow = if is_edit {
+        "EDIT PROJECT"
+    } else {
+        "NEW PROJECT"
+    };
+
+    rsx! {
+        div {
+            class: "modal-overlay",
+            div { class: "modal-backdrop", onclick: move |_| { if !busy { on_close.call(()); } } }
+
+            div { class: "modal-card list-modal", role: "dialog", aria_label: "{heading}",
+                div { class: "modal-head",
+                    div {
+                        div { class: "modal-eyebrow", "{eyebrow}" }
+                        h2 { class: "modal-title", "{heading}" }
+                    }
+                    button {
+                        class: "icon-btn modal-close",
+                        title: "关闭",
+                        aria_label: "关闭",
+                        onclick: move |_| { if !busy { on_close.call(()); } },
+                        Icon { name: "close", size: 18 }
+                    }
+                }
+
+                form {
+                    class: "modal-form",
+                    onsubmit: move |event| {
+                        event.prevent_default();
+                        let name_result = clean_list_name(&name());
+                        let color_result = clean_color(&color());
+                        match (name_result, color_result) {
+                            (Ok(clean_name), Ok(clean_color)) => {
+                                form_error.set(None);
+                                on_save.call(ListFormValues {
+                                    name: clean_name,
+                                    color: clean_color,
+                                });
+                            }
+                            (Err(message), _) | (_, Err(message)) => form_error.set(Some(message)),
+                        }
+                    },
+
+                    div { class: "field",
+                        label { class: "field-label", r#for: "list-name", "项目名称" }
+                        input {
+                            id: "list-name",
+                            class: "text-input title-input",
+                            r#type: "text",
+                            maxlength: "24",
+                            autocomplete: "off",
+                            autofocus: true,
+                            placeholder: "例如：阅读、健身、灵感",
+                            value: "{current_name}",
+                            oninput: move |event| {
+                                name.set(event.value());
+                                form_error.set(None);
+                            },
+                        }
+                    }
+
+                    div { class: "field",
+                        span { class: "field-label", "标识颜色" }
+                        div { class: "swatch-row", role: "group", aria_label: "项目颜色",
+                            for hex in PALETTE {
+                                button {
+                                    key: "{hex}",
+                                    r#type: "button",
+                                    class: if current_color == hex { "swatch active" } else { "swatch" },
+                                    style: "background: {hex};",
+                                    title: "{hex}",
+                                    aria_label: "选择颜色 {hex}",
+                                    onclick: move |_| color.set(hex.to_string()),
+                                    if current_color == hex {
+                                        Icon { name: "check", size: 15 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    div { class: "list-preview",
+                        span { class: "list-dot", style: "background: {current_color};" }
+                        span { class: "list-preview-name", "{preview_name}" }
+                        span { class: "list-preview-tag", "预览" }
+                    }
+
+                    if let Some(message) = current_error {
+                        div { class: "form-error",
+                            Icon { name: "alert", size: 15 }
+                            span { "{message}" }
+                        }
+                    }
+
+                    div { class: "modal-foot",
+                        span { class: "modal-foot-hint", "项目只影响任务的分组，不会改变任务内容。" }
+                        div { class: "modal-foot-right",
+                            button {
+                                r#type: "button",
+                                class: "btn-secondary",
+                                disabled: busy,
+                                onclick: move |_| { if !busy { on_close.call(()); } },
+                                "取消"
+                            }
+                            button {
+                                r#type: "submit",
+                                class: "btn-primary",
+                                disabled: busy,
+                                if busy {
+                                    "保存中…"
+                                } else if is_edit {
+                                    "保存修改"
+                                } else {
+                                    "创建项目"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ConfirmDeleteListModal(
+    list: TodoList,
+    task_count: usize,
+    busy: bool,
+    on_close: EventHandler<()>,
+    on_confirm: EventHandler<()>,
+) -> Element {
+    let list_name = list.name.clone();
+    let detail = if task_count > 0 {
+        format!("其中的 {task_count} 个任务会被移动到「默认项目」，不会丢失。")
+    } else {
+        "这个项目目前是空的，删除后无法恢复。".to_string()
+    };
+
+    use_effect(move || focus_selector(".confirm-actions .btn-secondary"));
+
+    rsx! {
+        div {
+            class: "modal-overlay",
+            div { class: "modal-backdrop", onclick: move |_| { if !busy { on_close.call(()); } } }
+
+            div { class: "modal-card confirm-modal", role: "dialog", aria_label: "删除项目",
+                div { class: "confirm-art warn", Icon { name: "trash", size: 26 } }
+                div { class: "modal-eyebrow", "DELETE PROJECT" }
+                h2 { class: "confirm-title", "删除项目「{list_name}」？" }
+                p { class: "confirm-body", "{detail}" }
+                div { class: "confirm-actions",
+                    button {
+                        r#type: "button",
+                        class: "btn-secondary",
+                        disabled: busy,
+                        onclick: move |_| { if !busy { on_close.call(()); } },
+                        "取消"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "btn-danger",
+                        disabled: busy,
+                        onclick: move |_| on_confirm.call(()),
+                        if busy { "删除中…" } else { "删除项目" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ConfirmCompleteListModal(
+    list: TodoList,
+    open_count: usize,
+    busy: bool,
+    on_close: EventHandler<()>,
+    on_confirm: EventHandler<()>,
+) -> Element {
+    let list_name = list.name.clone();
+    let detail = if open_count > 0 {
+        format!(
+            "项目中的 {open_count} 个未完成任务会立即标记为已完成，包括仍有未完成前置依赖的任务。"
+        )
+    } else {
+        "这个项目目前没有未完成的任务。".to_string()
+    };
+
+    use_effect(move || focus_selector(".confirm-actions .btn-secondary"));
+
+    rsx! {
+        div {
+            class: "modal-overlay",
+            div { class: "modal-backdrop", onclick: move |_| { if !busy { on_close.call(()); } } }
+
+            div { class: "modal-card confirm-modal", role: "dialog", aria_label: "完成项目",
+                div { class: "confirm-art success", Icon { name: "check", size: 26 } }
+                div { class: "modal-eyebrow", "FINISH PROJECT" }
+                h2 { class: "confirm-title", "完成项目「{list_name}」？" }
+                p { class: "confirm-body", "{detail}" }
+                div { class: "confirm-actions",
+                    button {
+                        r#type: "button",
+                        class: "btn-secondary",
+                        disabled: busy,
+                        onclick: move |_| { if !busy { on_close.call(()); } },
+                        "取消"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "btn-primary",
+                        disabled: busy,
+                        onclick: move |_| on_confirm.call(()),
+                        if busy { "完成中…" } else { "完成项目" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ConfirmClearCompletedModal(
+    count: usize,
+    busy: bool,
+    on_close: EventHandler<()>,
+    on_confirm: EventHandler<()>,
+) -> Element {
+    use_effect(move || focus_selector(".confirm-actions .btn-secondary"));
+
+    rsx! {
+        div {
+            class: "modal-overlay",
+            div { class: "modal-backdrop", onclick: move |_| { if !busy { on_close.call(()); } } }
+
+            div { class: "modal-card confirm-modal", role: "dialog", aria_label: "清除已完成任务",
+                div { class: "confirm-art warn", Icon { name: "trash", size: 26 } }
+                div { class: "modal-eyebrow", "CLEAR COMPLETED" }
+                h2 { class: "confirm-title", "清除 {count} 项已完成任务？" }
+                p { class: "confirm-body", "这些记录会被永久删除，未完成的任务不会受到影响。此操作无法撤销。" }
+                div { class: "confirm-actions",
+                    button {
+                        r#type: "button",
+                        class: "btn-secondary",
+                        disabled: busy,
+                        onclick: move |_| { if !busy { on_close.call(()); } },
+                        "取消"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "btn-danger",
+                        disabled: busy,
+                        onclick: move |_| on_confirm.call(()),
+                        if busy { "清理中…" } else { "全部清除" }
+                    }
+                }
+            }
+        }
+    }
+}

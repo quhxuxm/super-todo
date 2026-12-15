@@ -1,0 +1,9 @@
+[package]
+name = "super-todo-core"
+version = "0.1.0"
+edition = "2021"
+description = "Shared domain models and view logic for Super Todo"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

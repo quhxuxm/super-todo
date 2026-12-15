@@ -1,0 +1,219 @@
+use dioxus::prelude::*;
+use super_todo_core::{
+    graph_stats, list_open_count, project_graph_scope, view_counts, GithubSyncConfigView, Todo,
+    TodoDependency, TodoList, View, INBOX_LIST_ID,
+};
+
+use crate::components::icons::Icon;
+
+#[component]
+pub fn Sidebar(
+    lists: Vec<TodoList>,
+    todos: Vec<Todo>,
+    dependencies: Vec<TodoDependency>,
+    graph_project: i64,
+    active_view: View,
+    today_iso: String,
+    today_label: String,
+    sync_config: GithubSyncConfigView,
+    sync_running: bool,
+    on_select: EventHandler<View>,
+    on_new_list: EventHandler<()>,
+    on_edit_list: EventHandler<TodoList>,
+    on_delete_list: EventHandler<TodoList>,
+    on_open_sync: EventHandler<()>,
+) -> Element {
+    let counts = view_counts(&todos, &today_iso);
+    let (graph_todos, graph_dependencies) =
+        project_graph_scope(&todos, &dependencies, graph_project);
+    let graph = graph_stats(&graph_todos, &graph_dependencies);
+    let total = todos.len();
+
+    let (sync_class, sync_label, sync_title) = if !sync_config.enabled {
+        (
+            "sync-idle",
+            "仅保存在本机 · 同步设置".to_string(),
+            "打开 GitHub 同步设置".to_string(),
+        )
+    } else if sync_running {
+        (
+            "sync-running",
+            "正在同步到 GitHub…".to_string(),
+            "正在上传本地 SQLite 备份".to_string(),
+        )
+    } else if let Some(message) = sync_config.last_sync_error.clone() {
+        ("sync-error", "GitHub 同步失败 · 查看".to_string(), message)
+    } else if sync_config.last_sync_at.is_some() {
+        let when = sync_config
+            .last_sync_at
+            .map(crate::date::format_sync_time)
+            .unwrap_or_default();
+        (
+            "sync-ok",
+            "GitHub 已同步".to_string(),
+            format!("上次同步：{when}"),
+        )
+    } else {
+        (
+            "sync-idle",
+            "GitHub 同步已开启 · 待上传".to_string(),
+            "打开同步设置并上传本地 SQLite".to_string(),
+        )
+    };
+    let done = counts.completed;
+    let open = total.saturating_sub(done);
+    let percent = if total == 0 {
+        0
+    } else {
+        ((done as f64 / total as f64) * 100.0).round() as u32
+    };
+
+    let nav = [
+        (View::All, "all", "全部任务", counts.all),
+        (View::Today, "today", "今天", counts.today),
+        (View::Upcoming, "upcoming", "即将到来", counts.upcoming),
+        (View::Graph, "graph", "依赖图谱", graph.involved_tasks),
+        (View::Completed, "completed", "已完成", counts.completed),
+    ];
+
+    rsx! {
+        aside { class: "sidebar",
+            div { class: "sidebar-glow" }
+
+            div { class: "brand",
+                div { class: "brand-mark",
+                    svg { view_box: "0 0 48 48",
+                        rect { x: "5", y: "7", width: "38", height: "38", rx: "12", fill: "#0E0C0B", opacity: "0.35" }
+                        rect { x: "5", y: "5", width: "38", height: "38", rx: "12", fill: "#E8663D" }
+                        path {
+                            d: "M14.5 24.2l6.2 6.2L33.5 17.6",
+                            fill: "none",
+                            stroke: "#FFF8EE",
+                            stroke_width: "4.4",
+                            stroke_linecap: "round",
+                            stroke_linejoin: "round",
+                        }
+                        circle { cx: "37", cy: "11", r: "3.2", fill: "#FFF8EE", opacity: "0.9" }
+                    }
+                }
+                div { class: "brand-copy",
+                    div { class: "brand-name", "Super Todo" }
+                    div { class: "brand-date", "{today_label}" }
+                }
+            }
+
+            div { class: "sidebar-scroll",
+                nav { class: "sidebar-section", aria_label: "智能视图",
+                    div { class: "section-caption", "智能视图" }
+                    for item in nav {
+                        {
+                            let (view, icon, label, count) = item;
+                            let is_active = active_view == view;
+                            let target = view.clone();
+                            rsx! {
+                                button {
+                                    key: "{label}",
+                                    class: if is_active { "nav-item active" } else { "nav-item" },
+                                    onclick: move |_| on_select.call(target.clone()),
+                                    span { class: "nav-icon", Icon { name: icon, size: 18 } }
+                                    span { class: "nav-label", "{label}" }
+                                    if count > 0 {
+                                        span { class: "nav-count", "{count}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                div { class: "sidebar-section lists-section",
+                    div { class: "section-heading",
+                        span { class: "section-caption", "我的项目" }
+                        button {
+                            class: "icon-btn sidebar-add",
+                            title: "新建项目",
+                            aria_label: "新建项目",
+                            onclick: move |_| on_new_list.call(()),
+                            Icon { name: "plus", size: 16 }
+                        }
+                    }
+
+                    for list in lists {
+                        {
+                            let list_id = list.id;
+                            let name = list.name.clone();
+                            let color = list.color.clone();
+                            let open_count = list_open_count(&todos, list_id);
+                            let can_delete = list_id != INBOX_LIST_ID;
+                            let is_active = matches!(&active_view, View::List(id) if *id == list_id);
+                            let edit_value = list.clone();
+                            let delete_value = list.clone();
+                            rsx! {
+                                div {
+                                    key: "{list_id}",
+                                    class: if is_active { "list-row active" } else { "list-row" },
+                                    button {
+                                        class: if is_active { "list-main active" } else { "list-main" },
+                                        onclick: move |_| on_select.call(View::List(list_id)),
+                                        span { class: "list-dot", style: "background: {color};" }
+                                        span { class: "list-name", "{name}" }
+                                        if open_count > 0 {
+                                            span { class: "list-count", "{open_count}" }
+                                        }
+                                    }
+                                    div { class: "list-actions",
+                                        button {
+                                            class: "icon-btn list-action",
+                                            title: "编辑项目",
+                                            aria_label: "编辑项目",
+                                            onclick: move |_| on_edit_list.call(edit_value.clone()),
+                                            Icon { name: "edit", size: 13 }
+                                        }
+                                        if can_delete {
+                                            button {
+                                                class: "icon-btn list-action danger",
+                                                title: "删除项目",
+                                                aria_label: "删除项目",
+                                                onclick: move |_| on_delete_list.call(delete_value.clone()),
+                                                Icon { name: "trash", size: 13 }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            div { class: "progress-card",
+                div { class: "progress-top",
+                    span { class: "progress-label", "整体进度" }
+                    span { class: "progress-percent", "{percent}%" }
+                }
+                div { class: "progress-track", aria_hidden: "true",
+                    div { class: "progress-fill", style: "width: {percent}%;" }
+                }
+                div { class: "progress-note",
+                    if total == 0 {
+                        "从第一件小事开始"
+                    } else if open == 0 {
+                        "全部完成，干得漂亮"
+                    } else {
+                        "已完成 {done} / {total} 项任务"
+                    }
+                }
+            }
+
+            button {
+                class: "sidebar-foot sync-foot {sync_class}",
+                title: "{sync_title}",
+                aria_label: "打开 GitHub 同步设置",
+                onclick: move |_| on_open_sync.call(()),
+                span { class: "status-dot" }
+                span { class: "sync-foot-label", "{sync_label}" }
+                span { class: "sync-foot-icon", Icon { name: "cloud", size: 14 } }
+            }
+        }
+    }
+}
