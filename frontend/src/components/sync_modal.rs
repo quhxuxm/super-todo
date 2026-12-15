@@ -65,14 +65,14 @@ pub fn SyncSettingsModal(
             "idle",
             "cloud",
             "已启用，尚未同步".to_string(),
-            "点击「保存并同步」。新安装的应用会优先恢复已有备份。".to_string(),
+            "点击「保存并同步」，以较新的数据库版本为准。".to_string(),
         )
     } else {
         (
             "idle",
             "shield",
             "当前仅保存在本机".to_string(),
-            "开启后，每次数据变更都会自动把 SQLite 备份提交到仓库。".to_string(),
+            "开启后，应用启动和本地数据变更时都会自动比较版本。".to_string(),
         )
     };
 
@@ -180,7 +180,7 @@ pub fn SyncSettingsModal(
                     div { class: "sync-intro",
                         span { class: "sync-intro-icon", Icon { name: "git-branch", size: 20 } }
                         p {
-                            "开启后，每次本地数据变更都会自动把 SQLite 备份提交到指定仓库文件；仓库可以是私有仓库。"
+                            "同步时以最后修改的数据库版本为准。GitHub 较新则下载，本机较新则上传。"
                         }
                     }
 

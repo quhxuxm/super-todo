@@ -1129,6 +1129,7 @@ fn ListFormModal(
                                     style: "background: {hex};",
                                     title: "{hex}",
                                     aria_label: "选择颜色 {hex}",
+                                    aria_pressed: current_color == hex,
                                     onclick: move |_| color.set(hex.to_string()),
                                     if current_color == hex {
                                         Icon { name: "check", size: 15 }

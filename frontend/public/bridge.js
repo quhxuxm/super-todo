@@ -4,6 +4,7 @@
   const PREVIEW_DB_KEY = "__super_todo_preview_db_v1";
   const PREVIEW_SYNC_KEY = "__super_todo_preview_sync_v1";
   const THEME_KEY = "__super_todo_theme_v1";
+  const SIDEBAR_KEY = "__super_todo_sidebar_collapsed";
   const THEMES = {
     paper: "light",
     "github-light": "light",
@@ -31,6 +32,20 @@
       localStorage.setItem(THEME_KEY, id);
     } catch (_) {}
     return id;
+  };
+
+  window.__superTodoSidebarCollapsed = function () {
+    try {
+      return localStorage.getItem(SIDEBAR_KEY) === "true";
+    } catch (_) {
+      return false;
+    }
+  };
+
+  window.__superTodoSetSidebarCollapsed = function (collapsed) {
+    try {
+      localStorage.setItem(SIDEBAR_KEY, String(collapsed));
+    } catch (_) {}
   };
 
   function hasTauri() {

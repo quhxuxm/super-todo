@@ -3,9 +3,19 @@ use super_todo_core::{
     graph_stats, list_open_count, project_graph_scope, view_counts, GithubSyncConfigView, Todo,
     TodoDependency, TodoList, View, INBOX_LIST_ID,
 };
+use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::components::icons::Icon;
 use crate::components::theme_modal::Theme;
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = __superTodoSidebarCollapsed)]
+    fn sidebar_collapsed() -> bool;
+
+    #[wasm_bindgen(js_name = __superTodoSetSidebarCollapsed)]
+    fn save_sidebar_collapsed(collapsed: bool);
+}
 
 #[component]
 pub fn Sidebar(
@@ -26,6 +36,18 @@ pub fn Sidebar(
     on_open_sync: EventHandler<()>,
     on_open_theme: EventHandler<()>,
 ) -> Element {
+    let mut collapsed = use_signal(|| sidebar_collapsed());
+    let is_collapsed = collapsed();
+    let toggle_label = if is_collapsed {
+        "展开侧栏"
+    } else {
+        "收起侧栏"
+    };
+    let toggle_icon = if is_collapsed {
+        "chevron-right"
+    } else {
+        "chevron-left"
+    };
     let counts = view_counts(&todos, &today_iso);
     let (graph_todos, graph_dependencies) =
         project_graph_scope(&todos, &dependencies, graph_project);
@@ -76,7 +98,7 @@ pub fn Sidebar(
     ];
 
     rsx! {
-        aside { class: "sidebar",
+        aside { class: if is_collapsed { "sidebar is-collapsed" } else { "sidebar" },
             div { class: "sidebar-glow" }
 
             div { class: "brand",
@@ -99,6 +121,19 @@ pub fn Sidebar(
                     div { class: "brand-name", "Super Todo" }
                     div { class: "brand-date", "{today_label}" }
                 }
+                button {
+                    class: "icon-btn sidebar-toggle",
+                    r#type: "button",
+                    title: "{toggle_label}",
+                    aria_label: "{toggle_label}",
+                    aria_expanded: !is_collapsed,
+                    onclick: move |_| {
+                        let next = !collapsed();
+                        collapsed.set(next);
+                        save_sidebar_collapsed(next);
+                    },
+                    Icon { name: toggle_icon, size: 18 }
+                }
             }
 
             div { class: "sidebar-scroll",
@@ -113,6 +148,9 @@ pub fn Sidebar(
                                 button {
                                     key: "{label}",
                                     class: if is_active { "nav-item active" } else { "nav-item" },
+                                    title: "{label}",
+                                    aria_label: "{label}",
+                                    aria_current: if is_active { "page" } else { "false" },
                                     onclick: move |_| on_select.call(target.clone()),
                                     span { class: "nav-icon", Icon { name: icon, size: 18 } }
                                     span { class: "nav-label", "{label}" }
@@ -141,6 +179,7 @@ pub fn Sidebar(
                         {
                             let list_id = list.id;
                             let name = list.name.clone();
+                            let initial = name.chars().next().map(|c| c.to_string()).unwrap_or_default();
                             let color = list.color.clone();
                             let open_count = list_open_count(&todos, list_id);
                             let can_delete = list_id != INBOX_LIST_ID;
@@ -153,8 +192,12 @@ pub fn Sidebar(
                                     class: if is_active { "list-row active" } else { "list-row" },
                                     button {
                                         class: if is_active { "list-main active" } else { "list-main" },
+                                        title: "{name}",
+                                        aria_label: "{name}",
+                                        aria_current: if is_active { "page" } else { "false" },
                                         onclick: move |_| on_select.call(View::List(list_id)),
                                         span { class: "list-dot", style: "background: {color};" }
+                                        span { class: "list-initial", aria_hidden: "true", "{initial}" }
                                         span { class: "list-name", "{name}" }
                                         if open_count > 0 {
                                             span { class: "list-count", "{open_count}" }

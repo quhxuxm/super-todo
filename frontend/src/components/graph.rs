@@ -600,7 +600,7 @@ pub fn GraphView(
                 span { class: "hint-icon", Icon { name: "graph", size: 20 } }
                 div {
                     p { "{project_name} · {scoped_todos.len()} 个任务 · {visible_deps.len()} 条依赖" }
-                    span { "悬停任务聚焦整条依赖链路，点击查看前置与后续详情。" }
+                    span { class: "hint-description", "悬停任务聚焦整条依赖链路，点击查看前置与后续详情。" }
                 }
             }
         }

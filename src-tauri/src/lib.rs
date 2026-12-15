@@ -12,13 +12,13 @@ mod db;
 mod github;
 #[cfg(test)]
 mod ipc_tests;
-use db::Database;
+use db::{Database, SyncDecision};
 use github::GithubSyncStore;
 
 struct AppState {
     db: Mutex<Database>,
     sync: Mutex<GithubSyncStore>,
-    /// Serializes network uploads without holding it across database access.
+    /// Serializes sync operations while allowing local edits during network requests.
     sync_gate: tokio::sync::Mutex<()>,
     data_dir: PathBuf,
 }
@@ -163,32 +163,40 @@ fn github_sync_save_settings(
     with_sync(&state, |sync| sync.save_settings(input))
 }
 
-/// Restores an existing backup on a fresh install or uploads local changes.
+/// Compares the local and GitHub revisions before replacing either snapshot.
 #[tauri::command]
-async fn github_sync_now(
-    state: State<'_, AppState>,
-    automatic: Option<bool>,
-) -> Result<GithubSyncResult, String> {
+async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult, String> {
     let _gate = state.sync_gate.lock().await;
     let target = with_sync(&state, |sync| sync.sync_target())?;
     let transfer = async {
-        let checkpoint = with_db(&state, |db| db.restore_checkpoint())?;
         let client = github::client()?;
-        let remote = github::remote_sha(&client, &target).await?;
-        if let (Some(checkpoint), Some(sha)) = (checkpoint, remote.as_ref()) {
-            if automatic.unwrap_or(false) {
-                return Err("GitHub 上已有备份，请打开同步设置并点击「保存并同步」恢复".to_string());
+        let mut remote = github::remote_sha(&client, &target).await?;
+        // A concurrent writer can win between GET and PUT. Recompare with
+        // that version before another attempt instead of reusing its new SHA.
+        for attempt in 0..3 {
+            if let Some(sha) = remote.as_ref() {
+                let (outcome, bytes) = github::download_snapshot(&client, &target, sha).await?;
+                let decision = with_db(&state, |db| db.reconcile_backup(&state.data_dir, &bytes))?;
+                match decision {
+                    SyncDecision::Pull(snapshot) => {
+                        return Ok((outcome, bytes.len() as u64, Some(snapshot)))
+                    }
+                    SyncDecision::Unchanged => return Ok((outcome, bytes.len() as u64, None)),
+                    SyncDecision::Upload => {}
+                }
             }
-            let (outcome, bytes) = github::download_snapshot(&client, &target, sha.clone()).await?;
-            let restored = with_db(&state, |db| {
-                db.restore_snapshot(&state.data_dir, &bytes, checkpoint)
-            })?;
-            return Ok((outcome, bytes.len() as u64, Some(restored)));
+
+            let bytes = snapshot_for_sync(&state)?;
+            match github::upload_snapshot(&client, &target, &bytes, remote.as_deref()).await {
+                Ok(outcome) => return Ok((outcome, bytes.len() as u64, None)),
+                Err(error) if attempt < 2 => match github::remote_sha(&client, &target).await {
+                    Ok(current) if current != remote => remote = current,
+                    _ => return Err(error),
+                },
+                Err(error) => return Err(error),
+            }
         }
-        with_sync(&state, |sync| sync.check_upload(remote.as_deref()))?;
-        let bytes = snapshot_for_sync(&state)?;
-        let outcome = github::upload_snapshot(&client, &target, &bytes, remote.as_deref()).await?;
-        Ok((outcome, bytes.len() as u64, None))
+        Err("GitHub 备份正在被其他设备更新，请重试".to_string())
     }
     .await;
 

@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use super_todo_core::{
     clean_color, clean_list_name, clean_todo_fields, sort_todos, validate_dependency_ids,
     would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput, Priority, RestoreTodoInput,
@@ -51,11 +51,22 @@ CREATE INDEX IF NOT EXISTS idx_todos_list_id ON todos(list_id);
 CREATE INDEX IF NOT EXISTS idx_todos_completed ON todos(completed);
 CREATE INDEX IF NOT EXISTS idx_todo_dependencies_depends_on
     ON todo_dependencies(depends_on_id);
-PRAGMA user_version = 3;
+CREATE TABLE IF NOT EXISTS sync_revision (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    modified_at INTEGER NOT NULL CHECK (modified_at >= 0)
+);
 "#;
+
+const SCHEMA_VERSION: i64 = 4;
 
 const TODO_COLUMNS: &str =
     "id, title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date";
+
+pub enum SyncDecision {
+    Upload,
+    Pull(AppSnapshot),
+    Unchanged,
+}
 
 /// SQLite-backed store. A single connection lives behind a mutex in Tauri
 /// state; every operation is quick and local.
@@ -85,6 +96,7 @@ impl Database {
         let mut db = Self { conn };
         db.migrate()?;
         db.seed_defaults()?;
+        db.initialize_revision()?;
         Ok(db)
     }
 
@@ -93,6 +105,9 @@ impl Database {
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db_error)?;
+        if previous_version > SCHEMA_VERSION {
+            return Err("数据库来自更新版本的 Super Todo，请先升级应用".to_string());
+        }
         self.conn.execute_batch(SCHEMA).map_err(db_error)?;
         self.ensure_column("todos", "risk_date", "TEXT")?;
         if previous_version < 3 {
@@ -113,6 +128,11 @@ impl Database {
                 [INBOX_LIST_ID],
             )
             .map_err(db_error)?;
+        if previous_version < SCHEMA_VERSION {
+            self.conn
+                .pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(db_error)?;
+        }
         Ok(())
     }
 
@@ -218,54 +238,94 @@ impl Database {
             .map_err(db_error)
     }
 
-    /// Returns a change counter only when the database still contains the
-    /// original seed data and has never allocated a task or custom project ID.
-    pub fn restore_checkpoint(&self) -> Result<Option<u64>, String> {
-        let used: bool = self
+    fn initialize_revision(&self) -> Result<(), String> {
+        if !self
             .conn
+            .prepare("SELECT 1 FROM sync_revision WHERE id = 1")
+            .map_err(db_error)?
+            .exists([])
+            .map_err(db_error)?
+        {
+            let snapshot = self.snapshot()?;
+            let allocated_ids: bool = self
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_sequence
+                               WHERE (name = 'todos' AND seq > 0)
+                                  OR (name = 'lists' AND seq > 3))",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            let pristine = !allocated_ids
+                && snapshot.todos.is_empty()
+                && snapshot
+                    .lists
+                    .iter()
+                    .map(|list| {
+                        (
+                            list.id,
+                            list.name.as_str(),
+                            list.color.as_str(),
+                            list.position,
+                        )
+                    })
+                    .eq(DEFAULT_LISTS);
+            let modified_at = if pristine {
+                0
+            } else {
+                self.conn
+                    .query_row(
+                        "SELECT MAX(
+                         0,
+                         COALESCE((SELECT MAX(MAX(created_at, updated_at)) FROM todos), 0),
+                         COALESCE((SELECT MAX(created_at) FROM lists), 0),
+                         COALESCE((SELECT MAX(created_at) FROM todo_dependencies), 0)
+                     )",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(db_error)?
+            };
+            self.conn
+                .execute(
+                    "INSERT INTO sync_revision (id, modified_at) VALUES (1, ?1)",
+                    [modified_at],
+                )
+                .map_err(db_error)?;
+        }
+        Ok(())
+    }
+
+    fn revision(&self) -> Result<i64, String> {
+        self.conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM todos)
-                 OR EXISTS(SELECT 1 FROM sqlite_sequence
-                           WHERE (name = 'todos' AND seq > 0) OR (name = 'lists' AND seq > 3))",
+                "SELECT modified_at FROM sync_revision WHERE id = 1",
                 [],
                 |row| row.get(0),
             )
-            .map_err(db_error)?;
-        if used {
-            return Ok(None);
-        }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, name, color, position FROM lists ORDER BY id")
-            .map_err(db_error)?;
-        let lists = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })
-            .map_err(db_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db_error)?;
-        let defaults = lists
-            .iter()
-            .map(|(id, name, color, position)| (*id, name.as_str(), color.as_str(), *position))
-            .eq(DEFAULT_LISTS);
-        Ok(defaults.then(|| self.conn.total_changes()))
+            .map_err(db_error)
     }
 
-    pub fn restore_snapshot(
+    fn commit_change(tx: Transaction<'_>, changed: bool) -> Result<(), String> {
+        if changed {
+            tx.execute(
+                "UPDATE sync_revision SET modified_at = MAX(?1, modified_at + 1) WHERE id = 1",
+                [now_ms()],
+            )
+            .map_err(db_error)?;
+        }
+        tx.commit().map_err(db_error)
+    }
+
+    /// Compare under the write mutex, using any local edits committed while
+    /// the backup was downloading. SQLite's backup API replaces the local
+    /// database atomically only after the remote copy passes validation.
+    pub fn reconcile_backup(
         &mut self,
         directory: &Path,
         bytes: &[u8],
-        checkpoint: u64,
-    ) -> Result<AppSnapshot, String> {
-        if self.restore_checkpoint()? != Some(checkpoint) {
-            return Err("下载期间本地数据已更改，已取消恢复".to_string());
-        }
+    ) -> Result<SyncDecision, String> {
         if !bytes.starts_with(b"SQLite format 3\0") {
             return Err("GitHub 备份不是有效的 SQLite 数据库".to_string());
         }
@@ -279,7 +339,7 @@ impl Database {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db_error)?;
-        if version > 3 {
+        if version > SCHEMA_VERSION {
             return Err("备份来自更新版本的 Super Todo，请先升级应用".to_string());
         }
         let tables: i64 = conn.query_row(
@@ -310,7 +370,16 @@ impl Database {
         {
             return Err("GitHub 备份包含无效的项目或任务依赖".to_string());
         }
+        let local_revision = self.revision()?;
+        let remote_revision = source.revision()?;
+        if local_revision > remote_revision {
+            return Ok(SyncDecision::Upload);
+        }
         let snapshot = source.snapshot()?;
+        if local_revision == remote_revision && self.snapshot()? == snapshot {
+            return Ok(SyncDecision::Unchanged);
+        }
+        // For distinct snapshots with the same timestamp, GitHub wins the tie.
         self.conn
             .restore(
                 rusqlite::MAIN_DB,
@@ -318,7 +387,7 @@ impl Database {
                 None::<fn(rusqlite::backup::Progress)>,
             )
             .map_err(db_error)?;
-        Ok(snapshot)
+        Ok(SyncDecision::Pull(snapshot))
     }
 
     // ----------------------------------------------------------------- todos
@@ -333,8 +402,8 @@ impl Database {
         let list_id = self.resolve_list_id(input.list_id)?;
 
         let now = now_ms();
-        self.conn
-            .execute(
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let changed = tx.execute(
                 "INSERT INTO todos (title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date)
                  VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?6, NULL, ?7)",
                 params![
@@ -348,6 +417,7 @@ impl Database {
                 ],
             )
             .map_err(db_error)?;
+        Self::commit_change(tx, changed > 0)?;
         self.snapshot()
     }
 
@@ -429,7 +499,7 @@ impl Database {
                 .map_err(db_error)?;
             }
         }
-        tx.commit().map_err(db_error)?;
+        Self::commit_change(tx, true)?;
         self.snapshot()
     }
 
@@ -445,10 +515,24 @@ impl Database {
             return Err("任务不存在或已被删除".to_string());
         };
 
+        if completed == 0 {
+            let blockers = self.query_titles(
+                "SELECT t.title
+                 FROM todo_dependencies d
+                 JOIN todos t ON t.id = d.depends_on_id
+                 WHERE d.todo_id = ?1 AND t.completed = 0
+                 ORDER BY t.id",
+                id,
+            )?;
+            if !blockers.is_empty() {
+                return Err(format!("还有未完成的前置任务：{}", blockers.join("、")));
+            }
+        }
+
         let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
         let reopened_dependents = if completed != 0 {
-            let reopened = self
-                .conn
+            let reopened = tx
                 .execute(
                     "WITH RECURSIVE affected(id) AS (
                          SELECT ?2
@@ -464,25 +548,14 @@ impl Database {
                 .map_err(db_error)?;
             reopened.saturating_sub(1)
         } else {
-            let blockers = self.query_titles(
-                "SELECT t.title
-                 FROM todo_dependencies d
-                 JOIN todos t ON t.id = d.depends_on_id
-                 WHERE d.todo_id = ?1 AND t.completed = 0
-                 ORDER BY t.id",
-                id,
-            )?;
-            if !blockers.is_empty() {
-                return Err(format!("还有未完成的前置任务：{}", blockers.join("、")));
-            }
-            self.conn
-                .execute(
-                    "UPDATE todos SET completed = 1, completed_at = ?1, updated_at = ?1 WHERE id = ?2",
-                    params![now, id],
-                )
-                .map_err(db_error)?;
+            tx.execute(
+                "UPDATE todos SET completed = 1, completed_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )
+            .map_err(db_error)?;
             0
         };
+        Self::commit_change(tx, true)?;
         Ok(ToggleTodoResult {
             snapshot: self.snapshot()?,
             reopened_dependents,
@@ -490,9 +563,11 @@ impl Database {
     }
 
     pub fn delete_todo(&mut self, id: i64) -> Result<AppSnapshot, String> {
-        self.conn
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let changed = tx
             .execute("DELETE FROM todos WHERE id = ?1", [id])
             .map_err(db_error)?;
+        Self::commit_change(tx, changed > 0)?;
         self.snapshot()
     }
 
@@ -619,14 +694,16 @@ impl Database {
             )
             .map_err(db_error)?;
         }
-        tx.commit().map_err(db_error)?;
+        Self::commit_change(tx, true)?;
         self.snapshot()
     }
 
     pub fn clear_completed(&mut self) -> Result<AppSnapshot, String> {
-        self.conn
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let changed = tx
             .execute("DELETE FROM todos WHERE completed = 1", [])
             .map_err(db_error)?;
+        Self::commit_change(tx, changed > 0)?;
         self.snapshot()
     }
 
@@ -646,12 +723,14 @@ impl Database {
             )
             .map_err(db_error)?;
 
-        self.conn
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let changed = tx
             .execute(
                 "INSERT INTO lists (name, color, position, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![name, color, next_position, now_ms()],
             )
             .map_err(db_error)?;
+        Self::commit_change(tx, changed > 0)?;
         self.snapshot()
     }
 
@@ -661,12 +740,14 @@ impl Database {
         self.ensure_list(input.id)?;
         self.ensure_unique_list_name(&name, Some(input.id))?;
 
-        self.conn
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let changed = tx
             .execute(
                 "UPDATE lists SET name = ?1, color = ?2 WHERE id = ?3",
                 params![name, color, input.id],
             )
             .map_err(db_error)?;
+        Self::commit_change(tx, changed > 0)?;
         self.snapshot()
     }
 
@@ -676,13 +757,15 @@ impl Database {
     pub fn complete_list(&mut self, id: i64) -> Result<AppSnapshot, String> {
         self.ensure_list(id)?;
         let now = now_ms();
-        self.conn
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let changed = tx
             .execute(
                 "UPDATE todos SET completed = 1, completed_at = ?1, updated_at = ?1 \
                  WHERE list_id = ?2 AND completed = 0",
                 params![now, id],
             )
             .map_err(db_error)?;
+        Self::commit_change(tx, changed > 0)?;
         self.snapshot()
     }
 
@@ -703,7 +786,7 @@ impl Database {
         .map_err(db_error)?;
         tx.execute("DELETE FROM lists WHERE id = ?1", [id])
             .map_err(db_error)?;
-        tx.commit().map_err(db_error)?;
+        Self::commit_change(tx, true)?;
         self.snapshot()
     }
 
@@ -925,17 +1008,20 @@ mod tests {
         let bytes = std::fs::read(exported).unwrap();
 
         let mut local = Database::open(&path).unwrap();
-        let checkpoint = local.restore_checkpoint().unwrap().unwrap();
         assert!(local
-            .restore_snapshot(dir.path(), b"broken backup", checkpoint)
+            .reconcile_backup(dir.path(), b"broken backup")
             .is_err());
-        assert_eq!(local.restore_checkpoint().unwrap(), Some(checkpoint));
-        let restored = local
-            .restore_snapshot(dir.path(), &bytes, checkpoint)
-            .unwrap();
-        assert_eq!(restored.lists, expected.lists);
-        assert_eq!(restored.todos, expected.todos);
-        assert_eq!(restored.dependencies, expected.dependencies);
+        assert_eq!(local.revision().unwrap(), 0);
+        let SyncDecision::Pull(restored) = local.reconcile_backup(dir.path(), &bytes).unwrap()
+        else {
+            panic!("the remote backup should replace a fresh database");
+        };
+        assert_eq!(restored, expected);
+        assert_eq!(local.revision().unwrap(), source.revision().unwrap());
+        assert!(matches!(
+            local.reconcile_backup(dir.path(), &bytes).unwrap(),
+            SyncDecision::Unchanged
+        ));
         drop(local);
 
         let mut local = Database::open(&path).unwrap();
@@ -947,22 +1033,85 @@ mod tests {
             .todos
             .iter()
             .any(|todo| todo.id == dependent && todo.completed));
-        assert!(local.restore_checkpoint().unwrap().is_none());
+        assert!(matches!(
+            local.reconcile_backup(dir.path(), &bytes).unwrap(),
+            SyncDecision::Upload
+        ));
     }
 
     #[test]
-    fn restore_will_not_overwrite_edits_made_during_download() {
+    fn sync_compares_both_directions_and_propagates_deletions() {
         let dir = tempfile::tempdir().unwrap();
-        let mut local = Database::open_in_memory().unwrap();
-        let checkpoint = local.restore_checkpoint().unwrap().unwrap();
-        let todo = create_task(&mut local, "下载期间新增");
-        let error = local
-            .restore_snapshot(dir.path(), &[], checkpoint)
-            .unwrap_err();
-        assert!(error.contains("本地数据已更改"));
-        assert_eq!(local.snapshot().unwrap().todos[0].id, todo);
+        let path = dir.path().join("older.db");
+        let mut remote = Database::open_in_memory().unwrap();
+        let todo = create_task(&mut remote, "删除后应同步");
+        remote.export_snapshot(&path).unwrap();
+        let mut local = Database::open(&path).unwrap();
+        let original = local.revision().unwrap();
+        let older = std::fs::read(&path).unwrap();
+
         local.delete_todo(todo).unwrap();
-        assert!(local.restore_checkpoint().unwrap().is_none());
+        assert!(local.revision().unwrap() > original);
+        assert!(matches!(
+            local.reconcile_backup(dir.path(), &older).unwrap(),
+            SyncDecision::Upload
+        ));
+
+        let newer_path = dir.path().join("newer.db");
+        local.export_snapshot(&newer_path).unwrap();
+        let newer = std::fs::read(newer_path).unwrap();
+        let SyncDecision::Pull(snapshot) = remote.reconcile_backup(dir.path(), &newer).unwrap()
+        else {
+            panic!("the later deletion should win");
+        };
+        assert!(snapshot.todos.is_empty());
+        assert_eq!(remote.revision().unwrap(), local.revision().unwrap());
+    }
+
+    #[test]
+    fn sync_accepts_an_older_backup_format_and_prefers_github_on_ties() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let mut remote = Database::open_in_memory().unwrap();
+        create_task(&mut remote, "旧版备份任务");
+        remote
+            .conn
+            .execute_batch("DROP TABLE sync_revision; PRAGMA user_version = 3;")
+            .unwrap();
+        remote.export_snapshot(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+
+        let mut local = Database::open_in_memory().unwrap();
+        create_task(&mut local, "本机任务");
+        let legacy_revision = Database::open(&path).unwrap().revision().unwrap();
+        local
+            .conn
+            .execute(
+                "UPDATE sync_revision SET modified_at = ?1",
+                [legacy_revision],
+            )
+            .unwrap();
+        let SyncDecision::Pull(snapshot) = local.reconcile_backup(dir.path(), &bytes).unwrap()
+        else {
+            panic!("GitHub should win a tie between different datasets");
+        };
+        assert_eq!(snapshot.todos[0].title, "旧版备份任务");
+        assert_eq!(local.revision().unwrap(), legacy_revision);
+    }
+
+    #[test]
+    fn project_only_updates_advance_revision_but_no_op_deletes_do_not() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.delete_todo(999).unwrap();
+        db.clear_completed().unwrap();
+        assert_eq!(db.revision().unwrap(), 0);
+        db.update_list(UpdateListInput {
+            id: INBOX_LIST_ID,
+            name: "已更名".into(),
+            color: "#E8663D".into(),
+        })
+        .unwrap();
+        assert!(db.revision().unwrap() > 0);
     }
 
     /// Dependency pairs sorted by `(todo_id, depends_on_id)` for stable assertions.

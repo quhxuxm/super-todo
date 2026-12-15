@@ -110,6 +110,6 @@ pub async fn github_sync_save_settings(
     call("github_sync_save_settings", json!({ "input": input })).await
 }
 
-pub async fn github_sync_now(automatic: bool) -> Result<GithubSyncResult, String> {
-    call("github_sync_now", json!({ "automatic": automatic })).await
+pub async fn github_sync_now() -> Result<GithubSyncResult, String> {
+    call("github_sync_now", json!({})).await
 }

@@ -1,4 +1,4 @@
-//! Optional GitHub repository backup.
+//! Optional GitHub repository synchronization.
 //!
 //! The whole local SQLite database is exported with `VACUUM INTO`, base64
 //! encoded and committed as a single file in a **Git repository**. Only
@@ -39,8 +39,6 @@ struct StoredConfig {
     last_sync_url: Option<String>,
     #[serde(default)]
     last_sync_error: Option<String>,
-    #[serde(default)]
-    last_sync_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +51,6 @@ pub struct SyncTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncOutcome {
-    pub sha: String,
     pub repository: String,
     pub url: String,
     pub file_name: String,
@@ -149,7 +146,6 @@ impl GithubSyncStore {
         self.config.path = path;
         if changed {
             self.config.last_sync_at = None;
-            self.config.last_sync_sha = None;
             self.config.last_sync_url = None;
             self.config.last_sync_error = None;
         }
@@ -199,25 +195,10 @@ impl GithubSyncStore {
         outcome: &SyncOutcome,
         synced_at: i64,
     ) -> Result<(), String> {
-        self.config.last_sync_sha = Some(outcome.sha.clone());
         self.config.last_sync_at = Some(synced_at);
         self.config.last_sync_url = Some(outcome.url.clone());
         self.config.last_sync_error = None;
         self.persist()
-    }
-
-    pub fn check_upload(&self, remote: Option<&str>) -> Result<(), String> {
-        if let Some(expected) = self.config.last_sync_sha.as_deref() {
-            if remote != Some(expected) {
-                return Err("GitHub 备份自上次同步后已更改，已保留本地数据和远端备份".to_string());
-            }
-        } else if remote.is_some() && self.config.last_sync_at.is_none() {
-            return Err(
-                "GitHub 已有备份，本机也有数据。可在新安装的应用中恢复，或改用其他路径备份本机数据"
-                    .to_string(),
-            );
-        }
-        Ok(())
     }
 
     /// Best-effort persistence of the latest error so the UI can display it
@@ -370,7 +351,6 @@ struct RepositoryWriteResponse {
 
 #[derive(Deserialize)]
 struct RepositoryContentUrl {
-    sha: String,
     #[serde(default)]
     html_url: String,
 }
@@ -409,7 +389,7 @@ impl SyncTarget {
         )
     }
 
-    fn outcome(&self, sha: String) -> SyncOutcome {
+    fn outcome(&self) -> SyncOutcome {
         SyncOutcome {
             repository: self.repository.clone(),
             url: format!(
@@ -417,7 +397,6 @@ impl SyncTarget {
                 self.repository, self.branch, self.path
             ),
             file_name: self.path.clone(),
-            sha,
         }
     }
 }
@@ -460,7 +439,7 @@ pub async fn remote_sha(
 pub async fn download_snapshot(
     client: &reqwest::Client,
     target: &SyncTarget,
-    sha: String,
+    sha: &str,
 ) -> Result<(SyncOutcome, Vec<u8>), String> {
     let response = client
         .get(format!(
@@ -485,7 +464,7 @@ pub async fn download_snapshot(
         ));
     }
     let bytes = decode_backup(&body)?;
-    Ok((target.outcome(sha), bytes))
+    Ok((target.outcome(), bytes))
 }
 
 fn decode_backup(body: &[u8]) -> Result<Vec<u8>, String> {
@@ -532,7 +511,7 @@ pub async fn upload_snapshot(
         .ok()
         .and_then(|value| value.content)
         .ok_or_else(|| "GitHub 未返回上传后的文件信息".to_string())?;
-    let mut outcome = target.outcome(content.sha);
+    let mut outcome = target.outcome();
     if !content.html_url.trim().is_empty() {
         outcome.url = content.html_url;
     }
@@ -752,10 +731,7 @@ mod tests {
             .save_settings(settings(true, "ghp_token", "acme/repo"))
             .unwrap();
 
-        assert!(store.check_upload(None).is_ok());
-        assert!(store.check_upload(Some("existing-sha")).is_err());
         let outcome = SyncOutcome {
-            sha: "test-sha".into(),
             repository: "acme/repo".into(),
             url: "https://github.com/acme/repo/blob/main/super-todo.db.b64".into(),
             file_name: BACKUP_FILE_NAME.into(),
@@ -773,9 +749,6 @@ mod tests {
 
         store.record_sync_failure("网络不可用");
         let reloaded = GithubSyncStore::load(path.clone()).unwrap();
-        assert!(reloaded.check_upload(Some(&outcome.sha)).is_ok());
-        assert!(reloaded.check_upload(Some("new-sha")).is_err());
-        assert!(reloaded.check_upload(None).is_err());
         let view = reloaded.view();
         assert_eq!(view.last_sync_error.as_deref(), Some("网络不可用"));
         assert!(view.token_configured);

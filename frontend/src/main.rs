@@ -120,7 +120,18 @@ fn App() -> Element {
             Err(message) => load_error.set(Some(message)),
         }
         if let Ok(view) = api::github_sync_get_settings().await {
+            let enabled = view.enabled;
             sync_config.set(view);
+            if enabled && snapshot.peek().is_some() {
+                run_sync_worker(
+                    false,
+                    sync_config,
+                    sync_running,
+                    sync_dirty,
+                    toast,
+                    snapshot,
+                );
+            }
         }
     });
 
@@ -160,7 +171,7 @@ fn App() -> Element {
     };
 
     // Called after every successful local mutation; the worker coalesces
-    // bursts of edits into at most one queued follow-up upload.
+    // bursts of edits into at most one queued follow-up sync.
     let auto_sync = move || {
         if !sync_config.peek().enabled {
             return;
@@ -1106,11 +1117,8 @@ fn push_toast(
     });
 }
 
-/// Uploads the local SQLite snapshot when GitHub sync is enabled. Automatic
-/// sync failures only update the persisted/sidebar status; manual attempts
-/// also show a toast. Edits that arrive during an upload queue exactly one
-/// follow-up upload, so the remote backup always catches up with the latest
-/// state without starting concurrent uploads.
+/// Coalesces edits during a sync into one follow-up run. Automatic failures
+/// update the sync status, while manual attempts also show a toast.
 fn run_sync_worker(
     manual: bool,
     mut sync_config: Signal<GithubSyncConfigView>,
@@ -1128,7 +1136,7 @@ fn run_sync_worker(
     spawn(async move {
         let mut report_toast = manual;
         loop {
-            match api::github_sync_now(!report_toast).await {
+            match api::github_sync_now().await {
                 Ok(result) => {
                     let mut view = sync_config();
                     view.last_sync_at = Some(result.synced_at);
@@ -1137,9 +1145,9 @@ fn run_sync_worker(
                     sync_config.set(view);
                     if let Some(restored) = result.restored_snapshot {
                         snapshot.set(Some(restored));
-                        toast_now(toast, "已从 GitHub 恢复项目和任务", ToastTone::Success);
+                        toast_now(toast, "已从 GitHub 更新项目和任务", ToastTone::Success);
                     } else if report_toast {
-                        toast_now(toast, "已同步到 Git 仓库", ToastTone::Success);
+                        toast_now(toast, "已与 GitHub 同步", ToastTone::Success);
                     }
                 }
                 Err(message) => {
