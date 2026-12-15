@@ -15,7 +15,7 @@ use crate::components::icons::Icon;
 use crate::{date, shorten};
 
 const NODE_WIDTH: f32 = 208.0;
-const NODE_HEIGHT: f32 = 94.0;
+const NODE_HEIGHT: f32 = 112.0;
 const COLUMN_GAP: f32 = 86.0;
 const ROW_GAP: f32 = 26.0;
 const CANVAS_PAD: f32 = 24.0;
@@ -338,7 +338,9 @@ pub fn GraphView(
             id: todo.id,
             title: todo.title.clone(),
             class,
-            style: format!("left: {x:.1}px; top: {y:.1}px;"),
+            style: format!(
+                "left: {x:.1}px; top: {y:.1}px; width: {NODE_WIDTH}px; height: {NODE_HEIGHT}px;"
+            ),
             completed: todo.completed,
             blocked: blocked_count > 0 && !todo.completed,
             status,
@@ -858,14 +860,16 @@ pub fn GraphView(
                                         span { class: "node-title", "{node.title}" }
                                     }
                                     div { class: "node-meta",
-                                        span { class: "node-list",
+                                        span { class: "node-list", title: "{node.list_name}",
                                             span { class: "node-list-dot", style: "background: {node.list_color};" }
                                             span { class: "node-list-name", "{node.list_name}" }
                                         }
-                                        if let Some(label) = node.due_label {
-                                            span { class: "node-due due-{node.due_state}", "{label}" }
+                                        div { class: "node-schedule",
+                                            if let Some(label) = node.due_label {
+                                                span { class: "node-due due-{node.due_state}", "{label}" }
+                                            }
+                                            span { class: "node-status", "{node.status}" }
                                         }
-                                        span { class: "node-status", "{node.status}" }
                                     }
                                 }
                             }

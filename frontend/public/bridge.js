@@ -48,6 +48,50 @@
     } catch (_) {}
   };
 
+  function closeProgressMenuOutside(event) {
+    const trigger = document.getElementById("progress-scope-trigger");
+    if (trigger?.getAttribute("aria-expanded") === "true" &&
+        !trigger.closest(".progress-card").contains(event.target)) {
+      trigger.click();
+    }
+  }
+
+  document.addEventListener("pointerdown", closeProgressMenuOutside);
+  document.addEventListener("focusin", closeProgressMenuOutside);
+  document.addEventListener("keydown", (event) => {
+    const trigger = document.getElementById("progress-scope-trigger");
+    const menu = document.getElementById("progress-scope-menu");
+    const { key, target } = event;
+    if (target !== trigger && !menu?.contains(target)) return;
+
+    if (!menu) {
+      if (key === "ArrowDown" || key === "ArrowUp") {
+        event.preventDefault();
+        trigger.click();
+      }
+      return;
+    }
+    if (key === "Escape" || key === "Tab") {
+      if (key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      trigger.focus();
+      trigger.click();
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(key)) return;
+
+    event.preventDefault();
+    const items = [...menu.querySelectorAll('[role="menuitemradio"]')];
+    const current = items.indexOf(target);
+    let next;
+    if (key === "Home" || (key === "ArrowDown" && current === -1)) next = 0;
+    else if (key === "End" || (key === "ArrowUp" && current === -1)) next = items.length - 1;
+    else next = (current + (key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+    items[next]?.focus();
+  });
+
   function hasTauri() {
     return !!(
       window.__TAURI_INTERNALS__ &&

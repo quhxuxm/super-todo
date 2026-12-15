@@ -260,6 +260,7 @@ pub fn Sidebar(
 #[component]
 fn ProgressCard(lists: Vec<TodoList>, todos: Vec<Todo>, default_project: Option<i64>) -> Element {
     let mut selected_project = use_signal(|| default_project);
+    let mut menu_open = use_signal(|| false);
     use_effect(use_reactive!(|default_project| {
         selected_project.set(default_project);
     }));
@@ -275,33 +276,83 @@ fn ProgressCard(lists: Vec<TodoList>, todos: Vec<Todo>, default_project: Option<
     } else {
         ((done as f64 / total as f64) * 100.0).round() as u32
     };
-    let selected_value = project.map(|id| id.to_string()).unwrap_or_default();
+    let scope_name = lists
+        .iter()
+        .find(|list| Some(list.id) == project)
+        .map_or("整体进度", |list| list.name.as_str());
+    let is_open = menu_open();
+    let mut choose = move |id| {
+        selected_project.set(id);
+        menu_open.set(false);
+        crate::focus_selector("#progress-scope-trigger");
+    };
     let note = format!("已完成 {done} / {total} 项任务");
 
     rsx! {
-        div { class: "progress-card",
+        div { class: if is_open { "progress-card menu-open" } else { "progress-card" },
             div { class: "progress-top",
-                label { class: "progress-scope",
-                    select {
-                        class: "progress-label",
-                        aria_label: "选择进度范围",
-                        value: "{selected_value}",
-                        onchange: move |event| selected_project.set(event.value().parse().ok()),
-                        option { value: "", selected: project.is_none(), "整体进度" }
-                        for list in lists {
-                            option {
-                                key: "{list.id}",
-                                value: "{list.id}",
-                                selected: project == Some(list.id),
-                                "{list.name}"
-                            }
-                        }
-                    }
+                button {
+                    id: "progress-scope-trigger",
+                    class: "progress-label",
+                    r#type: "button",
+                    aria_label: "选择进度范围，当前：{scope_name}",
+                    aria_haspopup: "menu",
+                    aria_expanded: if is_open { "true" } else { "false" },
+                    aria_controls: if is_open { Some("progress-scope-menu") } else { None },
+                    onclick: move |_| menu_open.set(!is_open),
+                    span { class: "progress-scope-name", "{scope_name}" }
                     span { class: "progress-chevron", aria_hidden: "true",
                         Icon { name: "chevron-down", size: 13 }
                     }
                 }
                 span { class: "progress-percent", aria_hidden: "true", "{percent}%" }
+            }
+            if is_open {
+                div {
+                    id: "progress-scope-menu",
+                    class: "progress-menu",
+                    role: "menu",
+                    aria_label: "进度范围",
+                    onmounted: move |_| crate::focus_selector("#progress-scope-menu [aria-checked='true']"),
+                    button {
+                        class: "progress-option",
+                        role: "menuitemradio",
+                        r#type: "button",
+                        tabindex: "-1",
+                        aria_checked: if project.is_none() { "true" } else { "false" },
+                        onclick: move |_| choose(None),
+                        span { class: "progress-option-symbol", aria_hidden: "true", Icon { name: "all", size: 14 } }
+                        span { class: "progress-scope-name", "整体进度" }
+                        if project.is_none() {
+                            span { class: "progress-option-check", aria_hidden: "true", Icon { name: "check", size: 15 } }
+                        }
+                    }
+                    for list in &lists {
+                        {
+                            let id = list.id;
+                            let selected = project == Some(id);
+                            rsx! {
+                                button {
+                                    key: "{id}",
+                                    class: "progress-option",
+                                    role: "menuitemradio",
+                                    r#type: "button",
+                                    tabindex: "-1",
+                                    title: "{list.name}",
+                                    aria_checked: if selected { "true" } else { "false" },
+                                    onclick: move |_| choose(Some(id)),
+                                    span { class: "progress-option-symbol", aria_hidden: "true",
+                                        span { class: "progress-option-dot", style: "background: {list.color};" }
+                                    }
+                                    span { class: "progress-scope-name", "{list.name}" }
+                                    if selected {
+                                        span { class: "progress-option-check", aria_hidden: "true", Icon { name: "check", size: 15 } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             div {
                 class: "progress-track",

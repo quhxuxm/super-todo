@@ -465,6 +465,7 @@ button:focus-visible {
 /* Progress card ---------------------------------------------------------- */
 
 .progress-card {
+    position: relative;
     flex-shrink: 0;
     margin-top: auto;
     padding: 14px 15px 13px;
@@ -481,44 +482,109 @@ button:focus-visible {
     margin-bottom: 10px;
 }
 
-.progress-scope {
-    position: relative;
-    flex: 0 1 auto;
-    min-width: 0;
+.sidebar > .progress-card.menu-open {
+    z-index: 3;
 }
 
 .progress-label {
-    display: block;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
     max-width: 100%;
-    appearance: none;
-    border: 0;
-    padding: 3px 17px 3px 0;
-    background: transparent;
+    padding: 4px 6px;
+    margin-left: -6px;
+    border-radius: 6px;
     font-size: 12px;
-    letter-spacing: 0.04em;
+    line-height: 1.35;
+    text-align: left;
     color: rgba(244, 239, 230, 0.72);
-    text-overflow: ellipsis;
-    cursor: pointer;
 }
 
-.progress-label option {
-    background: var(--sidebar);
-    color: var(--sidebar-progress-option, #f4efe6);
+.progress-scope-name {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.progress-label:hover,
+.progress-label[aria-expanded="true"] {
+    background: var(--t-surface-3, rgba(255, 255, 255, 0.09));
 }
 
 .progress-label:focus-visible {
-    outline: 2px solid var(--coral);
-    outline-offset: 2px;
-    border-radius: 4px;
+    outline-color: var(--coral);
 }
 
 .progress-chevron {
-    position: absolute;
-    top: 50%;
-    right: 0;
+    display: inline-flex;
+    flex: none;
     color: rgba(244, 239, 230, 0.55);
-    transform: translateY(-50%);
-    pointer-events: none;
+}
+
+.progress-label[aria-expanded="true"] .progress-chevron {
+    transform: rotate(180deg);
+}
+
+.progress-menu {
+    position: absolute;
+    inset-inline: 0;
+    bottom: calc(100% + 7px);
+    max-height: min(260px, 36vh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 5px;
+    border: 1px solid var(--t-border-strong, rgba(255, 255, 255, 0.17));
+    border-radius: 12px;
+    background: var(--t-surface, var(--sidebar-soft));
+    box-shadow: var(--t-shadow, 0 12px 30px rgba(0, 0, 0, 0.38));
+    scrollbar-width: thin;
+}
+
+.progress-option {
+    display: grid;
+    grid-template-columns: 16px minmax(0, 1fr) 15px;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 34px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    color: var(--t-text-soft, #f4efe6);
+    font-size: 12.5px;
+    text-align: left;
+}
+
+.progress-option[aria-checked="true"] {
+    background: var(--t-accent-soft, var(--coral-soft));
+}
+
+.progress-option:hover,
+.progress-option:focus-visible {
+    background: var(--t-surface-3, rgba(255, 255, 255, 0.1));
+}
+
+.progress-option:focus-visible {
+    outline: 1px solid var(--coral);
+    outline-offset: -1px;
+}
+
+.progress-option-symbol {
+    display: grid;
+    place-items: center;
+    color: var(--t-muted, #bcb2a6);
+}
+
+.progress-option-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+}
+
+.progress-option-check {
+    display: inline-flex;
+    color: var(--t-accent-hover, #ff9e79);
 }
 
 .progress-percent {
@@ -3048,8 +3114,6 @@ button:focus-visible {
     flex-direction: column;
     justify-content: space-between;
     gap: 8px;
-    width: 208px;
-    height: 94px;
     padding: 12px 13px;
     border-radius: 16px;
     border: 1.5px solid #e3d8ca;
@@ -3111,9 +3175,12 @@ button:focus-visible {
 }
 
 .graph-node.at-risk {
-    padding-right: 35px;
     border-color: #df7c68;
     background: #fff8f5;
+}
+
+.graph-node.at-risk .node-head {
+    padding-right: 22px;
 }
 
 .node-risk-flag {
@@ -3193,19 +3260,25 @@ button:focus-visible {
 
 .node-meta {
     display: flex;
-    align-items: center;
-    gap: 6px;
+    flex-direction: column;
+    flex: none;
+    gap: 4px;
     min-width: 0;
     font-size: 11px;
     color: #867c6e;
 }
 
 .node-list {
-    display: inline-flex;
+    display: flex;
     align-items: center;
     gap: 4px;
     min-width: 0;
-    flex: 0 1 auto;
+}
+
+.node-schedule {
+    display: flex;
+    align-items: center;
+    gap: 6px;
 }
 
 .node-list-dot {
@@ -3244,7 +3317,6 @@ button:focus-visible {
 
 .node-status {
     flex: none;
-    margin-left: auto;
     padding: 2px 7px;
     border-radius: 999px;
     font-size: 10.5px;
@@ -4430,9 +4502,14 @@ button:focus-visible {
         display: contents;
     }
 
-    .progress-scope {
+    .progress-label {
         grid-area: 1 / 1 / 2 / 3;
         justify-self: start;
+    }
+
+    .progress-menu {
+        top: calc(100% + 6px);
+        bottom: auto;
     }
 
     .progress-percent {
@@ -5842,7 +5919,6 @@ button:focus-visible {
 }
 
 :root[data-theme]:not([data-theme="paper"]) .progress-card {
-    --sidebar-progress-option: var(--t-text);
     border-color: var(--t-border);
     background: var(--t-surface);
 }
