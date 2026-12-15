@@ -79,25 +79,26 @@ pub fn ProjectField(
     id: String,
     lists: Vec<TodoList>,
     selected: i64,
+    #[props(default)] compact: bool,
     on_change: EventHandler<i64>,
 ) -> Element {
     let mut open = use_signal(|| false);
     let is_open = open();
     let menu_id = format!("{id}-menu");
-    let label_id = format!("{id}-label");
-    let name_id = format!("{id}-name");
     let current = lists.iter().find(|list| list.id == selected);
     let name = current.map_or("选择项目", |list| list.name.as_str());
     let focus = format!("#{id}");
 
     rsx! {
-        div { class: "field project-field",
-            label { id: "{label_id}", class: "field-label", r#for: "{id}", "所属项目" }
+        div { class: if compact { "project-field project-field-compact" } else { "field project-field" },
+            if !compact {
+                label { class: "field-label", r#for: "{id}", "所属项目" }
+            }
             button {
                 id: "{id}",
-                class: "select-input project-field-trigger",
+                class: if compact { "option-field project-field-trigger" } else { "select-input project-field-trigger" },
                 r#type: "button",
-                aria_labelledby: "{label_id} {name_id}",
+                aria_label: "所属项目，当前：{name}",
                 aria_haspopup: "menu",
                 aria_expanded: is_open,
                 aria_controls: "{menu_id}",
@@ -107,7 +108,7 @@ pub fn ProjectField(
                 if let Some(list) = current {
                     span { class: "progress-option-dot", aria_hidden: "true", style: "background: {list.color};" }
                 }
-                span { id: "{name_id}", class: "progress-scope-name", title: "{name}", "{name}" }
+                span { class: "progress-scope-name", title: "{name}", "{name}" }
                 span { class: "project-field-chevron", aria_hidden: "true",
                     Icon { name: "chevron-down", size: 16 }
                 }

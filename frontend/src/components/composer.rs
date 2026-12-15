@@ -3,6 +3,7 @@ use super_todo_core::{Priority, TodoList};
 
 use crate::components::date_field::DateField;
 use crate::components::icons::Icon;
+use crate::components::project_menu::ProjectField;
 
 #[component]
 pub fn Composer(
@@ -56,26 +57,12 @@ pub fn Composer(
             }
 
             div { class: "composer-options",
-                div { class: "option-field",
-                    span { class: "option-icon", Icon { name: "list", size: 14 } }
-                    select {
-                        class: "mini-select",
-                        value: "{selected_list}",
-                        aria_label: "所属项目",
-                        onchange: move |event| {
-                            if let Ok(id) = event.value().parse::<i64>() {
-                                list_id.set(id);
-                            }
-                        },
-                        for list in lists {
-                            option {
-                                key: "{list.id}",
-                                value: "{list.id}",
-                                selected: list.id == selected_list,
-                                "{list.name}"
-                            }
-                        }
-                    }
+                ProjectField {
+                    id: "quick-list".to_string(),
+                    lists,
+                    selected: selected_list,
+                    compact: true,
+                    on_change: move |id| list_id.set(id),
                 }
 
                 div { class: "priority-segmented", role: "group", aria_label: "优先级",

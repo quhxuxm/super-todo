@@ -1,5 +1,5 @@
 use dioxus::prelude::*;
-use super_todo_core::{date_part, PICKER_DEFAULT_TIME};
+use super_todo_core::{date_part, time_part, PICKER_DEFAULT_TIME};
 
 use crate::components::icons::Icon;
 use crate::date;
@@ -34,14 +34,7 @@ pub fn DateField(
     let mut open = use_signal(|| false);
     let mut view_year = use_signal(|| initial_year);
     let mut view_month = use_signal(|| initial_month);
-    // The picker edits a calendar day and a minute-precise time separately,
-    // then combines them into the `YYYY-MM-DDTHH:MM` value the model expects.
-    let mut selected_date = use_signal(|| date_part(&initial_source).to_string());
-    let mut selected_time = use_signal(|| {
-        date::time_of(&initial_source)
-            .unwrap_or(PICKER_DEFAULT_TIME)
-            .to_string()
-    });
+    let mut selected_time = use_signal(|| picker_time(&initial_source));
 
     let (main, hint) = if is_empty {
         if compact {
@@ -73,9 +66,9 @@ pub fn DateField(
     let current_month = view_month();
     let cells = date::month_calendar_days(current_year, current_month);
     let today_for_button = today.clone();
-    let value_for_cells = selected_date();
+    let value_for_cells = date_part(&open_source).to_string();
     let today_for_cells = today.clone();
-    let selected_time_value = selected_time();
+    let (hour, minute) = selected_time();
 
     rsx! {
         div {
@@ -85,12 +78,12 @@ pub fn DateField(
             aria_label: "选择{label}",
             onclick: {
                 let source = open_source.clone();
-                move |_| open_date_picker(&source, open, view_year, view_month, selected_date, selected_time)
+                move |_| open_date_picker(&source, open, view_year, view_month, selected_time)
             },
             onkeydown: move |event| {
                 if event.key() == Key::Enter {
                     event.prevent_default();
-                    open_date_picker(&open_source, open, view_year, view_month, selected_date, selected_time);
+                    open_date_picker(&open_source, open, view_year, view_month, selected_time);
                 }
             },
             span { class: "date-field-icon", aria_hidden: "true",
@@ -199,9 +192,7 @@ pub fn DateField(
                                         class: "{class}",
                                         aria_label: "{label}",
                                         onclick: move |_| {
-                                            let time = selected_time();
-                                            selected_date.set(iso_for_click.clone());
-                                            on_change.call(combine(&iso_for_click, &time));
+                                            on_change.call(combine(&iso_for_click, selected_time()));
                                             open.set(false);
                                         },
                                         "{day}"
@@ -211,25 +202,21 @@ pub fn DateField(
                         }
                     }
 
-                    div { class: "date-picker-time-row",
-                        label { class: "date-picker-time-label", r#for: "{id}-time", "时间" }
-                        input {
-                            id: "{id}-time",
-                            class: "date-picker-time-input",
-                            r#type: "time",
-                            value: "{selected_time_value}",
-                            oninput: move |event| {
-                                let time = event.value();
-                                if !time.is_empty() {
-                                    selected_time.set(time.clone());
-                                    let day = selected_date();
-                                    if !day.is_empty() {
-                                        on_change.call(combine(&day, &time));
-                                    }
-                                }
-                            },
+                    div { class: "date-picker-time-row", role: "group", aria_label: "时间",
+                        span { class: "date-picker-time-label", aria_hidden: "true", "时间" }
+                        TimeSpinner {
+                            label: "小时",
+                            value: hour,
+                            max: 23,
+                            on_change: move |hour| selected_time.write().0 = hour,
                         }
-                        span { class: "date-picker-time-hint", "可精确到分钟" }
+                        span { class: "date-picker-time-separator", aria_hidden: "true", ":" }
+                        TimeSpinner {
+                            label: "分钟",
+                            value: minute,
+                            max: 59,
+                            on_change: move |minute| selected_time.write().1 = minute,
+                        }
                     }
 
                     div { class: "date-picker-foot",
@@ -249,20 +236,28 @@ pub fn DateField(
                                 r#type: "button",
                                 class: "date-picker-link primary",
                                 onclick: move |_| {
-                                    let day = date_part(&today_for_button).to_string();
-                                    let time = selected_time();
-                                    selected_date.set(day.clone());
-                                    on_change.call(combine(&day, &time));
+                                    on_change.call(combine(date_part(&today_for_button), selected_time()));
                                     open.set(false);
                                 },
                                 "今天"
                             }
                         }
-                        button {
-                            r#type: "button",
-                            class: "date-picker-link date-picker-cancel",
-                            onclick: move |_| open.set(false),
-                            "取消"
+                        div { class: "date-picker-quick",
+                            button {
+                                r#type: "button",
+                                class: "date-picker-link date-picker-cancel",
+                                onclick: move |_| open.set(false),
+                                "取消"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "date-picker-link date-picker-confirm",
+                                onclick: move |_| {
+                                    on_change.call(combine(&value_for_cells, selected_time()));
+                                    open.set(false);
+                                },
+                                "确定"
+                            }
                         }
                     }
                 }
@@ -276,29 +271,96 @@ fn open_date_picker(
     mut open: Signal<bool>,
     mut view_year: Signal<i64>,
     mut view_month: Signal<i64>,
-    mut selected_date: Signal<String>,
-    mut selected_time: Signal<String>,
+    mut selected_time: Signal<(u8, u8)>,
 ) {
     let (year, month) = date::parse_iso_date(source)
         .map(|(year, month, _)| (year, month))
         .unwrap_or((2026, 1));
     view_year.set(year);
     view_month.set(month);
-    selected_date.set(date_part(source).to_string());
-    selected_time.set(
-        date::time_of(source)
-            .unwrap_or(PICKER_DEFAULT_TIME)
-            .to_string(),
-    );
+    selected_time.set(picker_time(source));
     open.set(true);
 }
 
-/// Joins the calendar day and minute-precise time into the canonical stored
-/// value. An empty day always means "no date", regardless of the time field.
-fn combine(day: &str, time: &str) -> String {
+fn picker_time(source: &str) -> (u8, u8) {
+    let parse = |time: &str| {
+        let (hour, minute) = time.split_once(':')?;
+        let hour: u8 = hour.parse().ok()?;
+        let minute: u8 = minute.parse().ok()?;
+        (hour < 24 && minute < 60).then_some((hour, minute))
+    };
+    time_part(source)
+        .and_then(parse)
+        .or_else(|| parse(PICKER_DEFAULT_TIME))
+        .expect("valid date picker default time")
+}
+
+fn combine(day: &str, (hour, minute): (u8, u8)) -> String {
     if day.is_empty() {
         String::new()
     } else {
-        format!("{day}T{time}")
+        format!("{day}T{hour:02}:{minute:02}")
+    }
+}
+
+#[component]
+fn TimeSpinner(label: &'static str, value: u8, max: u8, on_change: EventHandler<u8>) -> Element {
+    let mut draft = use_signal(|| None::<String>);
+    let display = draft().unwrap_or_else(|| format!("{value:02}"));
+    let mut step = move |delta: i16| {
+        let next = (i16::from(value) + delta).rem_euclid(i16::from(max) + 1);
+        draft.set(None);
+        on_change.call(next as u8);
+    };
+    rsx! {
+        div { class: "date-picker-spinner",
+            input {
+                r#type: "text",
+                role: "spinbutton",
+                inputmode: "numeric",
+                maxlength: "2",
+                aria_label: "{label}",
+                aria_valuemin: "0",
+                aria_valuemax: "{max}",
+                aria_valuenow: "{value}",
+                value: "{display}",
+                oninput: move |event| {
+                    let text: String = event.value().chars().filter(char::is_ascii_digit).take(2).collect();
+                    if let Ok(number) = text.parse::<u8>() {
+                        on_change.call(number.min(max));
+                    }
+                    draft.set(Some(text));
+                },
+                onblur: move |_| draft.set(None),
+                onkeydown: move |event| {
+                    match event.key() {
+                        Key::ArrowUp => {
+                            event.prevent_default();
+                            step(1);
+                        }
+                        Key::ArrowDown => {
+                            event.prevent_default();
+                            step(-1);
+                        }
+                        Key::Enter => {
+                            event.prevent_default();
+                            draft.set(None);
+                        }
+                        _ => {}
+                    }
+                },
+            }
+            div { class: "date-picker-spinner-controls",
+                for (delta, action, icon) in [(1, "增加", "chevron-up"), (-1, "减少", "chevron-down")] {
+                    button {
+                        r#type: "button",
+                        tabindex: "-1",
+                        aria_label: "{action}{label}",
+                        onclick: move |_| step(delta),
+                        Icon { name: icon, size: 12 }
+                    }
+                }
+            }
+        }
     }
 }
