@@ -1,12 +1,10 @@
-//! Optional GitHub remote backup.
+//! Optional GitHub repository backup.
 //!
 //! The whole local SQLite database is exported with `VACUUM INTO`, base64
-//! encoded and stored either in a **private GitHub Gist** or as a single file
-//! in a **Git repository**. Only `reqwest` + rustls is used, so this module
-//! builds and runs on macOS, Windows and Linux without OpenSSL or other
-//! platform TLS libraries.
+//! encoded and committed as a single file in a **Git repository**. Only
+//! `reqwest` + rustls is used, so this module builds and runs on macOS, Windows
+//! and Linux without OpenSSL or other platform TLS libraries.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -15,25 +13,20 @@ use base64::Engine as _;
 use reqwest::header::{ACCEPT, AUTHORIZATION};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use super_todo_core::{GithubSyncConfigView, GithubSyncSettingsInput, GithubSyncTarget};
+use super_todo_core::{GithubSyncConfigView, GithubSyncSettingsInput};
 
-pub const GIST_FILE_NAME: &str = "super-todo.db.b64";
+pub const BACKUP_FILE_NAME: &str = "super-todo.db.b64";
 pub const DEFAULT_BRANCH: &str = "main";
-const GIST_DESCRIPTION: &str = "Super Todo private SQLite backup";
-const REPOSITORY_COMMIT_MESSAGE: &str = "Update Super Todo backup";
+const COMMIT_MESSAGE: &str = "Update Super Todo backup";
 const API_BASE: &str = "https://api.github.com";
 const CONFIG_FILE_NAME: &str = "github-sync.json";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StoredConfig {
     #[serde(default)]
-    target: GithubSyncTarget,
-    #[serde(default)]
     enabled: bool,
     #[serde(default)]
     token: Option<String>,
-    #[serde(default)]
-    gist_id: Option<String>,
     #[serde(default)]
     repository: Option<String>,
     #[serde(default)]
@@ -49,28 +42,16 @@ struct StoredConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SyncDestination {
-    Gist {
-        gist_id: Option<String>,
-    },
-    Repository {
-        repository: String,
-        branch: String,
-        path: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncTarget {
     pub token: String,
-    pub destination: SyncDestination,
+    pub repository: String,
+    pub branch: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadOutcome {
-    pub target: GithubSyncTarget,
-    pub gist_id: Option<String>,
-    pub location: String,
+    pub repository: String,
     pub url: String,
     pub file_name: String,
 }
@@ -93,8 +74,13 @@ impl GithubSyncStore {
     pub fn load(path: PathBuf) -> Result<Self, String> {
         let raw =
             fs::read_to_string(&path).map_err(|error| format!("无法读取同步配置：{error}"))?;
-        let config: StoredConfig =
+        let mut config: StoredConfig =
             serde_json::from_str(&raw).map_err(|error| format!("同步配置格式无效：{error}"))?;
+        // Configs from the removed Gist mode have no repository; keep them from
+        // launching automatic uploads that can never succeed.
+        if config.enabled && config.repository.is_none() {
+            config.enabled = false;
+        }
         Ok(Self { path, config })
     }
 
@@ -110,14 +96,12 @@ impl GithubSyncStore {
 
     pub fn view(&self) -> GithubSyncConfigView {
         GithubSyncConfigView {
-            target: self.config.target,
             enabled: self.config.enabled,
             token_configured: self
                 .config
                 .token
                 .as_ref()
                 .is_some_and(|token| !token.trim().is_empty()),
-            gist_id: self.config.gist_id.clone(),
             repository: self.config.repository.clone(),
             branch: self.config.branch.clone(),
             path: self.config.path.clone(),
@@ -144,28 +128,19 @@ impl GithubSyncStore {
             return Err("启用 GitHub 同步前，请先填写访问令牌".to_string());
         }
 
-        let gist_id = normalize_gist_id(&input.gist_id)?;
         let repository = normalize_repository(&input.repository)?;
         let branch = normalize_branch(&input.branch)?;
         let path = normalize_path(&input.path)?;
-
-        if input.target == GithubSyncTarget::Repository
-            && repository.is_none()
-            && (input.enabled || !input.repository.trim().is_empty())
-        {
+        if input.enabled && repository.is_none() {
             return Err("启用仓库同步前，请填写仓库，例如 owner/repo".to_string());
         }
 
-        let changed = input.target != self.config.target
-            || gist_id != self.config.gist_id
-            || repository != self.config.repository
+        let changed = repository != self.config.repository
             || branch != self.config.branch
             || path != self.config.path;
         let was_enabled = self.config.enabled;
-        self.config.target = input.target;
         self.config.enabled = input.enabled;
         self.config.token = token;
-        self.config.gist_id = gist_id;
         self.config.repository = repository;
         self.config.branch = branch;
         self.config.path = path;
@@ -196,32 +171,22 @@ impl GithubSyncStore {
         else {
             return Err("尚未配置 GitHub 访问令牌".to_string());
         };
-        let destination = match self.config.target {
-            GithubSyncTarget::Gist => SyncDestination::Gist {
-                gist_id: self.config.gist_id.clone(),
-            },
-            GithubSyncTarget::Repository => {
-                let Some(repository) = self.config.repository.clone() else {
-                    return Err("尚未配置同步仓库，请填写 owner/repo".to_string());
-                };
-                SyncDestination::Repository {
-                    repository,
-                    branch: self
-                        .config
-                        .branch
-                        .clone()
-                        .unwrap_or_else(|| DEFAULT_BRANCH.to_string()),
-                    path: self
-                        .config
-                        .path
-                        .clone()
-                        .unwrap_or_else(|| GIST_FILE_NAME.to_string()),
-                }
-            }
+        let Some(repository) = self.config.repository.clone() else {
+            return Err("尚未配置同步仓库，请填写 owner/repo".to_string());
         };
         Ok(SyncTarget {
             token: token.to_string(),
-            destination,
+            repository,
+            branch: self
+                .config
+                .branch
+                .clone()
+                .unwrap_or_else(|| DEFAULT_BRANCH.to_string()),
+            path: self
+                .config
+                .path
+                .clone()
+                .unwrap_or_else(|| BACKUP_FILE_NAME.to_string()),
         })
     }
 
@@ -230,9 +195,6 @@ impl GithubSyncStore {
         outcome: &UploadOutcome,
         synced_at: i64,
     ) -> Result<(), String> {
-        if let Some(gist_id) = outcome.gist_id.clone() {
-            self.config.gist_id = Some(gist_id);
-        }
         self.config.last_sync_at = Some(synced_at);
         self.config.last_sync_url = Some(outcome.url.clone());
         self.config.last_sync_error = None;
@@ -278,18 +240,6 @@ impl GithubSyncStore {
             }
         }
     }
-}
-
-fn normalize_gist_id(raw: &str) -> Result<Option<String>, String> {
-    let gist_raw = raw.trim();
-    if !gist_raw.is_empty() && !gist_raw.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("Gist ID 格式不正确，应为十六进制字符".to_string());
-    }
-    Ok(if gist_raw.is_empty() {
-        None
-    } else {
-        Some(gist_raw.to_ascii_lowercase())
-    })
 }
 
 fn normalize_repository(raw: &str) -> Result<Option<String>, String> {
@@ -372,20 +322,6 @@ fn normalize_path(raw: &str) -> Result<Option<String>, String> {
 // ---------------------------------------------------------------- HTTP upload
 
 #[derive(Serialize)]
-struct GistFile<'a> {
-    content: &'a str,
-}
-
-#[derive(Serialize)]
-struct GistPayload<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    public: Option<bool>,
-    files: BTreeMap<&'a str, GistFile<'a>>,
-}
-
-#[derive(Serialize)]
 struct RepositoryFilePayload<'a> {
     message: &'a str,
     content: &'a str,
@@ -398,14 +334,6 @@ struct RepositoryFilePayload<'a> {
 struct GithubErrorBody {
     #[serde(default)]
     message: String,
-}
-
-#[derive(Deserialize)]
-struct GistResponse {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    html_url: String,
 }
 
 #[derive(Deserialize)]
@@ -430,30 +358,20 @@ pub fn encode_backup(database: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(database)
 }
 
-fn gist_payload(encoded: &str, create: bool) -> GistPayload<'_> {
-    let mut files = BTreeMap::new();
-    files.insert(GIST_FILE_NAME, GistFile { content: encoded });
-    GistPayload {
-        description: Some(GIST_DESCRIPTION),
-        public: create.then_some(false),
-        files,
-    }
-}
-
 fn repository_payload<'a>(
     encoded: &'a str,
     branch: &'a str,
     sha: Option<&'a str>,
 ) -> RepositoryFilePayload<'a> {
     RepositoryFilePayload {
-        message: REPOSITORY_COMMIT_MESSAGE,
+        message: COMMIT_MESSAGE,
         content: encoded,
         branch,
         sha,
     }
 }
 
-/// Uploads a raw SQLite snapshot to the configured Gist or repository file.
+/// Uploads a raw SQLite snapshot to the configured repository file.
 pub async fn upload_snapshot(
     target: &SyncTarget,
     database: &[u8],
@@ -465,72 +383,15 @@ pub async fn upload_snapshot(
         .timeout(Duration::from_secs(45))
         .build()
         .map_err(|error| format!("无法初始化网络客户端：{error}"))?;
-
-    match &target.destination {
-        SyncDestination::Gist { gist_id } => {
-            upload_gist(&client, &target.token, gist_id.as_deref(), &encoded).await
-        }
-        SyncDestination::Repository {
-            repository,
-            branch,
-            path,
-        } => upload_repository(&client, &target.token, repository, branch, path, &encoded).await,
-    }
-}
-
-async fn upload_gist(
-    client: &reqwest::Client,
-    token: &str,
-    gist_id: Option<&str>,
-    encoded: &str,
-) -> Result<UploadOutcome, String> {
-    let updating = gist_id.is_some();
-    let payload = gist_payload(encoded, !updating);
-    let mut request = match gist_id {
-        Some(id) => client.patch(format!("{API_BASE}/gists/{id}")),
-        None => client.post(format!("{API_BASE}/gists")),
-    };
-    request = request
-        .header(AUTHORIZATION, format!("Bearer {token}"))
-        .header(ACCEPT, "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .json(&payload);
-
-    let response = request
-        .send()
-        .await
-        .map_err(|error| network_error(&error))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|error| format!("读取 GitHub 响应失败：{error}"))?;
-    if !status.is_success() {
-        return Err(describe_github_error(
-            status,
-            GithubSyncTarget::Gist,
-            updating,
-            &body,
-        ));
-    }
-
-    let parsed: GistResponse = serde_json::from_str(&body)
-        .map_err(|error| format!("无法解析 GitHub 返回内容：{error}"))?;
-    if parsed.id.trim().is_empty() {
-        return Err("GitHub 返回了空的 Gist ID".to_string());
-    }
-    let gist_url = if parsed.html_url.trim().is_empty() {
-        format!("https://gist.github.com/{}", parsed.id)
-    } else {
-        parsed.html_url
-    };
-    Ok(UploadOutcome {
-        target: GithubSyncTarget::Gist,
-        gist_id: Some(parsed.id.clone()),
-        location: parsed.id,
-        url: gist_url,
-        file_name: GIST_FILE_NAME.to_string(),
-    })
+    upload_repository(
+        &client,
+        &target.token,
+        &target.repository,
+        &target.branch,
+        &target.path,
+        &encoded,
+    )
+    .await
 }
 
 async fn upload_repository(
@@ -565,12 +426,7 @@ async fn upload_repository(
             .map_err(|error| format!("无法解析仓库文件信息：{error}"))?;
         (!parsed.sha.trim().is_empty()).then_some(parsed.sha)
     } else {
-        return Err(describe_github_error(
-            status,
-            GithubSyncTarget::Repository,
-            true,
-            &body,
-        ));
+        return Err(describe_github_error(status, &body));
     };
 
     let payload = repository_payload(encoded, branch, sha.as_deref());
@@ -589,12 +445,7 @@ async fn upload_repository(
         .await
         .map_err(|error| format!("读取 GitHub 响应失败：{error}"))?;
     if !status.is_success() {
-        return Err(describe_github_error(
-            status,
-            GithubSyncTarget::Repository,
-            sha.is_some(),
-            &body,
-        ));
+        return Err(describe_github_error(status, &body));
     }
 
     let parsed = serde_json::from_str::<RepositoryWriteResponse>(&body).ok();
@@ -604,9 +455,7 @@ async fn upload_repository(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| format!("https://github.com/{repository}/blob/{branch}/{path}"));
     Ok(UploadOutcome {
-        target: GithubSyncTarget::Repository,
-        gist_id: None,
-        location: repository.to_string(),
+        repository: repository.to_string(),
         url,
         file_name: path.to_string(),
     })
@@ -622,12 +471,7 @@ fn network_error(error: &reqwest::Error) -> String {
     }
 }
 
-fn describe_github_error(
-    status: StatusCode,
-    target: GithubSyncTarget,
-    updating: bool,
-    body: &str,
-) -> String {
+fn describe_github_error(status: StatusCode, body: &str) -> String {
     let message = serde_json::from_str::<GithubErrorBody>(body)
         .map(|parsed| parsed.message)
         .unwrap_or_default();
@@ -642,32 +486,18 @@ fn describe_github_error(
             if message.to_ascii_lowercase().contains("rate limit") {
                 "GitHub API 请求过于频繁，请稍后再试".to_string()
             } else {
-                match target {
-                    GithubSyncTarget::Gist => {
-                        format!("GitHub 拒绝访问（HTTP 403），请确认访问令牌具有 gist 权限{detail}")
-                    }
-                    GithubSyncTarget::Repository => format!(
-                        "GitHub 拒绝访问（HTTP 403），请确认令牌具有该仓库的 Contents 读写权限{detail}"
-                    ),
-                }
+                format!(
+                    "GitHub 拒绝访问（HTTP 403），请确认令牌具有该仓库的 Contents 读写权限{detail}"
+                )
             }
         }
-        404 => match target {
-            GithubSyncTarget::Gist if updating => {
-                "找不到已保存的 Gist（可能已被删除）。请在同步设置中清空 Gist ID 后重试".to_string()
-            }
-            GithubSyncTarget::Repository => format!(
-                "找不到仓库、分支或文件（HTTP 404），请检查 owner/repo、分支和文件路径{detail}"
-            ),
-            _ => format!("找不到同步目标（HTTP 404）{detail}"),
-        },
+        404 => {
+            format!("找不到仓库、分支或文件（HTTP 404），请检查 owner/repo、分支和文件路径{detail}")
+        }
         409 => format!("GitHub 仓库当前为空或发生冲突（HTTP 409）{detail}"),
-        422 => match target {
-            GithubSyncTarget::Repository => format!(
-                "GitHub 拒绝了仓库同步请求（HTTP 422），请确认分支已存在且文件路径有效{detail}"
-            ),
-            GithubSyncTarget::Gist => format!("GitHub 拒绝了同步请求（HTTP 422）{detail}"),
-        },
+        422 => {
+            format!("GitHub 拒绝了仓库同步请求（HTTP 422），请确认分支已存在且文件路径有效{detail}")
+        }
         _ => format!("GitHub 同步失败（HTTP {}）{detail}", status.as_u16()),
     }
 }
@@ -693,10 +523,11 @@ mod tests {
         let _ = fs::remove_file(path.with_extension("json.tmp"));
     }
 
-    fn settings(enabled: bool, token: &str) -> GithubSyncSettingsInput {
+    fn settings(enabled: bool, token: &str, repository: &str) -> GithubSyncSettingsInput {
         GithubSyncSettingsInput {
             enabled,
             token: token.into(),
+            repository: repository.into(),
             ..GithubSyncSettingsInput::default()
         }
     }
@@ -707,16 +538,31 @@ mod tests {
         let mut store = GithubSyncStore::new(path.clone());
         assert_eq!(store.view(), GithubSyncConfigView::default());
 
-        let err = store.save_settings(settings(true, "   ")).unwrap_err();
+        let err = store
+            .save_settings(settings(true, "   ", "acme/repo"))
+            .unwrap_err();
         assert!(err.contains("访问令牌"), "{err}");
         assert!(!path.exists(), "invalid settings must not be written");
 
+        let err = store
+            .save_settings(settings(true, "ghp_super_secret", ""))
+            .unwrap_err();
+        assert!(err.contains("owner/repo"), "{err}");
+
         let view = store
-            .save_settings(settings(true, "  ghp_super_secret  "))
+            .save_settings(GithubSyncSettingsInput {
+                enabled: true,
+                token: "  ghp_super_secret  ".into(),
+                repository: "https://github.com/acme/super-todo.git".into(),
+                branch: "release".into(),
+                path: "/backups/todo.db.b64".into(),
+            })
             .unwrap();
         assert!(view.enabled);
         assert!(view.token_configured);
-        assert_eq!(view.gist_id, None);
+        assert_eq!(view.repository.as_deref(), Some("acme/super-todo"));
+        assert_eq!(view.branch.as_deref(), Some("release"));
+        assert_eq!(view.path.as_deref(), Some("backups/todo.db.b64"));
         assert!(!format!("{view:?}").contains("ghp_super_secret"));
         assert!(!serde_json::to_string(&view)
             .unwrap()
@@ -735,43 +581,35 @@ mod tests {
 
         let loaded = GithubSyncStore::load(path.clone()).unwrap();
         assert!(loaded.view().token_configured);
-        assert_eq!(loaded.sync_target().unwrap().token, "ghp_super_secret");
+        let target = loaded.sync_target().unwrap();
+        assert_eq!(target.token, "ghp_super_secret");
+        assert_eq!(target.repository, "acme/super-todo");
+        assert_eq!(target.branch, "release");
+        assert_eq!(target.path, "backups/todo.db.b64");
 
-        // An empty token field keeps the stored token; gist ids are normalized.
+        // An empty token field keeps the stored token.
         let mut store = loaded;
         let view = store
             .save_settings(GithubSyncSettingsInput {
                 enabled: true,
                 token: String::new(),
-                gist_id: " ABC123def ".into(),
+                repository: "acme/repo".into(),
                 ..GithubSyncSettingsInput::default()
             })
             .unwrap();
-        assert_eq!(view.gist_id.as_deref(), Some("abc123def"));
+        assert_eq!(view.repository.as_deref(), Some("acme/repo"));
         assert!(view.token_configured);
-        let target = store.sync_target().unwrap();
-        assert_eq!(target.token, "ghp_super_secret");
-        assert_eq!(
-            target.destination,
-            SyncDestination::Gist {
-                gist_id: Some("abc123def".into())
-            }
-        );
+        assert_eq!(store.sync_target().unwrap().token, "ghp_super_secret");
 
         let err = store
-            .save_settings(GithubSyncSettingsInput {
-                enabled: true,
-                token: String::new(),
-                gist_id: "bad/id".into(),
-                ..GithubSyncSettingsInput::default()
-            })
+            .save_settings(settings(true, "", "bad/repo/name"))
             .unwrap_err();
-        assert!(err.contains("Gist ID"), "{err}");
+        assert!(err.contains("owner/repo"), "{err}");
 
         let view = store
             .save_settings(GithubSyncSettingsInput {
                 enabled: false,
-                gist_id: "abc123def".into(),
+                repository: "acme/repo".into(),
                 ..GithubSyncSettingsInput::default()
             })
             .unwrap();
@@ -782,59 +620,22 @@ mod tests {
     }
 
     #[test]
-    fn repository_settings_are_normalized_and_require_a_repository() {
+    fn repository_settings_and_legacy_gist_config_are_safe() {
         let path = temp_config_path("repository");
         let mut store = GithubSyncStore::new(path.clone());
-        store.save_settings(settings(true, "ghp_token")).unwrap();
-
-        let err = store
-            .save_settings(GithubSyncSettingsInput {
-                target: GithubSyncTarget::Repository,
-                enabled: true,
-                repository: String::new(),
-                ..GithubSyncSettingsInput::default()
-            })
-            .unwrap_err();
-        assert!(err.contains("owner/repo"), "{err}");
-
-        let view = store
-            .save_settings(GithubSyncSettingsInput {
-                target: GithubSyncTarget::Repository,
-                enabled: true,
-                repository: "https://github.com/acme/super-todo.git".into(),
-                branch: "release".into(),
-                path: "/backups/todo.db.b64".into(),
-                ..GithubSyncSettingsInput::default()
-            })
+        store
+            .save_settings(settings(true, "ghp_token", "acme/super-todo"))
             .unwrap();
-        assert_eq!(view.target, GithubSyncTarget::Repository);
-        assert_eq!(view.repository.as_deref(), Some("acme/super-todo"));
-        assert_eq!(view.branch.as_deref(), Some("release"));
-        assert_eq!(view.path.as_deref(), Some("backups/todo.db.b64"));
-        assert_eq!(
-            store.sync_target().unwrap().destination,
-            SyncDestination::Repository {
-                repository: "acme/super-todo".into(),
-                branch: "release".into(),
-                path: "backups/todo.db.b64".into(),
-            }
-        );
 
         for invalid in ["acme", "acme/", "/repo", "a/b/c", "acme/re po"] {
             let err = store
-                .save_settings(GithubSyncSettingsInput {
-                    target: GithubSyncTarget::Repository,
-                    enabled: true,
-                    repository: invalid.into(),
-                    ..GithubSyncSettingsInput::default()
-                })
+                .save_settings(settings(true, "", invalid))
                 .unwrap_err();
             assert!(err.contains("owner/repo"), "{invalid}: {err}");
         }
 
         let err = store
             .save_settings(GithubSyncSettingsInput {
-                target: GithubSyncTarget::Repository,
                 enabled: true,
                 repository: "acme/repo".into(),
                 branch: "../main".into(),
@@ -845,7 +646,6 @@ mod tests {
 
         let err = store
             .save_settings(GithubSyncSettingsInput {
-                target: GithubSyncTarget::Repository,
                 enabled: true,
                 repository: "acme/repo".into(),
                 path: "../todo.db".into(),
@@ -853,6 +653,16 @@ mod tests {
             })
             .unwrap_err();
         assert!(err.contains("路径"), "{err}");
+
+        // A config left behind by the removed Gist mode must not keep syncing.
+        fs::write(
+            &path,
+            r#"{"enabled":true,"token":"ghp_old","gist_id":"abc123"}"#,
+        )
+        .unwrap();
+        let legacy = GithubSyncStore::load(path.clone()).unwrap();
+        assert!(!legacy.view().enabled);
+        assert!(!legacy.view().repository.is_some());
         cleanup(&path);
     }
 
@@ -860,24 +670,23 @@ mod tests {
     fn sync_results_update_the_view_and_persist_errors() {
         let path = temp_config_path("results");
         let mut store = GithubSyncStore::new(path.clone());
-        store.save_settings(settings(true, "ghp_token")).unwrap();
+        store
+            .save_settings(settings(true, "ghp_token", "acme/repo"))
+            .unwrap();
 
         let outcome = UploadOutcome {
-            target: GithubSyncTarget::Gist,
-            gist_id: Some("abc123".into()),
-            location: "abc123".into(),
-            url: "https://gist.github.com/abc123".into(),
-            file_name: GIST_FILE_NAME.into(),
+            repository: "acme/repo".into(),
+            url: "https://github.com/acme/repo/blob/main/super-todo.db.b64".into(),
+            file_name: BACKUP_FILE_NAME.into(),
         };
         store
             .record_sync_success(&outcome, 1_800_000_000_000)
             .unwrap();
         let view = store.view();
-        assert_eq!(view.gist_id.as_deref(), Some("abc123"));
         assert_eq!(view.last_sync_at, Some(1_800_000_000_000));
         assert_eq!(
             view.last_sync_url.as_deref(),
-            Some("https://gist.github.com/abc123")
+            Some("https://github.com/acme/repo/blob/main/super-todo.db.b64")
         );
         assert_eq!(view.last_sync_error, None);
 
@@ -895,46 +704,15 @@ mod tests {
         let view = GithubSyncStore::load(path.clone()).unwrap().view();
         assert_eq!(view.last_sync_error, None);
         assert_eq!(view.last_sync_at, Some(1_800_000_100_000));
-
-        let repo_outcome = UploadOutcome {
-            target: GithubSyncTarget::Repository,
-            gist_id: None,
-            location: "acme/repo".into(),
-            url: "https://github.com/acme/repo/blob/main/backup.db.b64".into(),
-            file_name: "backup.db.b64".into(),
-        };
-        store
-            .record_sync_success(&repo_outcome, 1_800_000_200_000)
-            .unwrap();
-        let view = store.view();
-        assert_eq!(view.gist_id.as_deref(), Some("abc123"));
-        assert_eq!(
-            view.last_sync_url.as_deref(),
-            Some("https://github.com/acme/repo/blob/main/backup.db.b64")
-        );
         cleanup(&path);
     }
 
     #[test]
-    fn gist_payload_is_private_and_contains_only_the_backup() {
+    fn repository_payload_updates_an_existing_file_with_its_sha() {
         assert_eq!(encode_backup(b"hello"), "aGVsbG8=");
         let encoded = encode_backup(b"SQLite format 3\0demo");
-        let create_value = serde_json::to_value(gist_payload(&encoded, true)).unwrap();
-        assert_eq!(create_value["public"], false);
-        assert_eq!(create_value["description"], GIST_DESCRIPTION);
-        assert_eq!(create_value["files"][GIST_FILE_NAME]["content"], encoded);
-        assert!(!create_value.to_string().contains("token"));
-
-        let update_value = serde_json::to_value(gist_payload(&encoded, false)).unwrap();
-        assert!(update_value.get("public").is_none());
-        assert_eq!(update_value["files"][GIST_FILE_NAME]["content"], encoded);
-    }
-
-    #[test]
-    fn repository_payload_updates_an_existing_file_with_its_sha() {
-        let encoded = encode_backup(b"SQLite format 3\0demo");
         let create = serde_json::to_value(repository_payload(&encoded, "main", None)).unwrap();
-        assert_eq!(create["message"], REPOSITORY_COMMIT_MESSAGE);
+        assert_eq!(create["message"], COMMIT_MESSAGE);
         assert_eq!(create["content"], encoded);
         assert_eq!(create["branch"], "main");
         assert!(create.get("sha").is_none());
@@ -948,32 +726,20 @@ mod tests {
 
     #[test]
     fn github_errors_are_actionable() {
-        let gist = GithubSyncTarget::Gist;
-        let repo = GithubSyncTarget::Repository;
-        assert!(
-            describe_github_error(StatusCode::UNAUTHORIZED, gist, false, "").contains("令牌无效")
-        );
+        assert!(describe_github_error(StatusCode::UNAUTHORIZED, "").contains("令牌无效"));
         assert!(describe_github_error(
             StatusCode::FORBIDDEN,
-            gist,
-            false,
             r#"{"message":"rate limit exceeded"}"#
         )
         .contains("过于频繁"));
-        assert!(describe_github_error(StatusCode::NOT_FOUND, gist, true, "").contains("Gist"));
-        assert!(describe_github_error(StatusCode::NOT_FOUND, repo, true, "")
-            .contains("仓库、分支或文件"));
+        assert!(describe_github_error(StatusCode::NOT_FOUND, "").contains("仓库、分支或文件"));
         assert!(describe_github_error(
             StatusCode::UNPROCESSABLE_ENTITY,
-            repo,
-            false,
             r#"{"message":"invalid"}"#
         )
         .contains("invalid"));
         assert!(describe_github_error(
             StatusCode::FORBIDDEN,
-            repo,
-            false,
             r#"{"message":"Resource not accessible"}"#
         )
         .contains("Contents"));

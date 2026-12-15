@@ -35,19 +35,22 @@ struct GraphNodeView {
     at_risk: bool,
 }
 
+#[derive(Clone)]
 struct GraphEdgeView {
     key: String,
     path: String,
     arrow_path: String,
     class: String,
     arrow_class: String,
+    related: bool,
 }
 
 /// Dependency map for one project: tasks are placed in topological columns
 /// (prerequisites on the left, dependents on the right), joined by arrows from
 /// prerequisite to dependent. Only edges that stay inside the project are drawn;
 /// cross-project prerequisites are still counted in states and surfaced in the
-/// inspector. Selecting a node highlights its whole upstream/downstream chain.
+/// inspector. Hovering a node highlights its whole upstream/downstream chain;
+/// clicking opens the full task inspector.
 #[component]
 pub fn GraphView(
     todos: Vec<Todo>,
@@ -61,6 +64,7 @@ pub fn GraphView(
     on_open_all: EventHandler<()>,
 ) -> Element {
     let mut selected = use_signal(|| None::<i64>);
+    let mut hovered = use_signal(|| None::<i64>);
     let mut mounted = use_signal(|| None::<Rc<MountedData>>);
     let mut viewport = use_signal(|| (0.0f32, 0.0f32));
     let mut drag_origin = use_signal(|| None::<(f64, f64, f64, f64)>);
@@ -74,6 +78,7 @@ pub fn GraphView(
         zoom.set(1.0);
         critical_mode.set(false);
         selected.set(None);
+        hovered.set(None);
     });
 
     // Keep the project's tasks (still subject to the search box) and only the
@@ -138,7 +143,9 @@ pub fn GraphView(
     let show_critical = critical_mode() && critical.length >= 2;
 
     let selected_id = selected().filter(|id| involved.contains(id));
-    let related: BTreeSet<i64> = match selected_id {
+    let hovered_id = hovered().filter(|id| involved.contains(id));
+    let focus_id = hovered_id.or(selected_id);
+    let related: BTreeSet<i64> = match focus_id {
         Some(id) => {
             let mut set = dependency_ancestors(id, &visible_deps);
             set.extend(dependency_descendants(id, &visible_deps));
@@ -217,7 +224,7 @@ pub fn GraphView(
         } else {
             "edge-blocking"
         };
-        let relation_class = match selected_id {
+        let relation_class = match focus_id {
             Some(_) => {
                 if related.contains(&edge.todo_id) && related.contains(&edge.depends_on_id) {
                     "related"
@@ -227,6 +234,7 @@ pub fn GraphView(
             }
             None => "",
         };
+        let edge_is_related = relation_class == "related";
         let risk_edge = by_id
             .get(&edge.todo_id)
             .is_some_and(|todo| is_at_risk(todo, &today))
@@ -253,8 +261,11 @@ pub fn GraphView(
             arrow_class: format!(
                 "graph-arrow {base_class} {relation_class}{critical_class}{risk_class}"
             ),
+            related: edge_is_related,
         });
     }
+    let focus_edges: Vec<GraphEdgeView> =
+        edges.iter().filter(|edge| edge.related).cloned().collect();
 
     // ------------------------------------------------------------------ nodes
     let mut node_views: Vec<GraphNodeView> = Vec::new();
@@ -290,7 +301,10 @@ pub fn GraphView(
         if selected_id == Some(todo.id) {
             class.push_str(" selected");
         }
-        if selected_id.is_some() && !related.contains(&todo.id) {
+        if hovered_id == Some(todo.id) {
+            class.push_str(" hovered");
+        }
+        if focus_id.is_some() && !related.contains(&todo.id) {
             class.push_str(" dimmed");
         }
 
@@ -450,7 +464,10 @@ pub fn GraphView(
                             }
                             button {
                                 class: "btn-secondary btn-small",
-                                onclick: move |_| on_edit.call(edit_todo.clone()),
+                                onclick: move |_| {
+                                    selected.set(None);
+                                    on_edit.call(edit_todo.clone());
+                                },
                                 Icon { name: "edit", size: 14 }
                                 "编辑任务与依赖"
                             }
@@ -583,7 +600,7 @@ pub fn GraphView(
                 span { class: "hint-icon", Icon { name: "graph", size: 20 } }
                 div {
                     p { "{project_name} · {scoped_todos.len()} 个任务 · {visible_deps.len()} 条依赖" }
-                    span { "点击任务查看前置与后续链路；拖拽画布平移查看其他区域。" }
+                    span { "悬停任务聚焦整条依赖链路，点击查看前置与后续详情。" }
                 }
             }
         }
@@ -611,7 +628,7 @@ pub fn GraphView(
                     span { class: "legend-line critical" }
                     "关键路径"
                 }
-                span { class: "legend-hint", "拖拽平移 · 点击任务查看链路" }
+                span { class: "legend-hint", "拖拽平移 · 悬停聚焦链路 · 点击查看详情" }
                 div { class: "graph-controls",
                     button {
                         class: "graph-control",
@@ -790,6 +807,21 @@ pub fn GraphView(
                         }
                     }
 
+                    if !focus_edges.is_empty() {
+                        svg {
+                            class: "graph-edges graph-edges-focus",
+                            width: "{canvas_w}",
+                            height: "{canvas_h}",
+                            view_box: "0 0 {canvas_w} {canvas_h}",
+                            for edge in focus_edges {
+                                g { key: "focus-{edge.key}",
+                                    path { class: "{edge.class}", d: "{edge.path}" }
+                                    path { class: "{edge.arrow_class}", d: "{edge.arrow_path}" }
+                                }
+                            }
+                        }
+                    }
+
                     for node in node_views {
                         {
                             let node_id = node.id;
@@ -801,6 +833,8 @@ pub fn GraphView(
                                     style: "{node.style}",
                                     title: "{aria}",
                                     onpointerdown: move |event| event.stop_propagation(),
+                                    onmouseenter: move |_| hovered.set(Some(node_id)),
+                                    onmouseleave: move |_| hovered.set(None),
                                     onclick: move |event| {
                                         event.stop_propagation();
                                         selected.set(Some(node_id));

@@ -3,6 +3,35 @@
 (function () {
   const PREVIEW_DB_KEY = "__super_todo_preview_db_v1";
   const PREVIEW_SYNC_KEY = "__super_todo_preview_sync_v1";
+  const THEME_KEY = "__super_todo_theme_v1";
+  const THEMES = {
+    paper: "light",
+    "github-light": "light",
+    "github-dark": "dark",
+    "vscode-light": "light",
+    "vscode-dark": "dark",
+  };
+
+  function applyTheme(value) {
+    const id = Object.prototype.hasOwnProperty.call(THEMES, value) ? value : "paper";
+    document.documentElement.dataset.theme = id;
+    document.documentElement.style.colorScheme = THEMES[id];
+    return id;
+  }
+
+  try {
+    applyTheme(localStorage.getItem(THEME_KEY) || "paper");
+  } catch (_) {
+    applyTheme("paper");
+  }
+
+  window.__superTodoSetTheme = function (value) {
+    const id = applyTheme(value);
+    try {
+      localStorage.setItem(THEME_KEY, id);
+    } catch (_) {}
+    return id;
+  };
 
   function hasTauri() {
     return !!(
@@ -221,10 +250,8 @@
 
     function loadSync() {
       const defaults = {
-        target: "gist",
         enabled: false,
         token: "",
-        gistId: "",
         repository: "",
         branch: "main",
         path: "super-todo.db.b64",
@@ -254,10 +281,8 @@
 
     function syncView(state) {
       return {
-        target: state.target === "repository" ? "repository" : "gist",
         enabled: !!state.enabled,
         tokenConfigured: !!(state.token && state.token.trim()),
-        gistId: state.gistId ? state.gistId : null,
         repository: state.repository || null,
         branch: state.branch || null,
         path: state.path || null,
@@ -265,16 +290,6 @@
         lastSyncUrl: state.lastSyncUrl || null,
         lastSyncError: state.lastSyncError || null,
       };
-    }
-
-    function randomGistId() {
-      try {
-        const bytes = new Uint8Array(16);
-        crypto.getRandomValues(bytes);
-        return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
-      } catch (_) {
-        return Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
-      }
     }
 
     function handleSync(cmd, args) {
@@ -289,12 +304,6 @@
         if (input.enabled && !token.trim()) {
           throw "启用 GitHub 同步前，请先填写访问令牌";
         }
-        const gistRaw = String(input.gistId || "").trim();
-        if (gistRaw && !/^[0-9a-fA-F]+$/.test(gistRaw)) {
-          throw "Gist ID 格式不正确，应为十六进制字符";
-        }
-        const gistId = gistRaw ? gistRaw.toLowerCase() : "";
-        const target = input.target === "repository" ? "repository" : "gist";
         let repository = String(input.repository || "").trim();
         for (const prefix of [
           "https://github.com/",
@@ -308,32 +317,33 @@
           }
         }
         repository = repository.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "");
-        if (target === "repository") {
+        if (input.enabled && !repository) {
+          throw "启用仓库同步前，请填写仓库，例如 owner/repo";
+        }
+        if (repository) {
           const parts = repository.split("/");
-          if (parts.length !== 2 || !parts[0] || !parts[1]) {
-            throw "启用仓库同步前，请填写仓库，例如 owner/repo";
+          if (
+            parts.length !== 2 ||
+            !parts[0] ||
+            !parts[1] ||
+            parts.some((part) => !/^[A-Za-z0-9._-]+$/.test(part))
+          ) {
+            throw "仓库格式不正确，应为 owner/repo";
           }
         }
         const branch = String(input.branch || "").trim() || "main";
-        if (branch.includes("..")) throw "分支名称格式不正确";
+        if (branch.includes("..") || branch.includes("//")) throw "分支名称格式不正确";
         const path = String(input.path || "").trim().replace(/^\/+/, "") || "super-todo.db.b64";
         if (path.includes("..")) throw "仓库文件路径格式不正确";
-        const next = {
-          target,
-          enabled: !!input.enabled,
-          token,
-          gistId,
-          repository,
-          branch,
-          path,
-        };
         const changed =
-          next.target !== (state.target || "gist") ||
-          next.gistId !== (state.gistId || "") ||
-          next.repository !== (state.repository || "") ||
-          next.branch !== (state.branch || "main") ||
-          next.path !== (state.path || "super-todo.db.b64");
-        Object.assign(state, next);
+          repository !== (state.repository || "") ||
+          branch !== (state.branch || "main") ||
+          path !== (state.path || "super-todo.db.b64");
+        state.enabled = !!input.enabled;
+        state.token = token;
+        state.repository = repository;
+        state.branch = branch;
+        state.path = path;
         if (changed) {
           state.lastSyncAt = null;
           state.lastSyncUrl = null;
@@ -359,36 +369,21 @@
         if (token === "offline-token") {
           fail("无法连接 GitHub，请检查网络后重试");
         }
+        if (!state.repository) fail("尚未配置同步仓库，请填写 owner/repo");
+        const branch = state.branch || "main";
+        const path = state.path || "super-todo.db.b64";
+        const url = `https://github.com/${state.repository}/blob/${branch}/${path}`;
         const syncedAt = now();
         state.lastSyncAt = syncedAt;
-        state.lastSyncError = null;
-        if (state.target === "repository") {
-          if (!state.repository) fail("尚未配置同步仓库，请填写 owner/repo");
-          const branch = state.branch || "main";
-          const path = state.path || "super-todo.db.b64";
-          const url = `https://github.com/${state.repository}/blob/${branch}/${path}`;
-          state.lastSyncUrl = url;
-          saveSync(state);
-          return {
-            target: "repository",
-            location: state.repository,
-            url,
-            syncedAt,
-            sizeBytes: 4096,
-            fileName: path,
-          };
-        }
-        if (!state.gistId) state.gistId = randomGistId();
-        const url = `https://gist.github.com/${state.gistId}`;
         state.lastSyncUrl = url;
+        state.lastSyncError = null;
         saveSync(state);
         return {
-          target: "gist",
-          location: state.gistId,
+          repository: state.repository,
           url,
           syncedAt,
           sizeBytes: 4096,
-          fileName: "super-todo.db.b64",
+          fileName: path,
         };
       }
       return undefined;

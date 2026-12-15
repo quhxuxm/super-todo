@@ -6,3 +6,4 @@ pub mod modals;
 pub mod sidebar;
 pub mod sync_modal;
 pub mod task_row;
+pub mod theme_modal;

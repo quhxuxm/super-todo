@@ -9,9 +9,9 @@ use gloo_timers::future::TimeoutFuture;
 use super_todo_core::{
     clean_todo_fields, direct_dependencies, direct_dependents, filter_todos, graph_stats,
     list_open_count, project_graph_scope, view_counts, AppSnapshot, CreateListInput,
-    CreateTodoInput, GithubSyncConfigView, GithubSyncSettingsInput, GithubSyncTarget, Priority,
-    RestoreTodoInput, Todo, TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, View,
-    ViewCounts, INBOX_LIST_ID,
+    CreateTodoInput, GithubSyncConfigView, GithubSyncSettingsInput, Priority, RestoreTodoInput,
+    Todo, TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, View, ViewCounts,
+    INBOX_LIST_ID,
 };
 
 use components::composer::Composer;
@@ -21,6 +21,7 @@ use components::modals::{ListFormValues, ModalHost, ModalState, Toast, ToastTone
 use components::sidebar::Sidebar;
 use components::sync_modal::SyncSettingsModal;
 use components::task_row::TaskRow;
+use components::theme_modal::{Theme, ThemeModal};
 
 static MAIN_CSS: Asset = asset!("/assets/main.css");
 
@@ -103,6 +104,8 @@ fn App() -> Element {
     // local config file and is never mirrored in this UI state.
     let mut sync_config = use_signal(GithubSyncConfigView::default);
     let mut sync_modal_open = use_signal(|| false);
+    let mut theme = use_signal(|| Theme::Paper);
+    let mut theme_modal_open = use_signal(|| false);
     let mut sync_modal_error = use_signal(|| None::<String>);
     let mut sync_saving = use_signal(|| false);
     let sync_running = use_signal(|| false);
@@ -124,6 +127,15 @@ fn App() -> Element {
     use_effect(move || {
         spawn(async move {
             let _ = document::eval(HOTKEY_SCRIPT).await;
+        });
+    });
+
+    use_effect(move || {
+        spawn(async move {
+            let eval = document::eval("return document.documentElement.dataset.theme || 'paper';");
+            if let Ok(value) = eval.join::<String>().await {
+                theme.set(Theme::from_id(&value));
+            }
         });
     });
 
@@ -185,6 +197,17 @@ fn App() -> Element {
                     sync_modal_error.set(Some(message));
                 }
             }
+        });
+    };
+
+    let mut apply_theme = move |next: Theme| {
+        theme.set(next);
+        let id = next.id();
+        spawn(async move {
+            let _ = document::eval(&format!(
+                "window.__superTodoSetTheme ? window.__superTodoSetTheme('{id}') : (document.documentElement.dataset.theme = '{id}', localStorage.setItem('__super_todo_theme_v1', '{id}'));"
+            ))
+            .await;
         });
     };
 
@@ -560,6 +583,7 @@ fn App() -> Element {
     let modal_value = modal();
     let toast_value = toast();
     let sync_modal_open_value = sync_modal_open();
+    let theme_modal_open_value = theme_modal_open();
 
     let lists = snapshot_value
         .as_ref()
@@ -604,7 +628,7 @@ fn App() -> Element {
     );
     let show_composer = !matches!(normalized_view, View::Completed | View::Graph);
     let edit_modal_open = matches!(&modal_value, Some(ModalState::EditTodo(_)));
-    let hide_toast = edit_modal_open || sync_modal_open_value;
+    let hide_toast = edit_modal_open || sync_modal_open_value || theme_modal_open_value;
     let show_list_in_rows = !matches!(normalized_view, View::List(_));
     let placeholder = match &normalized_view {
         View::Today => "为今天添加一件小事…",
@@ -685,6 +709,7 @@ fn App() -> Element {
                     today_label: today_text.clone(),
                     sync_config: sync_config(),
                     sync_running: sync_running(),
+                    theme: theme(),
                     on_select: move |view| select_view(view),
                     on_new_list: move |_| open_modal(ModalState::CreateList),
                     on_edit_list: move |list| open_modal(ModalState::EditList(list)),
@@ -693,10 +718,12 @@ fn App() -> Element {
                         sync_modal_error.set(None);
                         sync_modal_open.set(true);
                     },
+                    on_open_theme: move |_| theme_modal_open.set(true),
                 }
 
                 main { class: "main",
-                    div { class: "main-scroll",
+                    div {
+                        class: if normalized_view == View::Graph { "main-scroll graph-scroll-mode" } else { "main-scroll" },
                         div {
                             class: if normalized_view == View::Graph { "main-inner graph-mode" } else { "main-inner" },
                             header { class: "topbar",
@@ -955,6 +982,14 @@ fn App() -> Element {
                     }
                 }
 
+                if theme_modal_open_value {
+                    ThemeModal {
+                        theme: theme(),
+                        on_select: move |next| apply_theme(next),
+                        on_close: move |_| theme_modal_open.set(false),
+                    }
+                }
+
                 if let Some(current_toast) = toast_value {
                     // Tall modals reach the toast area and show their own errors
                     // inline, so keep toasts out of their way.
@@ -1080,20 +1115,12 @@ fn run_sync_worker(
             match api::github_sync_now().await {
                 Ok(result) => {
                     let mut view = sync_config();
-                    if result.target == GithubSyncTarget::Gist {
-                        view.gist_id = Some(result.location.clone());
-                    }
                     view.last_sync_at = Some(result.synced_at);
                     view.last_sync_url = Some(result.url.clone());
                     view.last_sync_error = None;
                     sync_config.set(view);
                     if report_toast {
-                        let message = if result.target == GithubSyncTarget::Repository {
-                            "已同步到 Git 仓库"
-                        } else {
-                            "已同步到 GitHub Gist"
-                        };
-                        toast_now(toast, message, ToastTone::Success);
+                        toast_now(toast, "已同步到 Git 仓库", ToastTone::Success);
                     }
                 }
                 Err(message) => {

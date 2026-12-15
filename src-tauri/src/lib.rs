@@ -159,8 +159,8 @@ fn github_sync_save_settings(
     with_sync(&state, |sync| sync.save_settings(input))
 }
 
-/// Uploads a fresh SQLite snapshot to a private Gist or a Git repository file.
-/// The whole command is async so the network round-trip never blocks the window.
+/// Uploads a fresh SQLite snapshot to a Git repository file. The whole command
+/// is async so the network round-trip never blocks the desktop window.
 #[tauri::command]
 async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult, String> {
     let _gate = state.sync_gate.lock().await;
@@ -174,8 +174,7 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
             let synced_at = now_ms();
             let _ = with_sync(&state, |sync| sync.record_sync_success(&outcome, synced_at));
             Ok(GithubSyncResult {
-                target: outcome.target,
-                location: outcome.location,
+                repository: outcome.repository,
                 url: outcome.url,
                 synced_at,
                 size_bytes,

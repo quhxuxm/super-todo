@@ -401,7 +401,7 @@ fn EditTodoModal(
                         }
                     }
 
-                    div { class: "field-grid",
+                    div { class: "field-grid field-grid-3",
                         div { class: "field",
                             label { class: "field-label", r#for: "edit-list", "所属项目" }
                             select {
@@ -491,20 +491,18 @@ fn EditTodoModal(
                                 }
                             }
                         }
-                    }
 
-                    div { class: "field",
-                        div { class: "field-label-row",
+                        div { class: "field",
                             label { class: "field-label", r#for: "edit-risk", "风险阈值日期" }
-                            span { class: "field-hint", "默认与截止日期一致；超过该日期仍未完成会标记为风险" }
-                        }
-                        DateField {
-                            id: "edit-risk".to_string(),
-                            label: "风险阈值".to_string(),
-                            value: current_risk.clone(),
-                            today: today.clone(),
-                            compact: true,
-                            on_change: move |value| risk_date.set(value),
+                            DateField {
+                                id: "edit-risk".to_string(),
+                                label: "风险阈值".to_string(),
+                                value: current_risk.clone(),
+                                today: today.clone(),
+                                compact: false,
+                                on_change: move |value| risk_date.set(value),
+                            }
+                            div { class: "field-note", "默认同截止日期，超期未完成标风险" }
                         }
                     }
 
@@ -963,7 +961,7 @@ fn CreateTaskModal(
                             label: "风险阈值".to_string(),
                             value: current_risk.clone(),
                             today: today.clone(),
-                            compact: true,
+                            compact: false,
                             on_change: move |value| risk_date.set(value),
                         }
                     }

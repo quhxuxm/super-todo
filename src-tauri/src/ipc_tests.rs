@@ -372,16 +372,15 @@ fn tauri_ipc_smoke_test() {
     // 8. GitHub sync settings IPC + secret handling + async command guard.
     let settings =
         ipc(&webview, "github_sync_get_settings", Value::Null).expect("get sync settings");
-    assert_eq!(settings["target"], "gist");
     assert_eq!(settings["enabled"], false);
     assert_eq!(settings["tokenConfigured"], false);
-    assert_eq!(settings["gistId"], Value::Null);
     assert_eq!(settings["repository"], Value::Null);
+    assert_eq!(settings["branch"], Value::Null);
 
     let missing_token = ipc(
         &webview,
         "github_sync_save_settings",
-        json!({ "input": { "enabled": true, "token": "", "gistId": "" } }),
+        json!({ "input": { "enabled": true, "token": "", "repository": "acme/repo" } }),
     )
     .expect_err("enabling sync without a token must fail");
     assert!(
@@ -396,7 +395,9 @@ fn tauri_ipc_smoke_test() {
             "input": {
                 "enabled": true,
                 "token": "ghp_ipc_smoke_secret",
-                "gistId": ""
+                "repository": "acme/super-todo",
+                "branch": "release",
+                "path": "backups/todo.db.b64"
             }
         }),
     )
@@ -411,7 +412,6 @@ fn tauri_ipc_smoke_test() {
         "github_sync_save_settings",
         json!({
             "input": {
-                "target": "repository",
                 "enabled": true,
                 "repository": ""
             }
@@ -428,7 +428,6 @@ fn tauri_ipc_smoke_test() {
         "github_sync_save_settings",
         json!({
             "input": {
-                "target": "repository",
                 "enabled": true,
                 "repository": "https://github.com/acme/super-todo.git",
                 "branch": "release",
@@ -437,7 +436,6 @@ fn tauri_ipc_smoke_test() {
         }),
     )
     .expect("save repository settings");
-    assert_eq!(repository["target"], "repository");
     assert_eq!(repository["repository"], "acme/super-todo");
     assert_eq!(repository["branch"], "release");
     assert_eq!(repository["path"], "backups/todo.db.b64");
@@ -448,7 +446,6 @@ fn tauri_ipc_smoke_test() {
         "github_sync_save_settings",
         json!({
             "input": {
-                "target": "repository",
                 "enabled": false,
                 "repository": "acme/super-todo",
                 "branch": "release",

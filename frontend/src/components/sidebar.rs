@@ -5,6 +5,7 @@ use super_todo_core::{
 };
 
 use crate::components::icons::Icon;
+use crate::components::theme_modal::Theme;
 
 #[component]
 pub fn Sidebar(
@@ -17,11 +18,13 @@ pub fn Sidebar(
     today_label: String,
     sync_config: GithubSyncConfigView,
     sync_running: bool,
+    theme: Theme,
     on_select: EventHandler<View>,
     on_new_list: EventHandler<()>,
     on_edit_list: EventHandler<TodoList>,
     on_delete_list: EventHandler<TodoList>,
     on_open_sync: EventHandler<()>,
+    on_open_theme: EventHandler<()>,
 ) -> Element {
     let counts = view_counts(&todos, &today_iso);
     let (graph_todos, graph_dependencies) =
@@ -50,7 +53,7 @@ pub fn Sidebar(
             .unwrap_or_default();
         (
             "sync-ok",
-            "GitHub 已同步".to_string(),
+            "Git 仓库已同步".to_string(),
             format!("上次同步：{when}"),
         )
     } else {
@@ -203,6 +206,16 @@ pub fn Sidebar(
                         "已完成 {done} / {total} 项任务"
                     }
                 }
+            }
+
+            button {
+                class: "sidebar-foot theme-foot",
+                title: "选择 GitHub 或 VS Code 风格",
+                aria_label: "打开界面风格设置",
+                onclick: move |_| on_open_theme.call(()),
+                span { class: "status-dot theme-dot" }
+                span { class: "theme-foot-label", "界面风格 · {theme.label()}" }
+                span { class: "theme-foot-icon", Icon { name: "palette", size: 14 } }
             }
 
             button {
