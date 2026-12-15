@@ -8,6 +8,7 @@ use super_todo_core::{
 use crate::api;
 use crate::components::date_field::DateField;
 use crate::components::icons::Icon;
+use crate::components::project_menu::ProjectField;
 use crate::{date, focus_selector, shorten};
 
 const PALETTE: [&str; 7] = [
@@ -402,26 +403,11 @@ fn EditTodoModal(
                     }
 
                     div { class: "field-grid field-grid-3",
-                        div { class: "field",
-                            label { class: "field-label", r#for: "edit-list", "所属项目" }
-                            select {
-                                id: "edit-list",
-                                class: "select-input",
-                                value: "{current_list}",
-                                onchange: move |event| {
-                                    if let Ok(id) = event.value().parse::<i64>() {
-                                        list_id.set(id);
-                                    }
-                                },
-                                for list in lists {
-                                    option {
-                                        key: "{list.id}",
-                                        value: "{list.id}",
-                                        selected: list.id == current_list,
-                                        "{list.name}"
-                                    }
-                                }
-                            }
+                        ProjectField {
+                            id: "edit-list".to_string(),
+                            lists: lists.clone(),
+                            selected: current_list,
+                            on_change: move |id| list_id.set(id),
                         }
 
                         div { class: "field",
@@ -860,26 +846,11 @@ fn CreateTaskModal(
                     }
 
                     div { class: "field-grid",
-                        div { class: "field",
-                            label { class: "field-label", r#for: "create-list", "所属项目" }
-                            select {
-                                id: "create-list",
-                                class: "select-input",
-                                value: "{current_list}",
-                                onchange: move |event| {
-                                    if let Ok(id) = event.value().parse::<i64>() {
-                                        list_id.set(id);
-                                    }
-                                },
-                                for list in lists {
-                                    option {
-                                        key: "{list.id}",
-                                        value: "{list.id}",
-                                        selected: list.id == current_list,
-                                        "{list.name}"
-                                    }
-                                }
-                            }
+                        ProjectField {
+                            id: "create-list".to_string(),
+                            lists: lists.clone(),
+                            selected: current_list,
+                            on_change: move |id| list_id.set(id),
                         }
 
                         div { class: "field",

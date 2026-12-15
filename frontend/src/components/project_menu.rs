@@ -1,0 +1,133 @@
+use dioxus::prelude::*;
+use super_todo_core::TodoList;
+
+use crate::components::icons::Icon;
+use crate::focus_selector;
+
+#[component]
+pub fn ProjectMenu(
+    id: String,
+    label: String,
+    lists: Vec<TodoList>,
+    selected: Option<i64>,
+    include_all: bool,
+    on_select: EventHandler<Option<i64>>,
+) -> Element {
+    let focus = format!("#{id} [aria-checked='true']");
+    rsx! {
+        div {
+            id: "{id}",
+            class: "progress-menu",
+            role: "menu",
+            aria_label: "{label}",
+            onmounted: move |_| focus_selector(&focus),
+            if include_all {
+                ProjectOption {
+                    name: "整体进度".to_string(),
+                    selected: selected.is_none(),
+                    on_select: move |_| on_select.call(None),
+                }
+            }
+            for list in lists {
+                ProjectOption {
+                    key: "{list.id}",
+                    name: list.name,
+                    color: list.color,
+                    selected: selected == Some(list.id),
+                    on_select: move |_| on_select.call(Some(list.id)),
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ProjectOption(
+    name: String,
+    color: Option<String>,
+    selected: bool,
+    on_select: EventHandler<()>,
+) -> Element {
+    rsx! {
+        button {
+            class: "progress-option",
+            role: "menuitemradio",
+            r#type: "button",
+            tabindex: "-1",
+            title: "{name}",
+            aria_checked: selected,
+            onclick: move |_| on_select.call(()),
+            span { class: "progress-option-symbol", aria_hidden: "true",
+                if let Some(color) = color {
+                    span { class: "progress-option-dot", style: "background: {color};" }
+                } else {
+                    Icon { name: "all", size: 14 }
+                }
+            }
+            span { class: "progress-scope-name", "{name}" }
+            if selected {
+                span { class: "progress-option-check", aria_hidden: "true",
+                    Icon { name: "check", size: 15 }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn ProjectField(
+    id: String,
+    lists: Vec<TodoList>,
+    selected: i64,
+    on_change: EventHandler<i64>,
+) -> Element {
+    let mut open = use_signal(|| false);
+    let is_open = open();
+    let menu_id = format!("{id}-menu");
+    let label_id = format!("{id}-label");
+    let name_id = format!("{id}-name");
+    let current = lists.iter().find(|list| list.id == selected);
+    let name = current.map_or("选择项目", |list| list.name.as_str());
+    let focus = format!("#{id}");
+
+    rsx! {
+        div { class: "field project-field",
+            label { id: "{label_id}", class: "field-label", r#for: "{id}", "所属项目" }
+            button {
+                id: "{id}",
+                class: "select-input project-field-trigger",
+                r#type: "button",
+                aria_labelledby: "{label_id} {name_id}",
+                aria_haspopup: "menu",
+                aria_expanded: is_open,
+                aria_controls: "{menu_id}",
+                "data-project-menu-trigger": "",
+                disabled: lists.is_empty(),
+                onclick: move |_| open.set(!is_open),
+                if let Some(list) = current {
+                    span { class: "progress-option-dot", aria_hidden: "true", style: "background: {list.color};" }
+                }
+                span { id: "{name_id}", class: "progress-scope-name", title: "{name}", "{name}" }
+                span { class: "project-field-chevron", aria_hidden: "true",
+                    Icon { name: "chevron-down", size: 16 }
+                }
+            }
+            if is_open {
+                ProjectMenu {
+                    id: menu_id.clone(),
+                    label: "所属项目".to_string(),
+                    lists: lists.clone(),
+                    selected: Some(selected),
+                    include_all: false,
+                    on_select: move |id: Option<i64>| {
+                        if let Some(id) = id {
+                            on_change.call(id);
+                        }
+                        open.set(false);
+                        focus_selector(&focus);
+                    },
+                }
+            }
+        }
+    }
+}

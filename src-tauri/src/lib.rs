@@ -6,14 +6,16 @@ use super_todo_core::{
     AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncResult,
     GithubSyncSettingsInput, RestoreTodoInput, ToggleTodoResult, UpdateListInput, UpdateTodoInput,
 };
-use tauri::{Manager, State};
+use tauri::{AppHandle, Manager, State};
 
 mod db;
 mod github;
 #[cfg(test)]
 mod ipc_tests;
+mod notifications;
 use db::{Database, SyncDecision};
 use github::GithubSyncStore;
+use notifications::NotificationScheduler;
 
 struct AppState {
     db: Mutex<Database>,
@@ -21,6 +23,8 @@ struct AppState {
     /// Serializes sync operations while allowing local edits during network requests.
     sync_gate: tokio::sync::Mutex<()>,
     data_dir: PathBuf,
+    /// Used to refresh OS reminders after a mutation. Absent in mock IPC tests.
+    app_handle: Option<AppHandle>,
 }
 
 fn with_sync<T>(
@@ -86,6 +90,19 @@ fn with_db<T>(
     action(&mut db)
 }
 
+/// Refreshes reminders under the database lock so concurrent edits cannot
+/// overwrite the schedule with an older snapshot.
+fn reschedule(state: &AppState) {
+    let Some(app) = state.app_handle.as_ref() else {
+        return;
+    };
+    if let (Some(scheduler), Ok(db)) = (app.try_state::<NotificationScheduler>(), state.db.lock()) {
+        if let Ok(snapshot) = db.snapshot() {
+            scheduler.reschedule(app, &snapshot);
+        }
+    }
+}
+
 #[tauri::command]
 fn bootstrap(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     with_db(&state, |db| db.snapshot())
@@ -93,22 +110,30 @@ fn bootstrap(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
 
 #[tauri::command]
 fn create_todo(state: State<'_, AppState>, input: CreateTodoInput) -> Result<AppSnapshot, String> {
-    with_db(&state, |db| db.create_todo(input))
+    let snapshot = with_db(&state, |db| db.create_todo(input))?;
+    reschedule(&state);
+    Ok(snapshot)
 }
 
 #[tauri::command]
 fn update_todo(state: State<'_, AppState>, input: UpdateTodoInput) -> Result<AppSnapshot, String> {
-    with_db(&state, |db| db.update_todo(input))
+    let snapshot = with_db(&state, |db| db.update_todo(input))?;
+    reschedule(&state);
+    Ok(snapshot)
 }
 
 #[tauri::command]
 fn toggle_todo(state: State<'_, AppState>, id: i64) -> Result<ToggleTodoResult, String> {
-    with_db(&state, |db| db.toggle_todo(id))
+    let result = with_db(&state, |db| db.toggle_todo(id))?;
+    reschedule(&state);
+    Ok(result)
 }
 
 #[tauri::command]
 fn delete_todo(state: State<'_, AppState>, id: i64) -> Result<AppSnapshot, String> {
-    with_db(&state, |db| db.delete_todo(id))
+    let snapshot = with_db(&state, |db| db.delete_todo(id))?;
+    reschedule(&state);
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -116,32 +141,44 @@ fn restore_todo(
     state: State<'_, AppState>,
     input: RestoreTodoInput,
 ) -> Result<AppSnapshot, String> {
-    with_db(&state, |db| db.restore_todo(input))
+    let snapshot = with_db(&state, |db| db.restore_todo(input))?;
+    reschedule(&state);
+    Ok(snapshot)
 }
 
 #[tauri::command]
 fn clear_completed(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
-    with_db(&state, |db| db.clear_completed())
+    let snapshot = with_db(&state, |db| db.clear_completed())?;
+    reschedule(&state);
+    Ok(snapshot)
 }
 
 #[tauri::command]
 fn create_list(state: State<'_, AppState>, input: CreateListInput) -> Result<AppSnapshot, String> {
-    with_db(&state, |db| db.create_list(input))
+    let snapshot = with_db(&state, |db| db.create_list(input))?;
+    reschedule(&state);
+    Ok(snapshot)
 }
 
 #[tauri::command]
 fn update_list(state: State<'_, AppState>, input: UpdateListInput) -> Result<AppSnapshot, String> {
-    with_db(&state, |db| db.update_list(input))
+    let snapshot = with_db(&state, |db| db.update_list(input))?;
+    reschedule(&state);
+    Ok(snapshot)
 }
 
 #[tauri::command]
 fn complete_list(state: State<'_, AppState>, id: i64) -> Result<AppSnapshot, String> {
-    with_db(&state, |db| db.complete_list(id))
+    let snapshot = with_db(&state, |db| db.complete_list(id))?;
+    reschedule(&state);
+    Ok(snapshot)
 }
 
 #[tauri::command]
 fn delete_list(state: State<'_, AppState>, id: i64) -> Result<AppSnapshot, String> {
-    with_db(&state, |db| db.delete_list(id))
+    let snapshot = with_db(&state, |db| db.delete_list(id))?;
+    reschedule(&state);
+    Ok(snapshot)
 }
 
 // ------------------------------------------------------------ GitHub backup
@@ -204,6 +241,10 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
         Ok((outcome, size_bytes, restored_snapshot)) => {
             let synced_at = now_ms();
             let _ = with_sync(&state, |sync| sync.record_sync_success(&outcome, synced_at));
+            // A pull may have replaced the whole database; rebuild reminders.
+            if restored_snapshot.is_some() {
+                reschedule(&state);
+            }
             Ok(GithubSyncResult {
                 repository: outcome.repository,
                 url: outcome.url,
@@ -226,6 +267,7 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -239,13 +281,22 @@ pub fn run() {
             std::fs::create_dir_all(&config_dir)?;
             let database =
                 Database::open(data_dir.join("super-todo.db")).map_err(std::io::Error::other)?;
+            let initial_snapshot = database.snapshot().map_err(std::io::Error::other)?;
             let sync = GithubSyncStore::load_or_default(GithubSyncStore::config_path(&config_dir));
+            let scheduler = NotificationScheduler::default();
             app.manage(AppState {
                 db: Mutex::new(database),
                 sync: Mutex::new(sync),
                 sync_gate: tokio::sync::Mutex::new(()),
                 data_dir,
+                app_handle: Some(app.handle().clone()),
             });
+            #[cfg(target_os = "macos")]
+            notifications::setup_macos();
+            #[cfg(target_os = "android")]
+            notifications::setup_android_channel(app.handle());
+            scheduler.reschedule(app.handle(), &initial_snapshot);
+            app.manage(scheduler);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

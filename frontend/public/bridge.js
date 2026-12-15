@@ -5,6 +5,7 @@
   const PREVIEW_SYNC_KEY = "__super_todo_preview_sync_v1";
   const THEME_KEY = "__super_todo_theme_v1";
   const SIDEBAR_KEY = "__super_todo_sidebar_collapsed";
+  const GRAPH_POSITIONS_KEY = "__super_todo_graph_positions_v1";
   const THEMES = {
     paper: "light",
     "github-light": "light",
@@ -48,21 +49,66 @@
     } catch (_) {}
   };
 
-  function closeProgressMenuOutside(event) {
-    const trigger = document.getElementById("progress-scope-trigger");
-    if (trigger?.getAttribute("aria-expanded") === "true" &&
-        !trigger.closest(".progress-card").contains(event.target)) {
-      trigger.click();
+  // Manually dragged graph node positions, stored per project.
+  window.__superTodoGraphPositions = function (projectId) {
+    try {
+      const raw = localStorage.getItem(GRAPH_POSITIONS_KEY);
+      if (!raw) return "{}";
+      const parsed = JSON.parse(raw);
+      return JSON.stringify((parsed && parsed[String(projectId)]) || {});
+    } catch (_) {
+      return "{}";
+    }
+  };
+
+  window.__superTodoSetGraphPositions = function (projectId, positionsJson) {
+    try {
+      const raw = localStorage.getItem(GRAPH_POSITIONS_KEY);
+      let parsed = {};
+      if (raw) {
+        try {
+          parsed = JSON.parse(raw) || {};
+        } catch (_) {}
+      }
+      if (positionsJson) {
+        parsed[String(projectId)] = JSON.parse(positionsJson);
+      } else {
+        delete parsed[String(projectId)];
+      }
+      localStorage.setItem(GRAPH_POSITIONS_KEY, JSON.stringify(parsed));
+    } catch (_) {}
+  };
+
+  const projectMenuTrigger = "[data-project-menu-trigger]";
+  const openProjectMenuTrigger = projectMenuTrigger + '[aria-expanded="true"]';
+  const projectMenuFor = (trigger) => document.getElementById(trigger.getAttribute("aria-controls"));
+
+  function closeProjectMenusOutside(event) {
+    for (const trigger of document.querySelectorAll(openProjectMenuTrigger)) {
+      if (!trigger.contains(event.target) && !projectMenuFor(trigger)?.contains(event.target)) {
+        trigger.click();
+      }
     }
   }
 
-  document.addEventListener("pointerdown", closeProgressMenuOutside);
-  document.addEventListener("focusin", closeProgressMenuOutside);
+  // Keep drag events on the task button so they still bubble to the canvas
+  // outside its bounds, while clicks and double-clicks target the task.
+  document.addEventListener("pointerdown", (event) => {
+    if (!event.isPrimary || event.button !== 0) return;
+    const node = event.target?.closest?.(".graph-node");
+    try {
+      node?.setPointerCapture(event.pointerId);
+    } catch (_) {}
+  });
+
+  document.addEventListener("pointerdown", closeProjectMenusOutside);
+  document.addEventListener("focusin", closeProjectMenusOutside);
   document.addEventListener("keydown", (event) => {
-    const trigger = document.getElementById("progress-scope-trigger");
-    const menu = document.getElementById("progress-scope-menu");
     const { key, target } = event;
-    if (target !== trigger && !menu?.contains(target)) return;
+    const trigger = target.closest?.(projectMenuTrigger) ||
+      [...document.querySelectorAll(openProjectMenuTrigger)].find((button) => projectMenuFor(button)?.contains(target));
+    if (!trigger) return;
+    const menu = projectMenuFor(trigger);
 
     if (!menu) {
       if (key === "ArrowDown" || key === "ArrowUp") {
@@ -173,16 +219,25 @@
       function cleanDate(value, label) {
         const text = value ? String(value).trim() : null;
         if (!text) return null;
-        const parts = text.split("-").map(Number);
+        // Matches todo-core: accept YYYY-MM-DD (legacy) or YYYY-MM-DD[T ]HH:MM,
+        // normalize legacy values to midnight and reject invalid components.
+        const match = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}))?$/.exec(text);
+        if (!match) throw `${label}格式应为 YYYY-MM-DDTHH:MM`;
+        const year = Number(match[1]);
+        const month = Number(match[2]);
+        const day = Number(match[3]);
+        const hour = match[4] === undefined ? 0 : Number(match[4]);
+        const minute = match[5] === undefined ? 0 : Number(match[5]);
         const valid =
-          /^\d{4}-\d{2}-\d{2}$/.test(text) &&
-          parts[0] > 0 &&
-          parts[1] >= 1 &&
-          parts[1] <= 12 &&
-          parts[2] >= 1 &&
-          parts[2] <= new Date(parts[0], parts[1], 0).getDate();
-        if (!valid) throw `${label}格式应为 YYYY-MM-DD`;
-        return text;
+          year >= 1 &&
+          month >= 1 &&
+          month <= 12 &&
+          day >= 1 &&
+          day <= new Date(year, month, 0).getDate() &&
+          hour <= 23 &&
+          minute <= 59;
+        if (!valid) throw `${label}格式应为 YYYY-MM-DDTHH:MM`;
+        return `${match[1]}-${match[2]}-${match[3]}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
       }
       const dueDate = cleanDate(input.dueDate, "截止日期");
       const riskDate = cleanDate(input.riskDate, "风险阈值日期");
@@ -551,6 +606,7 @@
             }
           }
           save(db);
+          schedulePreviewNotifications(db);
           return { ...snapshot(db), reopenedDependents };
         }
         case "delete_todo":
@@ -666,7 +722,43 @@
           throw `未知命令：${cmd}`;
       }
       save(db);
+      schedulePreviewNotifications(db);
       return snapshot(db);
+    }
+
+    // Browser preview has no OS scheduler. Best effort only: when the Web
+    // Notification API is available and already permitted, mirror the same
+    // per-kind reminders with timers. Any failure is swallowed so the e2e
+    // preview and localStorage backend keep working unchanged.
+    const previewTimers = new Map();
+    function schedulePreviewNotifications(db) {
+      for (const timer of previewTimers.values()) clearTimeout(timer);
+      previewTimers.clear();
+      if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+      const now = Date.now();
+      for (const todo of db.todos || []) {
+        if (todo.completed) continue;
+        for (const [kind, raw] of [
+          ["截止", todo.dueDate],
+          ["风险", todo.riskDate],
+        ]) {
+          if (!raw) continue;
+          const match = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})$/.exec(String(raw).trim());
+          if (!match) continue;
+          const at = new Date(`${match[1]}T${match[2]}:${match[3]}`).getTime();
+          if (!Number.isFinite(at) || at <= now) continue;
+          const key = `${todo.id}:${kind}`;
+          const timer = setTimeout(() => {
+            try {
+              new Notification(`任务${kind}提醒`, { body: `「${todo.title}」已到${kind}时间` });
+            } catch (_) {
+              /* Browser notifications are optional in preview. */
+            }
+            previewTimers.delete(key);
+          }, at - now);
+          previewTimers.set(key, timer);
+        }
+      }
     }
 
     return { handle };

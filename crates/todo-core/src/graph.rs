@@ -362,11 +362,17 @@ pub fn critical_path(visible_ids: &[i64], dependencies: &[TodoDependency]) -> Cr
     }
 }
 
+/// Maximum number of nodes stacked vertically in a single drawn column. A
+/// topological layer with more nodes than this wraps into extra columns so a
+/// wide layer forms a grid instead of one tall pile.
+const GRID_MAX_ROWS: usize = 3;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphPlacement {
     pub todo_id: i64,
-    /// Topological column: 0 for tasks without prerequisites, then one layer
-    /// after the deepest prerequisite.
+    /// Drawn column, left to right. Tasks without prerequisites start at 0 and
+    /// dependents sit in later columns. A single topological layer may span
+    /// several drawn columns when it holds more than `GRID_MAX_ROWS` nodes.
     pub layer: usize,
     pub row: usize,
     /// Vertical slot within the tallest column, already centered for shorter
@@ -377,6 +383,7 @@ pub struct GraphPlacement {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphLayout {
     pub placements: Vec<GraphPlacement>,
+    /// Number of drawn columns, including wrapped sub-columns.
     pub layer_count: usize,
     pub max_rows: usize,
 }
@@ -508,23 +515,59 @@ pub fn layout_dependency_graph(
         }
     }
 
-    let max_rows = layers.iter().map(Vec::len).max().unwrap_or(0);
-    let mut placements = Vec::new();
-    for (layer_index, nodes) in layers.iter().enumerate() {
-        let offset = max_rows.saturating_sub(nodes.len()) as f32 / 2.0;
-        for (row, id) in nodes.iter().enumerate() {
-            placements.push(GraphPlacement {
-                todo_id: *id,
-                layer: layer_index,
-                row,
-                y_slot: offset + row as f32,
-            });
+    // Each topological layer is laid out as a grid: at most GRID_MAX_ROWS
+    // nodes per drawn column, wrapping into extra columns as needed. Nodes in
+    // a layer are already ordered by barycenter, so column-major filling keeps
+    // related tasks close together and edges start before their targets.
+    let columns_in = |len: usize| {
+        if len == 0 {
+            0
+        } else {
+            (len + GRID_MAX_ROWS - 1) / GRID_MAX_ROWS
         }
+    };
+    let max_rows = layers
+        .iter()
+        .flat_map(|nodes| {
+            (0..columns_in(nodes.len())).map(move |column| {
+                nodes
+                    .len()
+                    .saturating_sub(column * GRID_MAX_ROWS)
+                    .min(GRID_MAX_ROWS)
+            })
+        })
+        .max()
+        .unwrap_or(0);
+
+    let mut placements = Vec::new();
+    let mut column_cursor = 0usize;
+    for nodes in &layers {
+        let columns = columns_in(nodes.len());
+        if columns == 0 {
+            continue;
+        }
+        for sub_column in 0..columns {
+            let start = sub_column * GRID_MAX_ROWS;
+            let count = nodes
+                .len()
+                .saturating_sub(start)
+                .min(GRID_MAX_ROWS);
+            let offset = (max_rows - count) as f32 / 2.0;
+            for row in 0..count {
+                placements.push(GraphPlacement {
+                    todo_id: nodes[start + row],
+                    layer: column_cursor + sub_column,
+                    row,
+                    y_slot: offset + row as f32,
+                });
+            }
+        }
+        column_cursor += columns;
     }
 
     GraphLayout {
         placements,
-        layer_count,
+        layer_count: column_cursor,
         max_rows,
     }
 }
@@ -721,6 +764,50 @@ mod tests {
         assert_eq!(layout.placements.len(), 1);
         assert_eq!(layout.placements[0].layer, 0);
         assert!(layout_dependency_graph(&[], &deps).placements.is_empty());
+    }
+
+    #[test]
+    fn wraps_wide_layers_into_a_grid_instead_of_one_tall_column() {
+        // Nine independent roots used to stack in a single 9-node column.
+        let ids: Vec<i64> = (1..=9).collect();
+        let layout = layout_dependency_graph(&ids, &[]);
+        assert_eq!(layout.layer_count, 3);
+        assert_eq!(layout.max_rows, 3);
+        let mut per_column: HashMap<usize, Vec<f32>> = HashMap::new();
+        for placement in &layout.placements {
+            per_column
+                .entry(placement.layer)
+                .or_default()
+                .push(placement.y_slot);
+        }
+        assert_eq!(per_column.len(), 3);
+        for column in 0..3 {
+            let slots = per_column.get(&column).unwrap();
+            assert_eq!(slots.len(), 3);
+            // Distinct, evenly spaced rows inside each column.
+            assert!(slots.windows(2).all(|pair| pair[1] - pair[0] == 1.0));
+        }
+        // Every task has exactly one position.
+        assert_eq!(layout.placements.len(), 9);
+
+        // A layered graph keeps every drawn column of a layer to the right of
+        // the previous layer, so edges still flow left to right.
+        let ids = vec![1, 2, 3, 4, 5];
+        let deps = vec![edge(4, 1), edge(5, 1)];
+        let layout = layout_dependency_graph(&ids, &deps);
+        let layer_of = |id: i64| {
+            layout
+                .placements
+                .iter()
+                .find(|p| p.todo_id == id)
+                .unwrap()
+                .layer
+        };
+        assert!(layer_of(1) < layer_of(4));
+        assert!(layer_of(1) < layer_of(5));
+        // Tasks with no prerequisites remain in the first column.
+        assert_eq!(layer_of(1), layer_of(2));
+        assert_eq!(layer_of(2), layer_of(3));
     }
     #[test]
     fn project_scope_keeps_only_internal_tasks_and_edges() {

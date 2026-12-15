@@ -1,4 +1,5 @@
 use dioxus::prelude::*;
+use super_todo_core::{date_part, PICKER_DEFAULT_TIME};
 
 use crate::components::icons::Icon;
 use crate::date;
@@ -33,6 +34,14 @@ pub fn DateField(
     let mut open = use_signal(|| false);
     let mut view_year = use_signal(|| initial_year);
     let mut view_month = use_signal(|| initial_month);
+    // The picker edits a calendar day and a minute-precise time separately,
+    // then combines them into the `YYYY-MM-DDTHH:MM` value the model expects.
+    let mut selected_date = use_signal(|| date_part(&initial_source).to_string());
+    let mut selected_time = use_signal(|| {
+        date::time_of(&initial_source)
+            .unwrap_or(PICKER_DEFAULT_TIME)
+            .to_string()
+    });
 
     let (main, hint) = if is_empty {
         if compact {
@@ -64,8 +73,9 @@ pub fn DateField(
     let current_month = view_month();
     let cells = date::month_calendar_days(current_year, current_month);
     let today_for_button = today.clone();
-    let value_for_cells = value.clone();
+    let value_for_cells = selected_date();
     let today_for_cells = today.clone();
+    let selected_time_value = selected_time();
 
     rsx! {
         div {
@@ -75,12 +85,12 @@ pub fn DateField(
             aria_label: "选择{label}",
             onclick: {
                 let source = open_source.clone();
-                move |_| open_date_picker(&source, open, view_year, view_month)
+                move |_| open_date_picker(&source, open, view_year, view_month, selected_date, selected_time)
             },
             onkeydown: move |event| {
                 if event.key() == Key::Enter {
                     event.prevent_default();
-                    open_date_picker(&open_source, open, view_year, view_month);
+                    open_date_picker(&open_source, open, view_year, view_month, selected_date, selected_time);
                 }
             },
             span { class: "date-field-icon", aria_hidden: "true",
@@ -109,7 +119,7 @@ pub fn DateField(
             input {
                 id: "{id}",
                 class: "date-field-native date-input",
-                r#type: "date",
+                r#type: "datetime-local",
                 tabindex: "-1",
                 aria_hidden: "true",
                 value: "{value}",
@@ -189,7 +199,9 @@ pub fn DateField(
                                         class: "{class}",
                                         aria_label: "{label}",
                                         onclick: move |_| {
-                                            on_change.call(iso_for_click.clone());
+                                            let time = selected_time();
+                                            selected_date.set(iso_for_click.clone());
+                                            on_change.call(combine(&iso_for_click, &time));
                                             open.set(false);
                                         },
                                         "{day}"
@@ -197,6 +209,27 @@ pub fn DateField(
                                 }
                             }
                         }
+                    }
+
+                    div { class: "date-picker-time-row",
+                        label { class: "date-picker-time-label", r#for: "{id}-time", "时间" }
+                        input {
+                            id: "{id}-time",
+                            class: "date-picker-time-input",
+                            r#type: "time",
+                            value: "{selected_time_value}",
+                            oninput: move |event| {
+                                let time = event.value();
+                                if !time.is_empty() {
+                                    selected_time.set(time.clone());
+                                    let day = selected_date();
+                                    if !day.is_empty() {
+                                        on_change.call(combine(&day, &time));
+                                    }
+                                }
+                            },
+                        }
+                        span { class: "date-picker-time-hint", "可精确到分钟" }
                     }
 
                     div { class: "date-picker-foot",
@@ -216,7 +249,10 @@ pub fn DateField(
                                 r#type: "button",
                                 class: "date-picker-link primary",
                                 onclick: move |_| {
-                                    on_change.call(today_for_button.clone());
+                                    let day = date_part(&today_for_button).to_string();
+                                    let time = selected_time();
+                                    selected_date.set(day.clone());
+                                    on_change.call(combine(&day, &time));
                                     open.set(false);
                                 },
                                 "今天"
@@ -240,11 +276,29 @@ fn open_date_picker(
     mut open: Signal<bool>,
     mut view_year: Signal<i64>,
     mut view_month: Signal<i64>,
+    mut selected_date: Signal<String>,
+    mut selected_time: Signal<String>,
 ) {
     let (year, month) = date::parse_iso_date(source)
         .map(|(year, month, _)| (year, month))
         .unwrap_or((2026, 1));
     view_year.set(year);
     view_month.set(month);
+    selected_date.set(date_part(source).to_string());
+    selected_time.set(
+        date::time_of(source)
+            .unwrap_or(PICKER_DEFAULT_TIME)
+            .to_string(),
+    );
     open.set(true);
+}
+
+/// Joins the calendar day and minute-precise time into the canonical stored
+/// value. An empty day always means "no date", regardless of the time field.
+fn combine(day: &str, time: &str) -> String {
+    if day.is_empty() {
+        String::new()
+    } else {
+        format!("{day}T{time}")
+    }
 }

@@ -88,10 +88,12 @@ pub struct Todo {
     pub notes: String,
     pub completed: bool,
     pub priority: Priority,
-    /// Local calendar day in `YYYY-MM-DD` form. Lexicographic order is
-    /// chronological order, which keeps date filtering cheap and testable.
+    /// Local date/time in `YYYY-MM-DDTHH:MM` form (minute precision).
+    /// Lexicographic order is chronological order, which keeps date filtering
+    /// cheap and testable. Legacy `YYYY-MM-DD` values are normalized on read.
     pub due_date: Option<String>,
-    /// Calendar day after which an unfinished task is considered at risk.
+    /// Local date/time after which an unfinished task is considered at risk.
+    /// Uses the same `YYYY-MM-DDTHH:MM` form as `due_date`.
     #[serde(default)]
     pub risk_date: Option<String>,
     pub list_id: i64,
@@ -223,17 +225,26 @@ pub fn clean_todo_fields(
     })
 }
 
-/// Accepts `None`, an empty string, or a real calendar day in `YYYY-MM-DD`.
+/// Accepts `None`, an empty string, `YYYY-MM-DD` (legacy) or a local date/time
+/// in `YYYY-MM-DDTHH:MM`. Legacy date-only values keep their calendar day and
+/// adopt `00:00` as the time; this avoids a burst of retroactive notifications
+/// on upgrade and keeps timestamps at midnight out of compact date labels.
 pub fn validate_due_date(raw: Option<&str>) -> Result<Option<String>, String> {
-    validate_optional_date(raw, "截止日期")
+    validate_optional_datetime(raw, "截止日期")
 }
 
-/// Risk threshold dates use the same calendar format as due dates.
+/// Risk threshold date/times use the same format as due date/times.
 pub fn validate_risk_date(raw: Option<&str>) -> Result<Option<String>, String> {
-    validate_optional_date(raw, "风险阈值日期")
+    validate_optional_datetime(raw, "风险阈值日期")
 }
 
-fn validate_optional_date(raw: Option<&str>, label: &str) -> Result<Option<String>, String> {
+/// Time used when normalizing a legacy date-only value.
+pub const LEGACY_MIGRATED_TIME: &str = "00:00";
+
+/// Default time offered by the date/time picker when creating a new value.
+pub const PICKER_DEFAULT_TIME: &str = "09:00";
+
+fn validate_optional_datetime(raw: Option<&str>, label: &str) -> Result<Option<String>, String> {
     let Some(raw) = raw else {
         return Ok(None);
     };
@@ -241,15 +252,90 @@ fn validate_optional_date(raw: Option<&str>, label: &str) -> Result<Option<Strin
     if value.is_empty() {
         return Ok(None);
     }
-    if !is_valid_date(value) {
-        return Err(format!("{label}格式应为 YYYY-MM-DD"));
-    }
-    Ok(Some(value.to_string()))
+    normalize_datetime_value(value)
+        .map(Some)
+        .ok_or_else(|| format!("{label}格式应为 YYYY-MM-DDTHH:MM"))
 }
 
-/// An unfinished task is at risk once its threshold date is strictly in the past.
+/// Normalizes a stored value into the canonical `YYYY-MM-DDTHH:MM` form.
+/// `None`/empty input maps to `None`; malformed input is an error.
+pub fn normalize_datetime(raw: Option<&str>) -> Result<Option<String>, String> {
+    validate_optional_datetime(raw, "日期时间")
+}
+
+/// Like [`normalize_datetime`], but returns `None` for empty *and* malformed
+/// input. Handy for defensive reads from older databases where a bad value
+/// should not abort loading the whole snapshot.
+pub fn normalize_datetime_value(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if is_valid_datetime(value) {
+        // `datetime-local` inputs occasionally use a space separator.
+        if value.as_bytes().get(10) == Some(&b' ') {
+            let mut canonical = value.to_string();
+            canonical.replace_range(10..11, "T");
+            return Some(canonical);
+        }
+        return Some(value.to_string());
+    }
+    if is_valid_date(value) {
+        return Some(format!("{value}T{LEGACY_MIGRATED_TIME}"));
+    }
+    None
+}
+
+/// The `YYYY-MM-DD` calendar part of a (possibly time-bearing) value.
+pub fn date_part(value: &str) -> &str {
+    value.get(..10).unwrap_or(value)
+}
+
+/// The `HH:MM` part of a value, if present.
+pub fn time_part(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 16 && matches!(bytes.get(10), Some(b'T' | b' ')) {
+        value.get(11..16)
+    } else {
+        None
+    }
+}
+
+/// An unfinished task is at risk once its threshold *calendar day* is strictly
+/// in the past. Time-of-day does not change the risk badge, matching the
+/// day-based semantics of the "today"/"upcoming" views.
 pub fn is_at_risk(todo: &Todo, today: &str) -> bool {
-    !todo.completed && todo.risk_date.as_deref().is_some_and(|risk| risk < today)
+    !todo.completed
+        && todo
+            .risk_date
+            .as_deref()
+            .is_some_and(|risk| date_part(risk) < date_part(today))
+}
+
+/// Validates a canonical or legacy-space-separated local date/time.
+pub fn is_valid_datetime(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 16
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b' ')
+        || bytes[13] != b':'
+    {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(i, b)| matches!(i, 4 | 7 | 10 | 13) || b.is_ascii_digit())
+    {
+        return false;
+    }
+    if !is_valid_date(&value[..10]) {
+        return false;
+    }
+    let hour: u32 = value[11..13].parse().unwrap_or(24);
+    let minute: u32 = value[14..16].parse().unwrap_or(60);
+    hour <= 23 && minute <= 59
 }
 
 pub fn is_valid_date(value: &str) -> bool {
@@ -354,10 +440,18 @@ impl View {
             View::All => !todo.completed,
             // "今天" intentionally includes overdue work so nothing slips through.
             View::Today => {
-                !todo.completed && todo.due_date.as_deref().is_some_and(|due| due <= today)
+                !todo.completed
+                    && todo
+                        .due_date
+                        .as_deref()
+                        .is_some_and(|due| date_part(due) <= date_part(today))
             }
             View::Upcoming => {
-                !todo.completed && todo.due_date.as_deref().is_some_and(|due| due > today)
+                !todo.completed
+                    && todo
+                        .due_date
+                        .as_deref()
+                        .is_some_and(|due| date_part(due) > date_part(today))
             }
             View::Completed => todo.completed,
             View::Graph => true,
@@ -407,7 +501,7 @@ pub fn view_counts(todos: &[Todo], today: &str) -> ViewCounts {
         }
         counts.all += 1;
         match todo.due_date.as_deref() {
-            Some(due) if due <= today => counts.today += 1,
+            Some(due) if date_part(due) <= date_part(today) => counts.today += 1,
             Some(_) => counts.upcoming += 1,
             None => {}
         }
@@ -478,8 +572,8 @@ mod tests {
         .expect("valid task");
         assert_eq!(cleaned.title, "写周报");
         assert_eq!(cleaned.notes, "先整理数据");
-        assert_eq!(cleaned.due_date.as_deref(), Some("2026-12-16"));
-        assert_eq!(cleaned.risk_date.as_deref(), Some("2026-12-14"));
+        assert_eq!(cleaned.due_date.as_deref(), Some("2026-12-16T00:00"));
+        assert_eq!(cleaned.risk_date.as_deref(), Some("2026-12-14T00:00"));
 
         let undated = clean_todo_fields("任务", "", Some("  "), Some(" ")).unwrap();
         assert_eq!(undated.due_date, None);
@@ -491,6 +585,44 @@ mod tests {
         assert!(clean_todo_fields(&"字".repeat(TITLE_MAX_CHARS + 1), "", None, None).is_err());
         assert!(clean_todo_fields("任务", &"字".repeat(NOTES_MAX_CHARS + 1), None, None).is_err());
         assert!(clean_todo_fields("任务", "", Some("2026-02-30"), None).is_err());
+    }
+
+    #[test]
+    fn validates_and_normalizes_minute_precision_datetimes() {
+        assert!(is_valid_datetime("2026-12-15T09:30"));
+        assert!(is_valid_datetime("2026-12-15 09:30"));
+        assert!(is_valid_datetime("2028-02-29T23:59"));
+        assert!(!is_valid_datetime("2027-02-29T09:00"));
+        assert!(!is_valid_datetime("2026-12-15T24:00"));
+        assert!(!is_valid_datetime("2026-12-15T09:60"));
+        assert!(!is_valid_datetime("2026-12-15T9:30"));
+        assert!(!is_valid_datetime("2026-12-15T09:30:00"));
+        assert!(!is_valid_datetime("not-a-date"));
+
+        // Legacy date-only values migrate deterministically to midnight.
+        assert_eq!(
+            normalize_datetime(Some(" 2026-12-15 ")).unwrap().as_deref(),
+            Some("2026-12-15T00:00")
+        );
+        assert_eq!(
+            normalize_datetime(Some("2026-12-15T14:35")).unwrap().as_deref(),
+            Some("2026-12-15T14:35")
+        );
+        assert_eq!(
+            normalize_datetime(Some("2026-12-15 14:35")).unwrap().as_deref(),
+            Some("2026-12-15T14:35")
+        );
+        assert_eq!(normalize_datetime(Some("   ")).unwrap(), None);
+        assert_eq!(normalize_datetime(None).unwrap(), None);
+        assert!(normalize_datetime(Some("2026-02-30T09:00")).is_err());
+
+        assert_eq!(date_part("2026-12-15T14:35"), "2026-12-15");
+        assert_eq!(date_part("2026-12-15"), "2026-12-15");
+        assert_eq!(time_part("2026-12-15T14:35"), Some("14:35"));
+        assert_eq!(time_part("2026-12-15"), None);
+
+        // A malformed stored value is dropped defensively rather than panicking.
+        assert_eq!(normalize_datetime_value("garbage"), None);
     }
 
     #[test]
@@ -565,6 +697,29 @@ mod tests {
             .map(|t| t.id)
             .collect();
         assert_eq!(list_ids, vec![3, 4]);
+    }
+
+    #[test]
+    fn day_based_views_ignore_the_time_of_day() {
+        let due_today_at_night =
+            todo(1, "今晚", Priority::Medium, Some("2026-12-15T22:30"), INBOX_LIST_ID);
+        let due_tomorrow_morning =
+            todo(2, "明早", Priority::Medium, Some("2026-12-16T08:00"), INBOX_LIST_ID);
+        let todos = vec![due_today_at_night, due_tomorrow_morning];
+        let today = "2026-12-15";
+
+        let today_ids: Vec<i64> = filter_todos(&todos, &View::Today, "", today)
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(today_ids, vec![1]);
+        let upcoming_ids: Vec<i64> = filter_todos(&todos, &View::Upcoming, "", today)
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(upcoming_ids, vec![2]);
+        assert_eq!(view_counts(&todos, today).today, 1);
+        assert_eq!(view_counts(&todos, today).upcoming, 1);
     }
 
     #[test]

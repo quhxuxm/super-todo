@@ -1956,7 +1956,57 @@ button:focus-visible {
 }
 
 .edit-modal {
-    width: min(720px, 100%);
+    width: min(820px, 100%);
+}
+
+.project-field {
+    position: relative;
+}
+
+.project-field .select-input.project-field-trigger {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    padding: 0 10px 0 12px;
+    background-image: none;
+    text-align: left;
+}
+
+.project-field-trigger .progress-option-dot,
+.project-field-chevron {
+    flex: none;
+}
+
+.project-field-chevron {
+    display: inline-flex;
+    margin-left: auto;
+    color: var(--t-muted, var(--muted));
+}
+
+.project-field-trigger[aria-expanded="true"] .project-field-chevron {
+    transform: rotate(180deg);
+}
+
+.project-field .progress-menu {
+    top: calc(100% + 6px);
+    bottom: auto;
+    z-index: 5;
+    background: var(--t-surface, var(--card));
+    border-color: var(--t-border-strong, var(--line-strong));
+    box-shadow: var(--t-shadow, 0 12px 30px rgba(57, 45, 32, 0.18));
+}
+
+.project-field .progress-option {
+    color: var(--t-text-soft, var(--ink-soft));
+}
+
+.project-field .progress-option:is(:hover, :focus-visible) {
+    background: var(--t-surface-3, var(--paper));
+}
+
+.project-field .progress-option-check {
+    color: var(--t-accent-hover, var(--coral-deep));
 }
 
 .field-grid .select-input {
@@ -2976,7 +3026,8 @@ button:focus-visible {
 .graph-scroll {
     position: relative;
     height: clamp(540px, calc(100dvh - 250px), 1200px);
-    overflow: hidden;
+    overflow: auto;
+    overflow-anchor: none;
     border-radius: 20px;
     border: 1px solid #e7ded2;
     background:
@@ -2986,16 +3037,31 @@ button:focus-visible {
         #fbf8f3;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 12px 30px rgba(57, 45, 32, 0.05);
     cursor: grab;
-    touch-action: none;
+    touch-action: pan-x pan-y;
     overscroll-behavior: contain;
-    scrollbar-width: none;
-    -ms-overflow-style: none;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(96, 78, 58, 0.28) transparent;
 }
 
 .graph-scroll::-webkit-scrollbar {
-    display: none;
-    width: 0;
-    height: 0;
+    width: 10px;
+    height: 10px;
+}
+
+.graph-scroll::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.graph-scroll::-webkit-scrollbar-thumb {
+    border: 3px solid transparent;
+    border-radius: 999px;
+    background: rgba(96, 78, 58, 0.24);
+    background-clip: padding-box;
+}
+
+.graph-scroll::-webkit-scrollbar-thumb:hover {
+    background: rgba(96, 78, 58, 0.36);
+    background-clip: padding-box;
 }
 
 .graph-scroll.panning {
@@ -3006,6 +3072,7 @@ button:focus-visible {
     position: relative;
     min-width: 100%;
     min-height: 100%;
+    overflow: clip;
 }
 
 .graph-board {
@@ -3121,9 +3188,19 @@ button:focus-visible {
     text-align: left;
     box-shadow: 0 6px 16px rgba(57, 45, 32, 0.07);
     transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease, opacity 0.2s ease, filter 0.2s ease;
+    cursor: grab;
+    touch-action: none;
 }
 
-.graph-node:hover {
+.graph-node.dragging {
+    z-index: 3;
+    transform: none;
+    cursor: grabbing;
+    box-shadow: 0 16px 32px rgba(57, 45, 32, 0.18);
+    transition: none;
+}
+
+.graph-node:hover:not(.dragging) {
     z-index: 2;
     transform: translateY(-2px);
     border-color: #d4c6b5;
@@ -5072,6 +5149,22 @@ button:focus-visible {
     color: #2f2a23;
 }
 
+.date-field-card:not(.compact) .date-field-value {
+    line-height: 1.15;
+    font-size: 15.5px;
+}
+
+.date-field.date-field-card:not(.compact) {
+    gap: 8px;
+    padding-inline: 10px;
+}
+
+.date-field-card:not(.compact) .date-field-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+}
+
 .date-field.is-empty .date-field-value {
     color: #6f6557;
     font-weight: 600;
@@ -5204,10 +5297,6 @@ button:focus-visible {
         width: 40px;
         height: 40px;
         border-radius: 12px;
-    }
-
-    .date-field-card:not(.compact) .date-field-value {
-        font-size: 18px;
     }
 
     .date-field-card:not(.compact) .date-field-hint {
@@ -5407,6 +5496,47 @@ button:focus-visible {
     background: linear-gradient(180deg, #e96d43, #d8552e);
     border-color: transparent;
     color: #fff9f0;
+}
+
+.date-picker-time-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    margin-top: 12px;
+}
+
+.date-picker-time-label {
+    flex: none;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #7f7466;
+}
+
+.date-picker-time-input {
+    flex: none;
+    width: 108px;
+    height: 34px;
+    padding: 0 8px;
+    border: 1px solid #ebe2d6;
+    border-radius: 10px;
+    background: #f8f3eb;
+    color: #4d453c;
+    font: inherit;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+
+.date-picker-time-input:focus {
+    outline: none;
+    background: #fffdf9;
+    border-color: rgba(232, 102, 61, 0.55);
+    box-shadow: 0 0 0 3px var(--coral-soft);
+}
+
+.date-picker-time-hint {
+    font-size: 11.5px;
+    color: #9a8f81;
 }
 
 .date-picker-foot {
@@ -6335,11 +6465,16 @@ button:focus-visible {
 
 :root[data-theme]:not([data-theme="paper"]) .dep-search {
     background: var(--t-input);
-    border-color: var(--t-border);
+    border: 1px solid var(--t-border);
+    border-radius: 9px;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
 }
 
 :root[data-theme]:not([data-theme="paper"]) .dep-search:focus-within {
-    box-shadow: inset 0 0 0 1px var(--t-accent);
+    background: var(--t-surface);
+    border-color: var(--t-accent);
+    box-shadow: 0 0 0 4px var(--t-accent-ring);
+    color: var(--t-accent-hover);
 }
 
 :root[data-theme]:not([data-theme="paper"]) .dep-search input::placeholder,
@@ -6360,6 +6495,11 @@ button:focus-visible {
 
 :root[data-theme]:not([data-theme="paper"]) :is(.dep-chip-state, .dep-cand-state) {
     border-color: var(--t-muted);
+}
+
+/* Candidate checkboxes (incl. disabled / cycle rows) must stay legible in dark themes. */
+:root[data-theme]:not([data-theme="paper"]) .dep-cand-state {
+    border-color: var(--t-text-soft);
 }
 
 :root[data-theme]:not([data-theme="paper"]) :is(.dep-chip.done .dep-chip-state, .dep-cand-state.done) {
@@ -6405,13 +6545,14 @@ button:focus-visible {
 }
 
 :root[data-theme]:not([data-theme="paper"]) :is(.dep-candidate:disabled, .dep-create:disabled .dep-create-title) {
-    color: var(--t-muted);
+    color: var(--t-text-soft);
     opacity: 1;
 }
 
 :root[data-theme]:not([data-theme="paper"]) .dep-cand-reason {
     background: var(--t-warning-soft);
     color: var(--t-warning);
+    font-weight: 600;
 }
 
 :root[data-theme]:not([data-theme="paper"]) .date-field.date-field-card {
@@ -6568,6 +6709,11 @@ button:focus-visible {
         radial-gradient(var(--t-dot) 0.8px, transparent 0.9px) 0 0 / 20px 20px,
         var(--t-surface-2);
     box-shadow: var(--t-shadow);
+    scrollbar-color: var(--t-border-strong) transparent;
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-scroll::-webkit-scrollbar-thumb {
+    background-color: var(--t-border-strong);
 }
 
 :root[data-theme]:not([data-theme="paper"]) .graph-node {

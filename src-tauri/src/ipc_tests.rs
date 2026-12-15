@@ -123,6 +123,7 @@ fn tauri_ipc_smoke_test() {
         sync: Mutex::new(sync),
         sync_gate: tokio::sync::Mutex::new(()),
         data_dir: setup_dir,
+        app_handle: None,
     });
 
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())

@@ -1,6 +1,9 @@
-//! Calendar helpers. Due dates travel as `YYYY-MM-DD` strings, so we convert
-//! to a day number for arithmetic and read "today" from the browser's local
-//! clock (which follows the user's system timezone).
+//! Calendar helpers. Due/risk dates travel as `YYYY-MM-DDTHH:MM` local strings
+//! (legacy `YYYY-MM-DD` is normalized on read), so we parse just the calendar
+//! part for arithmetic and read "today" from the browser's local clock (which
+//! follows the user's system timezone).
+
+use super_todo_core::date_part;
 
 const WEEKDAYS: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
@@ -47,11 +50,11 @@ pub fn upcoming_group_label(due: &str, today: &str) -> String {
     let weekday = weekday_cn(due);
     let same_year = parse_iso(today).map(|t| t.0) == Some(year);
     match delta {
-        1 => format!("明天 · {month}月{day}日"),
-        2 => format!("后天 · {month}月{day}日"),
-        3..=6 => format!("{weekday} · {month}月{day}日"),
-        _ if same_year => format!("{weekday} · {month}月{day}日"),
-        _ => format!("{year}年{month}月{day}日 · {weekday}"),
+        1 => with_time(format!("明天 · {month}月{day}日"), due),
+        2 => with_time(format!("后天 · {month}月{day}日"), due),
+        3..=6 => with_time(format!("{weekday} · {month}月{day}日"), due),
+        _ if same_year => with_time(format!("{weekday} · {month}月{day}日"), due),
+        _ => with_time(format!("{year}年{month}月{day}日 · {weekday}"), due),
     }
 }
 
@@ -69,19 +72,20 @@ pub fn due_pill(due: &str, today: &str, completed: bool) -> (String, &'static st
         } else {
             format!("{year}年{month}月{day}日")
         };
-        return (text, "normal");
+        return (with_time(text, due), "normal");
     }
 
     match diff_days(due, today) {
-        0 => ("今天".to_string(), "today"),
-        delta if delta < 0 => (format!("逾期 {} 天", -delta), "overdue"),
-        1 => ("明天".to_string(), "normal"),
-        2 => ("后天".to_string(), "normal"),
-        delta if (3..=6).contains(&delta) => {
-            (format!("{} · {month}月{day}日", weekday_cn(due)), "normal")
-        }
-        _ if same_year => (format!("{month}月{day}日"), "normal"),
-        _ => (format!("{year}年{month}月{day}日"), "normal"),
+        0 => (with_time("今天".to_string(), due), "today"),
+        delta if delta < 0 => (with_time(format!("逾期 {} 天", -delta), due), "overdue"),
+        1 => (with_time("明天".to_string(), due), "normal"),
+        2 => (with_time("后天".to_string(), due), "normal"),
+        delta if (3..=6).contains(&delta) => (
+            with_time(format!("{} · {month}月{day}日", weekday_cn(due)), due),
+            "normal",
+        ),
+        _ if same_year => (with_time(format!("{month}月{day}日"), due), "normal"),
+        _ => (with_time(format!("{year}年{month}月{day}日"), due), "normal"),
     }
 }
 
@@ -89,9 +93,9 @@ pub fn due_pill(due: &str, today: &str, completed: bool) -> (String, &'static st
 pub fn risk_pill(risk: &str, today: &str) -> String {
     let days = diff_days(today, risk);
     if days > 0 {
-        format!("风险 · 超期 {days} 天")
+        with_time(format!("风险 · 超期 {days} 天"), risk)
     } else {
-        "风险".to_string()
+        with_time("风险".to_string(), risk)
     }
 }
 
@@ -108,7 +112,7 @@ pub fn date_field_summary(iso: &str, today: &str) -> (String, String) {
         delta if delta < 0 => format!("已逾期 {} 天", -delta),
         _ => String::new(),
     };
-    let main = format!("{year}年{month}月{day}日");
+    let main = with_time(format!("{year}年{month}月{day}日"), iso);
     let hint = if relative.is_empty() {
         format!("{weekday} · 点击可修改")
     } else {
@@ -130,15 +134,15 @@ pub fn short_due_pill(due: &str, today: &str, completed: bool) -> (String, &'sta
         } else {
             format!("{year}年{month}月{day}日")
         };
-        return (text, "normal");
+        return (with_time(text, due), "normal");
     }
     match diff_days(due, today) {
-        0 => ("今天".to_string(), "today"),
-        delta if delta < 0 => (format!("逾期 {} 天", -delta), "overdue"),
-        1 => ("明天".to_string(), "normal"),
-        2 => ("后天".to_string(), "normal"),
-        _ if same_year => (format!("{month}月{day}日"), "normal"),
-        _ => (format!("{year}年{month}月{day}日"), "normal"),
+        0 => (with_time("今天".to_string(), due), "today"),
+        delta if delta < 0 => (with_time(format!("逾期 {} 天", -delta), due), "overdue"),
+        1 => (with_time("明天".to_string(), due), "normal"),
+        2 => (with_time("后天".to_string(), due), "normal"),
+        _ if same_year => (with_time(format!("{month}月{day}日"), due), "normal"),
+        _ => (with_time(format!("{year}年{month}月{day}日"), due), "normal"),
     }
 }
 
@@ -207,8 +211,34 @@ pub fn weekday_cn(iso: &str) -> &'static str {
     WEEKDAYS[index]
 }
 
+/// The `HH:MM` part of a datetime value, omitted for midnight (the default
+/// used when a legacy date-only value is migrated). Keeps compact labels quiet
+/// for whole-day deadlines while still showing an explicit time when set.
+pub fn time_of(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 16 || !matches!(bytes.get(10), Some(b'T' | b' ')) || bytes[13] != b':' {
+        return None;
+    }
+    let time = value.get(11..16)?;
+    if time == "00:00" {
+        None
+    } else {
+        Some(time)
+    }
+}
+
+/// Appends a non-midnight time to an already formatted date label.
+pub fn with_time(label: String, value: &str) -> String {
+    match time_of(value) {
+        Some(time) => format!("{label} {time}"),
+        None => label,
+    }
+}
+
 fn parse_iso(iso: &str) -> Option<(i64, i64, i64)> {
-    let mut parts = iso.split('-');
+    // Accept both `YYYY-MM-DD` and `YYYY-MM-DDTHH:MM` (or a space separator).
+    let day_part = date_part(iso);
+    let mut parts = day_part.split('-');
     let year = parts.next()?.parse().ok()?;
     let month = parts.next()?.parse().ok()?;
     let day = parts.next()?.parse().ok()?;

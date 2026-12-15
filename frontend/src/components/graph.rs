@@ -5,6 +5,7 @@ use dioxus::html::geometry::PixelsVector2D;
 use dioxus::html::input_data::MouseButton;
 use dioxus::html::{MountedData, ScrollBehavior};
 use dioxus::prelude::*;
+use dioxus::web::WebEventExt;
 use super_todo_core::{
     critical_path, dependency_ancestors, dependency_descendants, direct_dependencies,
     direct_dependents, is_at_risk, layout_dependency_graph, project_graph_scope, Todo,
@@ -13,6 +14,16 @@ use super_todo_core::{
 
 use crate::components::icons::Icon;
 use crate::{date, shorten};
+use wasm_bindgen::prelude::wasm_bindgen;
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = __superTodoGraphPositions)]
+    fn graph_positions(project_id: i64) -> String;
+
+    #[wasm_bindgen(js_name = __superTodoSetGraphPositions)]
+    fn save_graph_positions(project_id: i64, positions_json: &str);
+}
 
 const NODE_WIDTH: f32 = 208.0;
 const NODE_HEIGHT: f32 = 112.0;
@@ -20,11 +31,35 @@ const COLUMN_GAP: f32 = 86.0;
 const ROW_GAP: f32 = 26.0;
 const CANVAS_PAD: f32 = 24.0;
 
+#[derive(Clone, Copy)]
+struct NodeDrag {
+    id: i64,
+    pointer: (f32, f32),
+    position: (f32, f32),
+    view_origin: (f32, f32),
+}
+
+#[derive(Clone, Copy)]
+enum CanvasScroll {
+    Center,
+    Follow {
+        node: (f32, f32),
+        view_origin: (f32, f32),
+    },
+}
+
+fn reveal_axis(view_start: f32, view_size: f32, node_start: f32, node_size: f32) -> f32 {
+    let trailing = node_start + node_size - view_size;
+    view_start.clamp(node_start.min(trailing), node_start.max(trailing))
+}
+
 struct GraphNodeView {
     id: i64,
     title: String,
     class: String,
     style: String,
+    x: f32,
+    y: f32,
     completed: bool,
     blocked: bool,
     status: String,
@@ -50,7 +85,7 @@ struct GraphEdgeView {
 /// prerequisite to dependent. Only edges that stay inside the project are drawn;
 /// cross-project prerequisites are still counted in states and surfaced in the
 /// inspector. Hovering a node highlights its whole upstream/downstream chain;
-/// clicking opens the full task inspector.
+/// Double-clicking, tapping, or activating a node with the keyboard opens its inspector.
 #[component]
 pub fn GraphView(
     todos: Vec<Todo>,
@@ -72,6 +107,12 @@ pub fn GraphView(
     let mut pointer_active = use_signal(|| false);
     let mut zoom = use_signal(|| 1.0_f32);
     let mut critical_mode = use_signal(|| false);
+    // Node positions the user has dragged, persisted per project in the browser.
+    let mut manual_positions = use_signal(|| HashMap::<i64, (f32, f32)>::new());
+    let mut drag_state = use_signal(|| None::<NodeDrag>);
+    let mut canvas_scroll = use_signal(|| None::<CanvasScroll>);
+    let mut drag_moved = use_signal(|| false);
+    let mut tap_target = use_signal(|| None::<i64>);
 
     use_effect(move || {
         let _ = project_id;
@@ -79,7 +120,31 @@ pub fn GraphView(
         critical_mode.set(false);
         selected.set(None);
         hovered.set(None);
+        drag_state.set(None);
+        drag_moved.set(false);
+        tap_target.set(None);
+        let mut loaded = HashMap::new();
+        let raw = graph_positions(project_id);
+        if let Ok(stored) = serde_json::from_str::<HashMap<String, (f32, f32)>>(&raw) {
+            for (key, point) in stored {
+                if let Ok(id) = key.parse::<i64>() {
+                    loaded.insert(id, point);
+                }
+            }
+        }
+        manual_positions.set(loaded);
     });
+
+    // Persist the current dragged positions for this project. Captures only
+    // Copy handles, so it can be reused by every pointer handler.
+    let persist_positions = move || {
+        let map: HashMap<String, (f32, f32)> = manual_positions()
+            .iter()
+            .map(|(&id, &point)| (id.to_string(), point))
+            .collect();
+        let json = serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string());
+        save_graph_positions(project_id, &json);
+    };
 
     // Keep the project's tasks (still subject to the search box) and only the
     // edges whose two ends belong to this project.
@@ -171,23 +236,80 @@ pub fn GraphView(
             + (layout.max_rows - 1) as f32 * ROW_GAP
     };
     // Fill the viewport when the graph is smaller so the canvas uses the whole
-    // screen; keep the content centered inside it. Zooming scales a fixed
-    // coordinate layer, while the scroll container sees the scaled dimensions.
+    // screen; keep the automatic content centered inside it. Centering is based
+    // only on the auto layout, so dragging one node never shifts the others.
+    // Zooming scales a fixed coordinate layer, while the scroll container sees
+    // the scaled dimensions.
     let zoom_value = zoom();
     let (viewport_w, viewport_h) = viewport();
-    let canvas_w = content_w.max(viewport_w / zoom_value).max(1.0);
-    let canvas_h = content_h.max(viewport_h / zoom_value).max(1.0);
-    let offset_x = ((canvas_w - content_w) * 0.5).max(0.0);
-    let offset_y = ((canvas_h - content_h) * 0.5).max(0.0);
+    let base_w = (viewport_w / zoom_value).max(1.0);
+    let base_h = (viewport_h / zoom_value).max(1.0);
+    let offset_x = ((base_w - content_w) * 0.5).max(0.0);
+    let offset_y = ((base_h - content_h) * 0.5).max(0.0);
+    let mut positions: HashMap<i64, (f32, f32)> = layout
+        .placements
+        .iter()
+        .map(|placement| {
+            let x = offset_x + CANVAS_PAD + placement.layer as f32 * (NODE_WIDTH + COLUMN_GAP);
+            let y = offset_y + CANVAS_PAD + placement.y_slot * (NODE_HEIGHT + ROW_GAP);
+            (placement.todo_id, (x, y))
+        })
+        .collect();
+
+    for (id, &point) in manual_positions().iter() {
+        if let Some(position) = positions.get_mut(id) {
+            *position = point;
+        }
+    }
+    // Size the canvas from the visible nodes, including any manually moved
+    // nodes, while leaving the automatic nodes in their original positions.
+    let (mut left, mut top, mut right, mut bottom) = (0.0f32, 0.0f32, base_w, base_h);
+    for &(x, y) in positions.values() {
+        if x < 0.0 {
+            left = left.min(x - CANVAS_PAD);
+        }
+        if y < 0.0 {
+            top = top.min(y - CANVAS_PAD);
+        }
+        if x + NODE_WIDTH > base_w {
+            right = right.max(x + NODE_WIDTH + CANVAS_PAD);
+        }
+        if y + NODE_HEIGHT > base_h {
+            bottom = bottom.max(y + NODE_HEIGHT + CANVAS_PAD);
+        }
+    }
+
+    let canvas_w = right - left;
+    let canvas_h = bottom - top;
     let scaled_w = canvas_w * zoom_value;
     let scaled_h = canvas_h * zoom_value;
     let zoom_percent = format!("{:.0}%", zoom_value * 100.0);
+    use_effect(move || {
+        let Some(request) = canvas_scroll() else {
+            return;
+        };
+        let Some(element) = mounted().and_then(|data| data.try_as_web_event()) else {
+            return;
+        };
+        let width = element.client_width() as f32;
+        let height = element.client_height() as f32;
+        let (x, y) = match request {
+            CanvasScroll::Center => ((scaled_w - width) / 2.0, (scaled_h - height) / 2.0),
+            CanvasScroll::Follow { node, view_origin } => (
+                (reveal_axis(view_origin.0, width / zoom_value, node.0, NODE_WIDTH) - left)
+                    * zoom_value,
+                (reveal_axis(view_origin.1, height / zoom_value, node.1, NODE_HEIGHT) - top)
+                    * zoom_value,
+            ),
+        };
+        element.set_scroll_left(x.round() as i32);
+        element.set_scroll_top(y.round() as i32);
+        canvas_scroll.set(None);
+    });
 
-    let mut positions: HashMap<i64, (f32, f32)> = HashMap::new();
-    for placement in &layout.placements {
-        let x = offset_x + CANVAS_PAD + placement.layer as f32 * (NODE_WIDTH + COLUMN_GAP);
-        let y = offset_y + CANVAS_PAD + placement.y_slot * (NODE_HEIGHT + ROW_GAP);
-        positions.insert(placement.todo_id, (x, y));
+    for (x, y) in positions.values_mut() {
+        *x -= left;
+        *y -= top;
     }
 
     // ------------------------------------------------------------------ edges
@@ -334,6 +456,9 @@ pub fn GraphView(
             .copied()
             .unwrap_or((CANVAS_PAD, CANVAS_PAD));
 
+        if drag_moved() && drag_state().is_some_and(|drag| drag.id == todo.id) {
+            class.push_str(" dragging");
+        }
         node_views.push(GraphNodeView {
             id: todo.id,
             title: todo.title.clone(),
@@ -341,6 +466,8 @@ pub fn GraphView(
             style: format!(
                 "left: {x:.1}px; top: {y:.1}px; width: {NODE_WIDTH}px; height: {NODE_HEIGHT}px;"
             ),
+            x,
+            y,
             completed: todo.completed,
             blocked: blocked_count > 0 && !todo.completed,
             status,
@@ -602,7 +729,7 @@ pub fn GraphView(
                 span { class: "hint-icon", Icon { name: "graph", size: 20 } }
                 div {
                     p { "{project_name} · {scoped_todos.len()} 个任务 · {visible_deps.len()} 条依赖" }
-                    span { class: "hint-description", "悬停任务聚焦整条依赖链路，点击查看前置与后续详情。" }
+                    span { class: "hint-description", "悬停聚焦依赖链路，双击或轻点任务查看详情。" }
                 }
             }
         }
@@ -630,8 +757,22 @@ pub fn GraphView(
                     span { class: "legend-line critical" }
                     "关键路径"
                 }
-                span { class: "legend-hint", "拖拽平移 · 悬停聚焦链路 · 点击查看详情" }
+                span { class: "legend-hint", "拖拽任务调整位置 · 拖拽空白平移 · 悬停聚焦链路 · 双击查看详情" }
                 div { class: "graph-controls",
+                    button {
+                        class: "graph-control",
+                        r#type: "button",
+                        title: "重新排列任务",
+                        aria_label: "重新排列任务",
+                        disabled: positions.is_empty(),
+                        onclick: move |_| {
+                            manual_positions.set(HashMap::new());
+                            drag_state.set(None);
+                            save_graph_positions(project_id, "");
+                            canvas_scroll.set(Some(CanvasScroll::Center));
+                        },
+                        Icon { name: "restore", size: 14 }
+                    }
                     button {
                         class: "graph-control",
                         r#type: "button",
@@ -720,18 +861,24 @@ pub fn GraphView(
                 class: if panning() { "graph-scroll panning" } else { "graph-scroll" },
                 onmounted: move |event| {
                     let data = event.data();
-                    mounted.set(Some(data.clone()));
-                    spawn(async move {
-                        if let Ok(rect) = data.get_client_rect().await {
-                            viewport.set((rect.width() as f32, rect.height() as f32));
-                        }
-                    });
+                    if let Some(element) = data.try_as_web_event() {
+                        viewport.set((element.client_width() as f32, element.client_height() as f32));
+                    }
+                    mounted.set(Some(data));
+                },
+                onresize: move |event| {
+                    if let Ok(size) = event.data().get_content_box_size() {
+                        viewport.set((size.width as f32, size.height as f32));
+                    }
                 },
                 onpointerdown: move |event| {
                     if event.trigger_button() != Some(MouseButton::Primary) {
                         return;
                     }
                     event.prevent_default();
+                    drag_moved.set(false);
+                    tap_target.set(None);
+                    selected.set(None);
                     let start = event.client_coordinates();
                     panning.set(false);
                     pointer_active.set(true);
@@ -751,6 +898,30 @@ pub fn GraphView(
                     }
                 },
                 onpointermove: move |event| {
+                    if let Some(drag) = drag_state() {
+                        let Some(element) = mounted().and_then(|data| data.try_as_web_event()) else {
+                            return;
+                        };
+                        let view_origin = (
+                            left + element.scroll_left() as f32 / zoom_value,
+                            top + element.scroll_top() as f32 / zoom_value,
+                        );
+                        let point = event.client_coordinates();
+                        let dx = (point.x as f32 - drag.pointer.0) / zoom_value
+                            + view_origin.0 - drag.view_origin.0;
+                        let dy = (point.y as f32 - drag.pointer.1) / zoom_value
+                            + view_origin.1 - drag.view_origin.1;
+                        if !drag_moved() {
+                            if dx.abs() <= 0.5 && dy.abs() <= 0.5 {
+                                return;
+                            }
+                            drag_moved.set(true);
+                        }
+                        let node = (drag.position.0 + dx, drag.position.1 + dy);
+                        manual_positions.write().insert(drag.id, node);
+                        canvas_scroll.set(Some(CanvasScroll::Follow { node, view_origin }));
+                        return;
+                    }
                     let Some((start_x, start_y, origin_x, origin_y)) = drag_origin() else {
                         return;
                     };
@@ -771,17 +942,36 @@ pub fn GraphView(
                         });
                     }
                 },
-                onpointerup: move |_| {
+                onpointerup: move |event| {
+                    if let Some(drag) = drag_state() {
+                        drag_state.set(None);
+                        if drag_moved() {
+                            persist_positions();
+                        } else if matches!(event.pointer_type().as_str(), "touch" | "pen") {
+                            tap_target.set(Some(drag.id));
+                        }
+                        return;
+                    }
                     pointer_active.set(false);
                     panning.set(false);
                     drag_origin.set(None);
                 },
                 onpointercancel: move |_| {
+                    if drag_state().is_some() {
+                        drag_state.set(None);
+                        persist_positions();
+                        return;
+                    }
                     pointer_active.set(false);
                     panning.set(false);
                     drag_origin.set(None);
                 },
                 onpointerleave: move |_| {
+                    if drag_state().is_some() {
+                        drag_state.set(None);
+                        persist_positions();
+                        return;
+                    }
                     pointer_active.set(false);
                     panning.set(false);
                     drag_origin.set(None);
@@ -790,7 +980,6 @@ pub fn GraphView(
                 div {
                     class: "graph-canvas",
                     style: "width: {scaled_w}px; height: {scaled_h}px;",
-                    onclick: move |_| selected.set(None),
 
                     div {
                         class: "graph-zoom-layer",
@@ -827,19 +1016,54 @@ pub fn GraphView(
                     for node in node_views {
                         {
                             let node_id = node.id;
+                            let node_x = node.x;
+                            let node_y = node.y;
                             let aria = format!("查看依赖关系：{}", node.title);
                             rsx! {
                                 button {
                                     key: "graph-node-{node_id}",
+                                    r#type: "button",
                                     class: "{node.class}",
                                     style: "{node.style}",
                                     title: "{aria}",
-                                    onpointerdown: move |event| event.stop_propagation(),
+                                    onpointerdown: move |event| {
+                                        event.stop_propagation();
+                                        if event.trigger_button() != Some(MouseButton::Primary) {
+                                            return;
+                                        }
+                                        event.prevent_default();
+                                        drag_moved.set(false);
+                                        tap_target.set(None);
+                                        let point = event.client_coordinates();
+                                        if let Some(element) = mounted().and_then(|data| data.try_as_web_event()) {
+                                            drag_state.set(Some(NodeDrag {
+                                                id: node_id,
+                                                pointer: (point.x as f32, point.y as f32),
+                                                position: (node_x + left, node_y + top),
+                                                view_origin: (
+                                                    left + element.scroll_left() as f32 / zoom_value,
+                                                    top + element.scroll_top() as f32 / zoom_value,
+                                                ),
+                                            }));
+                                        }
+                                    },
                                     onmouseenter: move |_| hovered.set(Some(node_id)),
                                     onmouseleave: move |_| hovered.set(None),
                                     onclick: move |event| {
                                         event.stop_propagation();
-                                        selected.set(Some(node_id));
+                                        // Keyboard and assistive technology activate buttons
+                                        // with a click that has no pointer click count.
+                                        let from_keyboard = event.data().try_as_web_event().is_some_and(|event| event.detail() == 0);
+                                        if from_keyboard || tap_target() == Some(node_id) {
+                                            tap_target.set(None);
+                                            selected.set(Some(node_id));
+                                        }
+                                    },
+                                    ondoubleclick: move |event| {
+                                        event.stop_propagation();
+                                        if !drag_moved() {
+                                            selected.set(Some(node_id));
+                                        }
                                     },
                                     if node.at_risk {
                                         span {

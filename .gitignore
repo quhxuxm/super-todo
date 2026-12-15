@@ -37,3 +37,6 @@ crates/*/Cargo.lock
 
 # IDE workspace
 .openidea/
+/frontend/Cargo.lock
+/src-tauri/Cargo.lock
+/src-tauri/gen/android/

@@ -4,10 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use super_todo_core::{
-    clean_color, clean_list_name, clean_todo_fields, sort_todos, validate_dependency_ids,
-    would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput, Priority, RestoreTodoInput,
-    Todo, TodoDependency, TodoList, ToggleTodoResult, UpdateListInput, UpdateTodoInput,
-    INBOX_LIST_ID,
+    clean_color, clean_list_name, clean_todo_fields, normalize_datetime, sort_todos,
+    validate_dependency_ids, would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput,
+    Priority, RestoreTodoInput, Todo, TodoDependency, TodoList, ToggleTodoResult, UpdateListInput,
+    UpdateTodoInput, INBOX_LIST_ID,
 };
 
 const DEFAULT_LISTS: [(i64, &str, &str, i64); 3] = [
@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS sync_revision (
 );
 "#;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const TODO_COLUMNS: &str =
     "id, title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date";
@@ -117,6 +117,19 @@ impl Database {
                     "UPDATE todos SET risk_date = due_date
                      WHERE risk_date IS NULL AND due_date IS NOT NULL",
                     [],
+                )
+                .map_err(db_error)?;
+        }
+        if previous_version < 5 {
+            // Dates now carry minute precision. Legacy calendar-only values
+            // keep their day and adopt midnight, so the upgrade neither loses
+            // the day nor fires a burst of retroactive notifications.
+            self.conn
+                .execute_batch(
+                    "UPDATE todos SET due_date = due_date || 'T00:00'
+                     WHERE length(due_date) = 10;
+                     UPDATE todos SET risk_date = risk_date || 'T00:00'
+                     WHERE length(risk_date) = 10;",
                 )
                 .map_err(db_error)?;
         }
@@ -909,18 +922,28 @@ impl Database {
 
 fn row_to_todo(row: &Row<'_>) -> rusqlite::Result<Todo> {
     let priority: String = row.get(4)?;
+    let due_date: Option<String> = row.get(5)?;
+    let risk_date: Option<String> = row.get(10)?;
+    // Defensive normalization: a database restored from an older backup is
+    // migrated on open, but never trust a stored string to abort a snapshot.
+    let normalize = |value: Option<String>| {
+        normalize_datetime(value.as_deref())
+            .ok()
+            .flatten()
+            .or(value)
+    };
     Ok(Todo {
         id: row.get(0)?,
         title: row.get(1)?,
         notes: row.get(2)?,
         completed: row.get::<_, i64>(3)? != 0,
         priority: Priority::from_str(&priority).unwrap_or_default(),
-        due_date: row.get(5)?,
+        due_date: normalize(due_date),
         list_id: row.get(6)?,
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
         completed_at: row.get(9)?,
-        risk_date: row.get(10)?,
+        risk_date: normalize(risk_date),
     })
 }
 
@@ -1158,7 +1181,7 @@ mod tests {
         assert_eq!(created.title, "写周报");
         assert_eq!(created.notes, "汇总本周进展");
         assert_eq!(created.priority, Priority::High);
-        assert_eq!(created.due_date.as_deref(), Some("2026-12-16"));
+        assert_eq!(created.due_date.as_deref(), Some("2026-12-16T00:00"));
         assert!(!created.completed);
         assert_eq!(created.completed_at, None);
         let id = created.id;
@@ -1193,6 +1216,31 @@ mod tests {
 
         let snapshot = db.delete_todo(id).unwrap();
         assert!(snapshot.todos.is_empty());
+    }
+
+    #[test]
+    fn migrates_legacy_date_only_values_to_minute_precision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-dates.db");
+        {
+            let mut db = Database::open(&path).unwrap();
+            let id = db.create_todo(create_input("旧日期任务")).unwrap().todos[0].id;
+            db.conn
+                .execute(
+                    "UPDATE todos SET due_date = '2026-12-10', risk_date = '2026-12-08' \
+                     WHERE id = ?1",
+                    [id],
+                )
+                .unwrap();
+            db.conn
+                .pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+                .unwrap();
+        }
+
+        let db = Database::open(&path).unwrap();
+        let todo = &db.snapshot().unwrap().todos[0];
+        assert_eq!(todo.due_date.as_deref(), Some("2026-12-10T00:00"));
+        assert_eq!(todo.risk_date.as_deref(), Some("2026-12-08T00:00"));
     }
 
     #[test]
@@ -1424,7 +1472,7 @@ mod tests {
         assert_eq!(task.title, original.title);
         assert_eq!(task.notes, "附上截图");
         assert_eq!(task.priority, Priority::High);
-        assert_eq!(task.due_date.as_deref(), Some("2026-12-18"));
+        assert_eq!(task.due_date.as_deref(), Some("2026-12-18T00:00"));
         assert_eq!(task.list_id, 2);
         assert!(!task.completed);
 
