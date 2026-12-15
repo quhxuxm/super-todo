@@ -112,6 +112,15 @@ pub struct AppSnapshot {
     pub dependencies: Vec<TodoDependency>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToggleTodoResult {
+    #[serde(flatten)]
+    pub snapshot: AppSnapshot,
+    #[serde(default)]
+    pub reopened_dependents: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateTodoInput {

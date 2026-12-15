@@ -6,7 +6,8 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use super_todo_core::{
     clean_color, clean_list_name, clean_todo_fields, sort_todos, validate_dependency_ids,
     would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput, Priority, RestoreTodoInput,
-    Todo, TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, INBOX_LIST_ID,
+    Todo, TodoDependency, TodoList, ToggleTodoResult, UpdateListInput, UpdateTodoInput,
+    INBOX_LIST_ID,
 };
 
 const SCHEMA: &str = r#"
@@ -327,7 +328,7 @@ impl Database {
         self.snapshot()
     }
 
-    pub fn toggle_todo(&mut self, id: i64) -> Result<AppSnapshot, String> {
+    pub fn toggle_todo(&mut self, id: i64) -> Result<ToggleTodoResult, String> {
         let completed: Option<i64> = self
             .conn
             .query_row("SELECT completed FROM todos WHERE id = ?1", [id], |row| {
@@ -340,27 +341,23 @@ impl Database {
         };
 
         let now = now_ms();
-        if completed != 0 {
-            let blocking_dependents = self.query_titles(
-                "SELECT t.title
-                 FROM todo_dependencies d
-                 JOIN todos t ON t.id = d.todo_id
-                 WHERE d.depends_on_id = ?1 AND t.completed = 1
-                 ORDER BY t.id",
-                id,
-            )?;
-            if !blocking_dependents.is_empty() {
-                return Err(format!(
-                    "无法恢复为待办：已完成的任务「{}」依赖它，请先恢复那些任务",
-                    blocking_dependents.join("」「")
-                ));
-            }
-            self.conn
+        let reopened_dependents = if completed != 0 {
+            let reopened = self
+                .conn
                 .execute(
-                    "UPDATE todos SET completed = 0, completed_at = NULL, updated_at = ?1 WHERE id = ?2",
+                    "WITH RECURSIVE affected(id) AS (
+                         SELECT ?2
+                         UNION
+                         SELECT d.todo_id FROM todo_dependencies d
+                         JOIN affected a ON d.depends_on_id = a.id
+                     )
+                     UPDATE todos
+                     SET completed = 0, completed_at = NULL, updated_at = ?1
+                     WHERE completed != 0 AND id IN (SELECT id FROM affected)",
                     params![now, id],
                 )
                 .map_err(db_error)?;
+            reopened.saturating_sub(1)
         } else {
             let blockers = self.query_titles(
                 "SELECT t.title
@@ -379,8 +376,12 @@ impl Database {
                     params![now, id],
                 )
                 .map_err(db_error)?;
-        }
-        self.snapshot()
+            0
+        };
+        Ok(ToggleTodoResult {
+            snapshot: self.snapshot()?,
+            reopened_dependents,
+        })
     }
 
     pub fn delete_todo(&mut self, id: i64) -> Result<AppSnapshot, String> {
@@ -874,11 +875,11 @@ mod tests {
         assert_eq!(updated.list_id, 3);
         assert!(updated.updated_at >= updated.created_at);
 
-        let snapshot = db.toggle_todo(id).unwrap();
+        let snapshot = db.toggle_todo(id).unwrap().snapshot;
         assert!(snapshot.todos[0].completed);
         assert!(snapshot.todos[0].completed_at.is_some());
 
-        let snapshot = db.toggle_todo(id).unwrap();
+        let snapshot = db.toggle_todo(id).unwrap().snapshot;
         assert!(!snapshot.todos[0].completed);
         assert_eq!(snapshot.todos[0].completed_at, None);
 
@@ -1210,7 +1211,7 @@ mod tests {
         // Completing in dependency order unlocks the chain.
         db.toggle_todo(base).unwrap();
         db.toggle_todo(middle).unwrap();
-        let snapshot = db.toggle_todo(top).unwrap();
+        let snapshot = db.toggle_todo(top).unwrap().snapshot;
         assert!(
             snapshot
                 .todos
@@ -1233,25 +1234,24 @@ mod tests {
             sorted_pairs(vec![(top, middle), (middle, base)])
         );
 
-        // Reopening a prerequisite while a completed dependent still relies on
-        // it would break the invariant, so it is rejected.
-        let reopen = db.toggle_todo(middle).unwrap_err();
-        assert!(
-            reopen.contains("已完成的任务「发布版本」依赖它"),
-            "{reopen}"
-        );
-
-        // Reopening in reverse dependency order succeeds.
-        db.toggle_todo(top).unwrap();
-        let snapshot = db.toggle_todo(middle).unwrap();
-        assert!(
-            !snapshot
-                .todos
-                .iter()
-                .find(|t| t.id == middle)
-                .unwrap()
-                .completed
-        );
+        db.toggle_todo(extra).unwrap();
+        let pending = create_task(&mut db, "后续观察");
+        let before = set_dependencies(&mut db, pending, vec![top]).unwrap();
+        let result = db.toggle_todo(base).unwrap();
+        assert_eq!(result.reopened_dependents, 2);
+        let snapshot = result.snapshot;
+        assert_eq!(snapshot.dependencies, before.dependencies);
+        for id in [base, middle, top] {
+            let todo = snapshot.todos.iter().find(|t| t.id == id).unwrap();
+            assert!(!todo.completed);
+            assert_eq!(todo.completed_at, None);
+        }
+        for id in [extra, pending] {
+            let previous = before.todos.iter().find(|t| t.id == id).unwrap();
+            let current = snapshot.todos.iter().find(|t| t.id == id).unwrap();
+            assert_eq!(current, previous);
+        }
+        assert!(db.toggle_todo(top).unwrap_err().contains("完成测试"));
     }
 
     #[test]

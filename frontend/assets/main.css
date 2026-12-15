@@ -5987,6 +5987,101 @@ button:focus-visible {
     border-top-color: var(--t-border);
 }
 
+:root[data-theme]:not([data-theme="paper"]) :is(.field-hint, .field-note, .field-note .icon, .dependents-note, .dependents-note .icon) {
+    color: var(--t-muted);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .dep-selected {
+    background: var(--t-surface-2);
+    border-color: var(--t-border);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .dep-picker {
+    background: var(--t-surface);
+    border-color: var(--t-border);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .dep-search {
+    background: var(--t-input);
+    border-color: var(--t-border);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .dep-search:focus-within {
+    box-shadow: inset 0 0 0 1px var(--t-accent);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .dep-search input::placeholder,
+:root[data-theme]:not([data-theme="paper"]) :is(.dep-search, .dep-empty, .dep-cand-empty, .dep-chip-remove, .dep-cand-add, .dep-create-sub) {
+    color: var(--t-muted);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .dep-chip {
+    background: var(--t-surface);
+    border-color: var(--t-border-strong);
+    color: var(--t-text);
+    box-shadow: none;
+}
+
+:root[data-theme]:not([data-theme="paper"]) .dep-chip.done {
+    background: var(--t-success-soft);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(.dep-chip-state, .dep-cand-state) {
+    border-color: var(--t-muted);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(.dep-chip.done .dep-chip-state, .dep-cand-state.done) {
+    background: transparent;
+    border-color: var(--t-success);
+    color: var(--t-success);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .dep-chip-remove:hover {
+    color: var(--t-danger);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .dep-cand-list::-webkit-scrollbar-thumb {
+    background-color: var(--t-border-strong);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(.dep-candidate, .dep-create-title) {
+    color: var(--t-text);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .dep-candidate:hover:not(:disabled) {
+    background: var(--t-surface-2);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(.dep-create, .dep-create.dep-create-prompt) {
+    background: var(--t-surface-2);
+    border-color: var(--t-border-strong);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .dep-create:hover:not(:disabled) {
+    background: var(--t-accent-soft);
+    border-color: var(--t-accent);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .dep-create-action {
+    background: var(--t-accent-soft);
+    color: var(--t-accent-hover);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(.dep-create-prompt .dep-create-action, .dep-create:disabled .dep-create-icon, .dep-create:disabled .dep-create-action) {
+    background: var(--t-surface-3);
+    color: var(--t-muted);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(.dep-candidate:disabled, .dep-create:disabled .dep-create-title) {
+    color: var(--t-muted);
+    opacity: 1;
+}
+
+:root[data-theme]:not([data-theme="paper"]) .dep-cand-reason {
+    background: var(--t-warning-soft);
+    color: var(--t-warning);
+}
+
 :root[data-theme]:not([data-theme="paper"]) .date-field.date-field-card {
     background: var(--t-surface-2);
     border-color: var(--t-border);

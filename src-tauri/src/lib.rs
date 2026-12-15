@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super_todo_core::{
     AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncResult,
-    GithubSyncSettingsInput, RestoreTodoInput, UpdateListInput, UpdateTodoInput,
+    GithubSyncSettingsInput, RestoreTodoInput, ToggleTodoResult, UpdateListInput, UpdateTodoInput,
 };
 use tauri::{Manager, State};
 
@@ -102,7 +102,7 @@ fn update_todo(state: State<'_, AppState>, input: UpdateTodoInput) -> Result<App
 }
 
 #[tauri::command]
-fn toggle_todo(state: State<'_, AppState>, id: i64) -> Result<AppSnapshot, String> {
+fn toggle_todo(state: State<'_, AppState>, id: i64) -> Result<ToggleTodoResult, String> {
     with_db(&state, |db| db.toggle_todo(id))
 }
 

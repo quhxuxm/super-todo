@@ -4,7 +4,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use super_todo_core::{
     AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncResult,
-    GithubSyncSettingsInput, RestoreTodoInput, UpdateListInput, UpdateTodoInput,
+    GithubSyncSettingsInput, RestoreTodoInput, ToggleTodoResult, UpdateListInput, UpdateTodoInput,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -68,7 +68,7 @@ pub async fn update_todo(input: UpdateTodoInput) -> Result<AppSnapshot, String> 
     call("update_todo", json!({ "input": input })).await
 }
 
-pub async fn toggle_todo(id: i64) -> Result<AppSnapshot, String> {
+pub async fn toggle_todo(id: i64) -> Result<ToggleTodoResult, String> {
     call("toggle_todo", json!({ "id": id })).await
 }
 

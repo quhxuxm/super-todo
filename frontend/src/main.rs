@@ -310,26 +310,27 @@ fn App() -> Element {
     };
 
     let toggle_todo = move |id: i64| {
-        let info = {
-            let current = snapshot.peek();
-            current.as_ref().and_then(|data| {
-                data.todos
-                    .iter()
-                    .find(|todo| todo.id == id)
-                    .map(|todo| (todo.title.clone(), todo.completed))
-            })
-        };
         spawn(async move {
             match api::toggle_todo(id).await {
-                Ok(data) => {
-                    snapshot.set(Some(data));
-                    if let Some((title, was_completed)) = info {
-                        let title = shorten(&title, 16);
-                        if was_completed {
-                            toast_now(toast, format!("已恢复为待办：{title}"), ToastTone::Info);
+                Ok(result) => {
+                    let data = result.snapshot;
+                    let reopened = result.reopened_dependents;
+                    let notice = data.todos.iter().find(|todo| todo.id == id).map(|todo| {
+                        let title = shorten(&todo.title, 16);
+                        if todo.completed {
+                            (format!("已完成：{title}"), ToastTone::Success)
                         } else {
-                            toast_now(toast, format!("已完成：{title}"), ToastTone::Success);
+                            let message = if reopened == 0 {
+                                format!("已恢复为待办：{title}")
+                            } else {
+                                format!("已恢复为待办：{title}，另有 {reopened} 项后续任务一并恢复")
+                            };
+                            (message, ToastTone::Info)
                         }
+                    });
+                    snapshot.set(Some(data));
+                    if let Some((message, tone)) = notice {
+                        toast_now(toast, message, tone);
                     }
                     auto_sync();
                 }

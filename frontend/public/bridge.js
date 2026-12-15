@@ -458,6 +458,7 @@
           break;
         }
         case "toggle_todo": {
+          let reopenedDependents = 0;
           const todo = db.todos.find((item) => item.id === args.id);
           if (!todo) throw "任务不存在或已被删除";
           if (!todo.completed) {
@@ -470,21 +471,28 @@
             }
             todo.completed = true;
             todo.completedAt = ts;
+            todo.updatedAt = ts;
           } else {
-            const blockingDependents = db.todos
-              .filter(
-                (item) =>
-                  item.completed && directDependencies(db, item.id).includes(todo.id)
-              )
-              .map((item) => item.title);
-            if (blockingDependents.length) {
-              throw `无法恢复为待办：已完成的任务「${blockingDependents.join("」「")}」依赖它，请先恢复那些任务`;
+            const dependents = new Map();
+            for (const edge of db.dependencies) {
+              if (!dependents.has(edge.dependsOnId)) dependents.set(edge.dependsOnId, []);
+              dependents.get(edge.dependsOnId).push(edge.todoId);
             }
-            todo.completed = false;
-            todo.completedAt = null;
+            const affected = new Set([todo.id]);
+            for (const id of affected) {
+              for (const dependent of dependents.get(id) || []) affected.add(dependent);
+            }
+            for (const item of db.todos) {
+              if (item.completed && affected.has(item.id)) {
+                item.completed = false;
+                item.completedAt = null;
+                item.updatedAt = ts;
+                if (item.id !== todo.id) reopenedDependents++;
+              }
+            }
           }
-          todo.updatedAt = ts;
-          break;
+          save(db);
+          return { ...snapshot(db), reopenedDependents };
         }
         case "delete_todo":
           db.todos = db.todos.filter((item) => item.id !== args.id);
