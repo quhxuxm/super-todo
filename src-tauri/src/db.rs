@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS todos (
     priority     TEXT    NOT NULL DEFAULT 'medium',
     due_date     TEXT,
     risk_date    TEXT,
+    external     INTEGER NOT NULL DEFAULT 0,
     list_id      INTEGER NOT NULL REFERENCES lists(id) ON DELETE RESTRICT,
     created_at   INTEGER NOT NULL,
     updated_at   INTEGER NOT NULL,
@@ -57,10 +58,10 @@ CREATE TABLE IF NOT EXISTS sync_revision (
 );
 "#;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const TODO_COLUMNS: &str =
-    "id, title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date";
+    "id, title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date, external";
 
 pub enum SyncDecision {
     Upload,
@@ -110,6 +111,7 @@ impl Database {
         }
         self.conn.execute_batch(SCHEMA).map_err(db_error)?;
         self.ensure_column("todos", "risk_date", "TEXT")?;
+        self.ensure_column("todos", "external", "INTEGER NOT NULL DEFAULT 0")?;
         if previous_version < 3 {
             // Existing tasks adopt their due date as the default risk threshold.
             self.conn
@@ -417,8 +419,8 @@ impl Database {
         let now = now_ms();
         let tx = self.conn.transaction().map_err(db_error)?;
         let changed = tx.execute(
-                "INSERT INTO todos (title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date)
-                 VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?6, NULL, ?7)",
+                "INSERT INTO todos (title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date, external)
+                 VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?6, NULL, ?7, ?8)",
                 params![
                     clean.title,
                     clean.notes,
@@ -426,7 +428,8 @@ impl Database {
                     clean.due_date,
                     list_id,
                     now,
-                    clean.risk_date
+                    clean.risk_date,
+                    i64::from(input.external)
                 ],
             )
             .map_err(db_error)?;
@@ -482,8 +485,8 @@ impl Database {
         tx.execute(
             "UPDATE todos
              SET title = ?1, notes = ?2, priority = ?3, due_date = ?4, risk_date = ?5,
-                 list_id = ?6, updated_at = ?7
-             WHERE id = ?8",
+                 list_id = ?6, updated_at = ?7, external = ?8
+             WHERE id = ?9",
             params![
                 clean.title,
                 clean.notes,
@@ -492,6 +495,7 @@ impl Database {
                 clean.risk_date,
                 list_id,
                 now,
+                i64::from(input.external),
                 input.id
             ],
         )
@@ -682,8 +686,8 @@ impl Database {
 
         let tx = self.conn.transaction().map_err(db_error)?;
         tx.execute(
-            "INSERT INTO todos (id, title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO todos (id, title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date, external)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 todo.id,
                 clean.title,
@@ -695,7 +699,8 @@ impl Database {
                 created_at,
                 now,
                 completed_at,
-                clean.risk_date
+                clean.risk_date,
+                i64::from(todo.external)
             ],
         )
         .map_err(db_error)?;
@@ -944,6 +949,7 @@ fn row_to_todo(row: &Row<'_>) -> rusqlite::Result<Todo> {
         updated_at: row.get(8)?,
         completed_at: row.get(9)?,
         risk_date: normalize(risk_date),
+        external: row.get::<_, i64>(11)? != 0,
     })
 }
 
@@ -969,6 +975,7 @@ mod tests {
             priority: Priority::Medium,
             due_date: None,
             risk_date: None,
+            external: false,
             list_id: INBOX_LIST_ID,
         }
     }
@@ -1012,6 +1019,7 @@ mod tests {
             priority: todo.priority,
             due_date: todo.due_date,
             risk_date: todo.risk_date,
+            external: false,
             list_id: todo.list_id,
             depends_on_ids: Some(depends_on),
         })
@@ -1173,6 +1181,7 @@ mod tests {
                 priority: Priority::High,
                 due_date: Some("2026-12-16".into()),
                 risk_date: None,
+                external: false,
                 list_id: 2,
             })
             .unwrap();
@@ -1194,6 +1203,7 @@ mod tests {
                 priority: Priority::Low,
                 due_date: None,
                 risk_date: None,
+                external: false,
                 list_id: 3,
                 depends_on_ids: None,
             })
@@ -1216,6 +1226,72 @@ mod tests {
 
         let snapshot = db.delete_todo(id).unwrap();
         assert!(snapshot.todos.is_empty());
+    }
+
+    #[test]
+    fn external_flag_is_stored_and_old_databases_default_to_internal() {
+        let mut db = Database::open_in_memory().unwrap();
+        let snapshot = db
+            .create_todo(CreateTodoInput {
+                title: "等待对方回复".to_string(),
+                notes: String::new(),
+                priority: Priority::Medium,
+                due_date: None,
+                risk_date: None,
+                external: true,
+                list_id: INBOX_LIST_ID,
+            })
+            .unwrap();
+        let created = snapshot
+            .todos
+            .iter()
+            .find(|todo| todo.title == "等待对方回复")
+            .unwrap()
+            .clone();
+        assert!(created.external);
+        let updated = db
+            .update_todo(UpdateTodoInput {
+                id: created.id,
+                title: created.title.clone(),
+                notes: created.notes.clone(),
+                priority: created.priority,
+                due_date: None,
+                risk_date: None,
+                external: false,
+                list_id: INBOX_LIST_ID,
+                depends_on_ids: None,
+            })
+            .unwrap();
+        assert!(!updated
+            .todos
+            .iter()
+            .find(|todo| todo.id == created.id)
+            .unwrap()
+            .external);
+
+        // A database from before the flag existed gains the column with false.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            let mut legacy = Database::open(&path).unwrap();
+            legacy.create_todo(create_input("旧任务")).unwrap();
+            legacy
+                .conn
+                .execute_batch(
+                    "ALTER TABLE todos DROP COLUMN external;
+                     PRAGMA user_version = 5;",
+                )
+                .unwrap();
+        }
+        let reopened = Database::open(&path).unwrap();
+        let todo = reopened
+            .snapshot()
+            .unwrap()
+            .todos
+            .into_iter()
+            .find(|todo| todo.title == "旧任务")
+            .unwrap();
+        assert!(!todo.external);
     }
 
     #[test]
@@ -1254,6 +1330,7 @@ mod tests {
                 priority: Priority::Medium,
                 due_date: None,
                 risk_date: None,
+                external: false,
                 list_id: 2,
             })
             .unwrap()
@@ -1319,6 +1396,7 @@ mod tests {
 
         let missing_list = db
             .create_todo(CreateTodoInput {
+                external: false,
                 list_id: 999,
                 ..create_input("不存在的清单")
             })
@@ -1336,6 +1414,7 @@ mod tests {
                 priority: Priority::Medium,
                 due_date: None,
                 risk_date: None,
+                external: false,
                 list_id: INBOX_LIST_ID,
                 depends_on_ids: Some(vec![id]),
             })
@@ -1348,6 +1427,7 @@ mod tests {
         let mut db = Database::open_in_memory().unwrap();
         let snapshot = db
             .create_todo(CreateTodoInput {
+                external: false,
                 list_id: 0,
                 ..create_input("没有选项目")
             })
@@ -1363,6 +1443,7 @@ mod tests {
                 priority: created.priority,
                 due_date: created.due_date.clone(),
                 risk_date: None,
+                external: false,
                 list_id: -3,
                 depends_on_ids: None,
             })
@@ -1423,6 +1504,7 @@ mod tests {
 
         let snapshot = db
             .create_todo(CreateTodoInput {
+                external: false,
                 list_id: reading_id,
                 ..create_input("读完《海风中失落的血色馈赠》")
             })
@@ -1452,6 +1534,7 @@ mod tests {
                 priority: Priority::High,
                 due_date: Some("2026-12-18".into()),
                 risk_date: None,
+                external: false,
                 list_id: 2,
             })
             .unwrap();
@@ -1520,6 +1603,7 @@ mod tests {
             priority: Priority::High,
             due_date: None,
             risk_date: None,
+            external: false,
             list_id: INBOX_LIST_ID,
             depends_on_ids: None,
         })
@@ -1698,6 +1782,7 @@ mod tests {
                 priority: Priority::Medium,
                 due_date: None,
                 risk_date: None,
+                external: false,
                 list_id: 2,
                 depends_on_ids: None,
             })

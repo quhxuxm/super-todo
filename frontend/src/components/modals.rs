@@ -208,6 +208,7 @@ fn EditTodoModal(
     let mut title = use_signal(|| todo.title.clone());
     let mut notes = use_signal(|| todo.notes.clone());
     let mut priority = use_signal(|| todo.priority);
+    let mut external = use_signal(|| todo.external);
     let mut due_date = use_signal(|| todo.due_date.clone().unwrap_or_default());
     let mut risk_date = use_signal(|| {
         todo.risk_date
@@ -239,6 +240,7 @@ fn EditTodoModal(
     let current_title = title();
     let current_notes = notes();
     let current_priority = priority();
+    let current_external = external();
     let current_due = due_date();
     let current_risk = risk_date();
     let current_list = list_id();
@@ -363,6 +365,7 @@ fn EditTodoModal(
                                     priority: priority(),
                                     due_date: clean.due_date,
                                     risk_date: clean.risk_date,
+                                    external: external(),
                                     list_id: list_id(),
                                     depends_on_ids: Some(depends_on()),
                                 });
@@ -373,19 +376,32 @@ fn EditTodoModal(
 
                     div { class: "field",
                         label { class: "field-label", r#for: "edit-title", "任务标题" }
-                        input {
-                            id: "edit-title",
-                            class: "text-input title-input",
-                            r#type: "text",
-                            maxlength: "{TITLE_MAX_CHARS}",
-                            autocomplete: "off",
+                        div { class: "title-input-wrap",
+                            input {
+                                id: "edit-title",
+                                class: "text-input title-input",
+                                r#type: "text",
+                                maxlength: "{TITLE_MAX_CHARS}",
+                                autocomplete: "off",
                             autofocus: true,
-                            placeholder: "想完成什么？",
-                            value: "{current_title}",
-                            oninput: move |event| {
-                                title.set(event.value());
-                                form_error.set(None);
-                            },
+                                placeholder: "想完成什么？",
+                                value: "{current_title}",
+                                oninput: move |event| {
+                                    title.set(event.value());
+                                    form_error.set(None);
+                                },
+                            }
+                            button {
+                                r#type: "button",
+                                class: if current_external { "external-toggle active" } else { "external-toggle" },
+                                role: "switch",
+                                aria_checked: if current_external { "true" } else { "false" },
+                                aria_label: "外部任务",
+                                title: "外部任务：依赖其他人或外部条件，自己无法直接推进",
+                                onclick: move |_| external.toggle(),
+                                Icon { name: "external", size: 12 }
+                                span { class: "external-toggle-tag", "外部" }
+                            }
                         }
                     }
 
@@ -722,6 +738,7 @@ fn CreateTaskModal(
     let mut title = use_signal(String::new);
     let mut notes = use_signal(String::new);
     let mut priority = use_signal(|| Priority::Medium);
+    let mut external = use_signal(|| false);
     let mut due_date = use_signal(String::new);
     let mut risk_date = use_signal(String::new);
     let mut list_id = use_signal(|| default_list_id);
@@ -736,6 +753,7 @@ fn CreateTaskModal(
     let current_title = title();
     let current_notes = notes();
     let current_priority = priority();
+    let current_external = external();
     let current_due = due_date();
     let current_risk = risk_date();
     let current_list = list_id();
@@ -784,6 +802,7 @@ fn CreateTaskModal(
                                     priority: priority(),
                                     due_date: clean.due_date,
                                     risk_date: clean.risk_date,
+                                    external: external(),
                                     list_id: list_id(),
                                 };
                                 spawn(async move {
@@ -817,18 +836,31 @@ fn CreateTaskModal(
 
                     div { class: "field",
                         label { class: "field-label", r#for: "create-title", "任务标题" }
-                        input {
-                            id: "create-title",
-                            class: "text-input title-input",
-                            r#type: "text",
-                            maxlength: "{TITLE_MAX_CHARS}",
-                            autocomplete: "off",
-                            placeholder: "想完成什么？",
-                            value: "{current_title}",
-                            oninput: move |event| {
-                                title.set(event.value());
-                                form_error.set(None);
-                            },
+                        div { class: "title-input-wrap",
+                            input {
+                                id: "create-title",
+                                class: "text-input title-input",
+                                r#type: "text",
+                                maxlength: "{TITLE_MAX_CHARS}",
+                                autocomplete: "off",
+                                placeholder: "想完成什么？",
+                                value: "{current_title}",
+                                oninput: move |event| {
+                                    title.set(event.value());
+                                    form_error.set(None);
+                                },
+                            }
+                            button {
+                                r#type: "button",
+                                class: if current_external { "external-toggle active" } else { "external-toggle" },
+                                role: "switch",
+                                aria_checked: if current_external { "true" } else { "false" },
+                                aria_label: "外部任务",
+                                title: "外部任务：依赖其他人或外部条件，自己无法直接推进",
+                                onclick: move |_| external.toggle(),
+                                Icon { name: "external", size: 12 }
+                                span { class: "external-toggle-tag", "外部" }
+                            }
                         }
                     }
 

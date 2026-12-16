@@ -67,6 +67,7 @@ pub fn TaskRow(
     let list_name = list.as_ref().map(|item| item.name.clone());
     let list_color = list.as_ref().map(|item| item.color.clone());
     let show_meta = (show_list && list.is_some())
+        || todo.external
         || due_label.is_some()
         || priority == Priority::High
         || (priority == Priority::Low && !completed)
@@ -77,16 +78,21 @@ pub fn TaskRow(
 
     let todo_for_main = todo.clone();
     let todo_for_edit = todo.clone();
+    let mut row_class = if completed {
+        "task-row completed"
+    } else if at_risk {
+        "task-row at-risk"
+    } else {
+        "task-row"
+    }
+    .to_string();
+    if todo.external {
+        row_class.push_str(" external");
+    }
 
     rsx! {
         article {
-            class: if completed {
-                "task-row completed"
-            } else if at_risk {
-                "task-row at-risk"
-            } else {
-                "task-row"
-            },
+            class: "{row_class}",
             button {
                 class: if completed {
                     "task-check checked"
@@ -122,6 +128,12 @@ pub fn TaskRow(
                 }
                 if show_meta {
                     div { class: "task-meta",
+                        if todo.external {
+                            span { class: "pill pill-external", title: "外部任务：依赖其他人或外部条件",
+                                Icon { name: "external", size: 11 }
+                                "外部"
+                            }
+                        }
                         if completed {
                             if let Some(label) = completed_label {
                                 span { class: "pill pill-done", Icon { name: "check", size: 11 } "{label}" }

@@ -316,6 +316,7 @@ fn App() -> Element {
             priority: quick_priority(),
             due_date: clean.due_date,
             risk_date,
+            external: false,
             list_id,
         };
         submitting.set(true);

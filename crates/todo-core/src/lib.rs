@@ -96,6 +96,10 @@ pub struct Todo {
     /// Uses the same `YYYY-MM-DDTHH:MM` form as `due_date`.
     #[serde(default)]
     pub risk_date: Option<String>,
+    /// The task waits on other people or an outside party rather than on
+    /// work that can be done in this app.
+    #[serde(default)]
+    pub external: bool,
     pub list_id: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -135,6 +139,8 @@ pub struct CreateTodoInput {
     pub due_date: Option<String>,
     #[serde(default)]
     pub risk_date: Option<String>,
+    #[serde(default)]
+    pub external: bool,
     pub list_id: i64,
 }
 
@@ -151,6 +157,8 @@ pub struct UpdateTodoInput {
     pub due_date: Option<String>,
     #[serde(default)]
     pub risk_date: Option<String>,
+    #[serde(default)]
+    pub external: bool,
     pub list_id: i64,
     /// `None` keeps existing prerequisites; `Some(ids)` replaces them.
     #[serde(default)]
@@ -530,6 +538,7 @@ mod tests {
             priority,
             due_date: due.map(str::to_string),
             risk_date: None,
+            external: false,
             list_id: list,
             created_at: id,
             updated_at: id,

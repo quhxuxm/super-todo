@@ -593,6 +593,7 @@ mod tests {
             priority: Priority::Medium,
             due_date: None,
             risk_date: None,
+            external: false,
             list_id: INBOX_LIST_ID,
             created_at: id,
             updated_at: id,

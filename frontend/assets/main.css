@@ -1714,6 +1714,40 @@ button:focus-visible {
     opacity: 0.8;
 }
 
+.external-toggle {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px solid #e3d9cc;
+    background: #f8f3eb;
+    color: #6f665a;
+    font-size: 12.5px;
+    font-weight: 500;
+    transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+
+.external-toggle:hover {
+    border-color: #b9a4f0;
+    color: var(--ink);
+}
+
+.external-toggle.active {
+    border-color: #6a3fd0;
+    background: #6a3fd0;
+    color: #fff;
+    box-shadow: 0 3px 12px rgba(106, 63, 208, 0.34);
+}
+
+
+.external-toggle-tag {
+    font-weight: 650;
+}
+
 .pill-dot {
     flex: none;
     width: 6px;
@@ -2052,6 +2086,41 @@ button:focus-visible {
     padding: 10px 13px;
     font-size: 15.5px;
     font-weight: 600;
+}
+
+/* The title box holds the external tag at its trailing edge, so the tag reads
+   as part of the task's name instead of floating above the form. */
+.title-input-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-right: 8px;
+    border-radius: 12px;
+    border: 1px solid #e6ddd0;
+    background: #f8f4ed;
+    transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
+}
+
+.title-input-wrap:focus-within {
+    background: #fffdf9;
+    border-color: rgba(232, 102, 61, 0.6);
+    box-shadow: 0 0 0 4px rgba(232, 102, 61, 0.1);
+}
+
+.title-input-wrap .text-input,
+.title-input-wrap .text-input:focus {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+}
+
+.title-input-wrap .external-toggle {
+    height: 28px;
+    padding: 0 10px;
+    gap: 5px;
+    font-size: 12px;
 }
 
 .notes-input {
@@ -3380,6 +3449,19 @@ button:focus-visible {
     border-color: #e2d5c4;
 }
 
+/* External tasks wait on other people and cannot be pushed from here, so they
+   get a vivid violet frame, a solid badge and a solid status chip. */
+.graph-node.external {
+    border: 2px solid #6a3fd0;
+    background: #f0e9ff;
+    box-shadow: 0 0 0 3px rgba(106, 63, 208, 0.2), 0 8px 18px rgba(106, 63, 208, 0.18);
+}
+
+.graph-node.external:not(.state-completed):not(.state-blocked) .node-status {
+    background: #6a3fd0;
+    color: #fff;
+}
+
 .graph-node.selected,
 .graph-node.hovered {
     z-index: 3;
@@ -3438,6 +3520,70 @@ button:focus-visible {
     align-items: flex-start;
     gap: 8px;
     min-height: 0;
+}
+
+.node-external,
+.legend-tag,
+.inspector-external,
+.pill-external {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: #6a3fd0;
+    color: #fff;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.node-external,
+.legend-tag,
+.inspector-external,
+.pill-external {
+    box-shadow: 0 2px 8px rgba(106, 63, 208, 0.32);
+}
+
+.node-external .icon,
+.legend-tag .icon,
+.inspector-external .icon,
+.pill-external .icon {
+    opacity: 1;
+}
+
+.node-external {
+    flex: none;
+    margin-left: auto;
+    padding: 3px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.02em;
+    line-height: 1.3;
+}
+
+.legend-tag {
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+}
+
+.inspector-external {
+    flex: none;
+    margin-top: 1px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+}
+
+.pill-external {
+    background: #6a3fd0;
+    color: #fff;
+    font-weight: 700;
+}
+
+.task-row.external {
+    border-left: 4px solid #6a3fd0;
+    padding-left: 12px;
 }
 
 .node-state {
@@ -6761,6 +6907,24 @@ button:focus-visible {
     box-shadow: 0 0 0 4px var(--t-accent-ring);
 }
 
+:root[data-theme]:not([data-theme="paper"]) .title-input-wrap {
+    background: var(--t-input);
+    border-color: var(--t-border);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .title-input-wrap:focus-within {
+    background: var(--t-surface);
+    border-color: var(--t-accent);
+    box-shadow: 0 0 0 4px var(--t-accent-ring);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .title-input-wrap .text-input,
+:root[data-theme]:not([data-theme="paper"]) .title-input-wrap .text-input:focus {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+}
+
 :root[data-theme]:not([data-theme="paper"]) .modal-date {
     background: var(--t-surface-2);
     border-color: var(--t-border);
@@ -7076,6 +7240,39 @@ button:focus-visible {
 
 :root[data-theme]:not([data-theme="paper"]) .graph-node.state-ready {
     border-color: var(--t-border);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-node.external {
+    background: linear-gradient(rgba(124, 86, 230, 0.26), rgba(124, 86, 230, 0.26)), var(--t-surface);
+    border: 2px solid #b49bff;
+    box-shadow: 0 0 0 3px rgba(124, 86, 230, 0.3), var(--t-shadow);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-node.external:not(.state-completed):not(.state-blocked) .node-status,
+:root[data-theme]:not([data-theme="paper"]) .node-external,
+:root[data-theme]:not([data-theme="paper"]) .legend-tag,
+:root[data-theme]:not([data-theme="paper"]) .inspector-external,
+:root[data-theme]:not([data-theme="paper"]) .pill-external,
+:root[data-theme]:not([data-theme="paper"]) .external-toggle.active {
+    background: #7d55e6;
+    color: #fff;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .task-row.external {
+    border-left-color: #b49bff;
+}
+
+:root[data-theme]:not([data-theme="paper"]) .external-toggle {
+    border-color: var(--t-border);
+    background: var(--t-surface-2);
+    color: var(--t-muted);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .external-toggle.active {
+    border-color: #b49bff;
+    background: #7d55e6;
+    color: #fff;
 }
 
 :root[data-theme]:not([data-theme="paper"]) .graph-node.at-risk {

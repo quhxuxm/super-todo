@@ -106,6 +106,7 @@ struct GraphNodeView {
     due_label: Option<String>,
     due_state: &'static str,
     at_risk: bool,
+    external: bool,
 }
 
 #[derive(Clone)]
@@ -593,6 +594,9 @@ pub fn GraphView(
         if at_risk {
             class.push_str(" at-risk");
         }
+        if todo.external {
+            class.push_str(" external");
+        }
         if show_critical {
             if critical_ids.contains(&todo.id) {
                 class.push_str(" critical");
@@ -614,6 +618,8 @@ pub fn GraphView(
             "已完成".to_string()
         } else if blocked_count > 0 {
             format!("等待 {blocked_count} 项")
+        } else if todo.external {
+            "等待外部".to_string()
         } else if prerequisites.is_empty() {
             "可开始".to_string()
         } else {
@@ -656,6 +662,7 @@ pub fn GraphView(
             due_label,
             due_state,
             at_risk,
+            external: todo.external,
         });
     }
 
@@ -692,6 +699,7 @@ pub fn GraphView(
         {
             let focus_id = focus.id;
             let focus_completed = focus.completed;
+            let focus_external = focus.external;
             let focus_title = focus.title.clone();
             let edit_todo = focus.clone();
             let blocked_count = blocked_names.len();
@@ -724,6 +732,12 @@ pub fn GraphView(
                     "还在等待 {blocked_count} 项前置任务：{}。完成它们之后才能勾选此任务。",
                     blocked_names.join("、")
                 )
+            } else if focus_external {
+                if prereq_todos.is_empty() {
+                    "外部任务：依赖其他人或外部条件，需要等待对方推进。".to_string()
+                } else {
+                    "前置任务都已完成，接下来需要等待其他人或外部条件推进。".to_string()
+                }
             } else if !prereq_todos.is_empty() {
                 "所有前置任务都已完成，可以开始处理。".to_string()
             } else {
@@ -752,6 +766,12 @@ pub fn GraphView(
                         div { class: "inspector-title-row",
                             span { class: "inspector-state {state_class}", Icon { name: state_icon, size: 14 } }
                             h3 { class: "inspector-title", "{focus_title}" }
+                            if focus_external {
+                                span { class: "inspector-external", title: "外部任务：依赖其他人或外部条件",
+                                    Icon { name: "external", size: 11 }
+                                    "外部"
+                                }
+                            }
                         }
                         div { class: "inspector-actions",
                             if focus_completed {
@@ -936,6 +956,10 @@ pub fn GraphView(
                 span { class: "legend-item",
                     span { class: "legend-line critical" }
                     "关键路径"
+                }
+                span { class: "legend-item",
+                    span { class: "legend-tag", Icon { name: "external", size: 11 } "外部" }
+                    "等待其他人或外部条件"
                 }
                 span { class: "legend-hint", "拖拽任务调整位置 · 拖拽空白平移 · 悬停聚焦链路 · 双击查看详情" }
                 div { class: "graph-controls",
@@ -1248,6 +1272,12 @@ pub fn GraphView(
                                             }
                                         }
                                         span { class: "node-title", "{node.title}" }
+                                        if node.external {
+                                            span { class: "node-external", title: "外部任务：依赖其他人或外部条件",
+                                                Icon { name: "external", size: 10 }
+                                                "外部"
+                                            }
+                                        }
                                     }
                                     div { class: "node-meta",
                                         span { class: "node-list", title: "{node.list_name}",

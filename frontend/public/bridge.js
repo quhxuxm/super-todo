@@ -527,6 +527,7 @@
             priority: input.priority || "medium",
             dueDate: clean.dueDate,
             riskDate: clean.riskDate,
+            external: Boolean(input.external),
             listId,
             createdAt: ts,
             updatedAt: ts,
@@ -562,6 +563,7 @@
           todo.priority = input.priority || "medium";
           todo.dueDate = clean.dueDate;
           todo.riskDate = clean.riskDate;
+          todo.external = Boolean(input.external);
           todo.listId = listId;
           todo.updatedAt = ts;
 
