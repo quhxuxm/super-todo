@@ -13,7 +13,8 @@ use dioxus::web::WebEventExt;
 use super_todo_core::{
     critical_path, dependency_ancestors, dependency_descendants, direct_dependencies,
     direct_dependents, external_project_links, is_at_risk, layout_graph_positions,
-    project_graph_scope, GraphMode, Todo, TodoDependency, TodoList, NODE_HEIGHT, NODE_WIDTH,
+    project_graph_scope, GraphMode, GraphPoint, Todo, TodoDependency, TodoList, NODE_HEIGHT,
+    NODE_WIDTH, ROW_GAP,
 };
 
 use crate::api;
@@ -327,27 +328,60 @@ pub fn GraphView(
         .collect();
     let link_count = visible_deps.len() + cross_edges.len();
 
-    let connected_todos: Vec<Todo> = scoped_todos
+    let connected_ids: Vec<i64> = scoped_todos
         .iter()
         .filter(|todo| involved.contains(&todo.id))
-        .cloned()
+        .map(|todo| todo.id)
         .collect();
-    let isolated_todos: Vec<Todo> = scoped_todos
+    let standalone_ids: Vec<i64> = scoped_todos
         .iter()
         .filter(|todo| !involved.contains(&todo.id))
-        .cloned()
+        .map(|todo| todo.id)
         .collect();
-    let has_graph = !connected_todos.is_empty();
-    let project_empty = scoped_todos.is_empty();
+    let has_graph = !scoped_todos.is_empty();
 
-    let connected_ids: Vec<i64> = connected_todos.iter().map(|todo| todo.id).collect();
     let mode = graph_mode();
     let mut layout_ids = connected_ids.clone();
     layout_ids.extend(project_node_ids.iter().copied());
     let mut layout_edges = visible_deps.clone();
     layout_edges.extend(cross_edges.iter().cloned());
-    let layout = layout_graph_positions(&layout_ids, &layout_edges, mode);
-    let by_id: HashMap<i64, &Todo> = connected_todos.iter().map(|todo| (todo.id, todo)).collect();
+    let mut layout = layout_graph_positions(&layout_ids, &layout_edges, mode);
+    let (viewport_w, viewport_h) = viewport();
+
+    // Keep standalone cards near the visible part of the canvas without
+    // occupying the layers used by dependency chains. Use unscaled viewport
+    // width so zooming does not reflow the cards.
+    if !standalone_ids.is_empty() {
+        let column_step = NODE_WIDTH + ROW_GAP;
+        let visible_width = viewport_w - CANVAS_PAD * 2.0;
+        let columns =
+            (((visible_width + ROW_GAP) / column_step) as usize).clamp(1, standalone_ids.len());
+        let row_count = standalone_ids.len().div_ceil(columns);
+        let grid_width = columns as f32 * column_step - ROW_GAP;
+        let grid_top = if layout.points.is_empty() {
+            0.0
+        } else {
+            layout.height + ROW_GAP * 2.0
+        };
+        let shift_x = ((grid_width - layout.width) * 0.5).max(0.0);
+        for point in &mut layout.points {
+            point.x += shift_x;
+        }
+        layout.points.extend(
+            standalone_ids
+                .into_iter()
+                .enumerate()
+                .map(|(index, todo_id)| GraphPoint {
+                    todo_id,
+                    x: (index % columns) as f32 * column_step,
+                    y: grid_top + (index / columns) as f32 * (NODE_HEIGHT + ROW_GAP),
+                }),
+        );
+        layout.width = layout.width.max(grid_width);
+        layout.height = grid_top + row_count as f32 * (NODE_HEIGHT + ROW_GAP) - ROW_GAP;
+    }
+
+    let by_id: HashMap<i64, &Todo> = scoped_todos.iter().map(|todo| (todo.id, todo)).collect();
     let all_by_id: HashMap<i64, &Todo> = all_todos.iter().map(|todo| (todo.id, todo)).collect();
     let list_by_id: HashMap<i64, &TodoList> = lists.iter().map(|list| (list.id, list)).collect();
     let project_name = list_by_id
@@ -373,10 +407,12 @@ pub fn GraphView(
         .count();
     let show_critical = critical_mode() && critical.length >= 2;
 
-    let focusable = |id: &i64| involved.contains(id) || project_node_ids.contains(id);
+    let focusable = |id: &i64| visible_ids.contains(id) || project_node_ids.contains(id);
     let selected_id = selected().filter(focusable);
     let hovered_id = hovered().filter(focusable);
-    let focus_id = hovered_id.or(selected_id);
+    let focus_id = hovered_id
+        .or(selected_id)
+        .filter(|id| involved.contains(id) || project_node_ids.contains(id));
     let related: BTreeSet<i64> = match focus_id {
         Some(id) if id < 0 => {
             let mut set = BTreeSet::new();
@@ -419,7 +455,6 @@ pub fn GraphView(
     // Zooming scales a fixed coordinate layer, while the scroll container sees
     // the scaled dimensions.
     let zoom_value = zoom();
-    let (viewport_w, viewport_h) = viewport();
     let base_w = (viewport_w / zoom_value).max(1.0);
     let base_h = (viewport_h / zoom_value).max(1.0);
     let offset_x = ((base_w - content_w) * 0.5).max(0.0);
@@ -1262,24 +1297,6 @@ pub fn GraphView(
                 }
             }
         }
-    } else if has_graph {
-        rsx! {
-            div { class: "graph-inspector graph-inspector-hint",
-                span { class: "hint-icon", Icon { name: "graph", size: 20 } }
-                div {
-                    p { {tf(
-                        format!("{project_name} · {} 个任务 · {} 条依赖", scoped_todos.len(), link_count),
-                        format!(
-                            "{project_name} · {} task{} · {} link{}",
-                            scoped_todos.len(),
-                            if scoped_todos.len() == 1 { "" } else { "s" },
-                            link_count,
-                            if link_count == 1 { "" } else { "s" }
-                        ),
-                    )} }
-                }
-            }
-        }
     } else {
         rsx! {}
     };
@@ -1435,47 +1452,51 @@ pub fn GraphView(
 
     rsx! {
         if has_graph {
-            div { class: "graph-layouts",
-                span { class: "layouts-label", {tr("排列方式", "Layout")} }
-                div { class: "layout-switch", role: "group", aria_label: tr("排列方式", "Layout"),
-                    for option in GraphMode::ALL {
-                        button {
-                            key: "layout-{option.as_str()}",
-                            r#type: "button",
-                            class: if option == mode { "layout-option active" } else { "layout-option" },
-                            aria_pressed: if option == mode { "true" } else { "false" },
-                            title: tf(
-                                format!("按{}排列任务", mode_label(option)),
-                                format!("Arrange tasks: {}", mode_label(option)),
-                            ),
-                            onclick: move |_| switch_mode(option),
-                            "{mode_label(option)}"
+            if link_count > 0 {
+                div { class: "graph-layouts",
+                    span { class: "layouts-label", {tr("排列方式", "Layout")} }
+                    div { class: "layout-switch", role: "group", aria_label: tr("排列方式", "Layout"),
+                        for option in GraphMode::ALL {
+                            button {
+                                key: "layout-{option.as_str()}",
+                                r#type: "button",
+                                class: if option == mode { "layout-option active" } else { "layout-option" },
+                                aria_pressed: if option == mode { "true" } else { "false" },
+                                title: tf(
+                                    format!("按{}排列任务", mode_label(option)),
+                                    format!("Arrange tasks: {}", mode_label(option)),
+                                ),
+                                onclick: move |_| switch_mode(option),
+                                "{mode_label(option)}"
+                            }
                         }
                     }
                 }
             }
             div { class: "graph-legend",
-                span { class: "legend-title", {tr("流向", "Flow")} }
-                span { class: "legend-item",
-                    span { class: "legend-line done" }
-                    {tr("已完成", "Done")}
-                }
-                span { class: "legend-item",
-                    span { class: "legend-line blocking" }
-                    {tr("未完成", "Open")}
-                }
-                span { class: "legend-item",
-                    span { class: "legend-line risk" }
-                    {tr("风险", "Risk")}
-                }
-                span { class: "legend-item",
-                    span { class: "legend-line critical" }
-                    {tr("关键", "Key")}
-                }
-                if !cross_edges.is_empty() {
+                if link_count > 0 {
+                    span { class: "legend-title", {tr("流向", "Flow")} }
                     span { class: "legend-item",
-                        span { class: "legend-line project" }
-                        {tr("跨项目", "Project")}
+                        span { class: "legend-line done" }
+                        {tr("已完成", "Done")}
+                    }
+                    span { class: "legend-item",
+                        span { class: "legend-line blocking" }
+                        {tr("未完成", "Open")}
+                    }
+                    span { class: "legend-item",
+                        span { class: "legend-line risk" }
+                        {tr("风险", "Risk")}
+                    }
+                    span { class: "legend-item",
+                        span { class: "legend-line critical" }
+                        {tr("关键", "Key")}
+                    }
+                    if !cross_edges.is_empty() {
+                        span { class: "legend-item",
+                            span { class: "legend-line project" }
+                            {tr("跨项目", "Project")}
+                        }
                     }
                 }
                 div { class: "graph-controls",
@@ -1520,18 +1541,20 @@ pub fn GraphView(
                         onclick: move |_| zoom.set((zoom() + 0.1).min(MAX_ZOOM)),
                         Icon { name: "plus", size: 14 }
                     }
-                    button {
-                        class: if show_critical { "graph-critical-toggle active" } else { "graph-critical-toggle" },
-                        r#type: "button",
-                        title: tr(
-                            "高亮项目内最长依赖链",
-                            "Highlight the longest dependency chain in the project",
-                        ),
-                        aria_label: tr("显示关键路径", "Show critical path"),
-                        disabled: critical.length < 2,
-                        onclick: move |_| critical_mode.set(!critical_mode()),
-                        Icon { name: "sparkle", size: 13 }
-                        {tr("关键路径", "Critical path")}
+                    if link_count > 0 {
+                        button {
+                            class: if show_critical { "graph-critical-toggle active" } else { "graph-critical-toggle" },
+                            r#type: "button",
+                            title: tr(
+                                "高亮项目内最长依赖链",
+                                "Highlight the longest dependency chain in the project",
+                            ),
+                            aria_label: tr("显示关键路径", "Show critical path"),
+                            disabled: critical.length < 2,
+                            onclick: move |_| critical_mode.set(!critical_mode()),
+                            Icon { name: "sparkle", size: 13 }
+                            {tr("关键路径", "Critical path")}
+                        }
                     }
                     button {
                         class: "graph-export",
@@ -2037,73 +2060,11 @@ pub fn GraphView(
                     span { class: "empty-spark spark-b", aria_hidden: "true" }
                 }
                 h3 { class: "graph-empty-title",
-                    if project_empty {
-                        {tr("这个项目还没有任务", "This project has no tasks yet")}
-                    } else {
-                        {tr("还没有项目内的依赖关系", "No dependencies in this project yet")}
-                    }
+                    {tr("这个项目还没有任务", "This project has no tasks yet")}
                 }
-                p { class: "graph-empty-body",
-                    if project_empty {
-                        {tr(
-                            "先在这个项目里创建任务，再回到这里为它们建立前置依赖。",
-                            "Create tasks in this project first, then come back to add prerequisites."
-                        )}
-                    } else {
-                        {tr(
-                            "点击下方任意任务，在「前置依赖」里选择它必须先完成的任务。关系图会按项目独立展示。",
-                            "Pick any task below and choose its prerequisites under \"Prerequisites\". Each project has its own graph."
-                        )}
-                    }
-                }
-                if project_empty {
-                    button { class: "btn-soft", onclick: move |_| on_open_all.call(()),
-                        Icon { name: "plus", size: 15 }
-                        {tr("去添加任务", "Add a task")}
-                    }
-                }
-            }
-        }
-
-        if !isolated_todos.is_empty() {
-            div { class: "graph-isolated",
-                div { class: "graph-isolated-head",
-                    span { class: "graph-isolated-title",
-                        if has_graph { {tr("独立任务", "Standalone tasks")} } else { {tr("项目任务", "Project tasks")} }
-                    }
-                    span { class: "graph-isolated-count", {tf(
-                        format!("{} 项 · 尚未参与项目内依赖关系，点击即可添加", isolated_todos.len()),
-                        format!("{} · not in any project dependency yet, click to add", isolated_todos.len())
-                    )} }
-                }
-                div { class: "isolated-list",
-                    for task in isolated_todos {
-                        {
-                            let task_id = task.id;
-                            let task_title = task.title.clone();
-                            let aria = tf(
-                                format!("编辑任务并添加依赖：{}", task.title),
-                                format!("Edit task and add dependencies: {}", task.title),
-                            );
-                            let task_done = task.completed;
-                            let edit_todo = task.clone();
-                            rsx! {
-                                button {
-                                    key: "isolated-{task_id}",
-                                    class: if task_done { "isolated-chip done" } else { "isolated-chip" },
-                                    title: "{aria}",
-                                    onclick: move |_| on_edit.call(edit_todo.clone()),
-                                    span { class: "isolated-state", aria_hidden: "true",
-                                        if task_done {
-                                            Icon { name: "check", size: 10 }
-                                        }
-                                    }
-                                    span { class: "isolated-title", "{task_title}" }
-                                    Icon { name: "plus", size: 13 }
-                                }
-                            }
-                        }
-                    }
+                button { class: "btn-soft", onclick: move |_| on_open_all.call(()),
+                    Icon { name: "plus", size: 15 }
+                    {tr("去添加任务", "Add a task")}
                 }
             }
         }

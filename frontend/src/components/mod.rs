@@ -5,6 +5,7 @@ pub mod icons;
 pub mod language_modal;
 pub mod modals;
 pub mod project_menu;
+pub mod project_tree;
 pub mod sidebar;
 pub mod sync_modal;
 pub mod task_row;

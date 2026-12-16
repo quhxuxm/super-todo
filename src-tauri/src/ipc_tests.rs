@@ -83,6 +83,7 @@ fn tauri_ipc_smoke_test() {
         "clear_completed",
         "create_list",
         "update_list",
+        "reorder_lists",
         "complete_list",
         "delete_list",
         "github_sync_get_settings",
@@ -105,6 +106,7 @@ fn tauri_ipc_smoke_test() {
             clear_completed,
             create_list,
             update_list,
+            reorder_lists,
             complete_list,
             delete_list,
             github_sync_get_settings,
@@ -332,6 +334,34 @@ fn tauri_ipc_smoke_test() {
     let missing = ipc(&webview, "complete_list", json!({ "id": 9999 }))
         .expect_err("complete_list rejects unknown list");
     assert!(missing.to_string().contains("所选项目不存在"), "{missing}");
+
+    let before_reorder_order: Vec<i64> = renamed["lists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|list| list["id"].as_i64().unwrap())
+        .collect();
+    let mut reversed_lists = before_reorder_order.clone();
+    reversed_lists.reverse();
+    let reordered =
+        ipc(&webview, "reorder_lists", json!({ "ids": reversed_lists })).expect("reorder_lists");
+    let reordered_ids: Vec<i64> = reordered["lists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|list| list["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(reordered_ids, reversed_lists);
+    let invalid_order = ipc(
+        &webview,
+        "reorder_lists",
+        json!({ "ids": [before_reorder_order[0]] }),
+    )
+    .expect_err("reorder_lists rejects incomplete order");
+    assert!(
+        invalid_order.to_string().contains("项目排序无效"),
+        "{invalid_order}"
+    );
 
     let without_list = ipc(&webview, "delete_list", json!({ "id": list_id })).expect("delete_list");
     assert!(!without_list["lists"]

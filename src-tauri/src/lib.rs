@@ -171,6 +171,13 @@ fn update_list(state: State<'_, AppState>, input: UpdateListInput) -> Result<App
 }
 
 #[tauri::command]
+fn reorder_lists(state: State<'_, AppState>, ids: Vec<i64>) -> Result<AppSnapshot, String> {
+    let snapshot = with_db(&state, |db| db.reorder_lists(&ids))?;
+    reschedule(&state);
+    Ok(snapshot)
+}
+
+#[tauri::command]
 fn complete_list(state: State<'_, AppState>, id: i64) -> Result<AppSnapshot, String> {
     let snapshot = with_db(&state, |db| db.complete_list(id))?;
     reschedule(&state);
@@ -461,6 +468,7 @@ pub fn run() {
             clear_completed,
             create_list,
             update_list,
+            reorder_lists,
             complete_list,
             delete_list,
             github_sync_get_settings,

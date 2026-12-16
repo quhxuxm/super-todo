@@ -9,10 +9,10 @@ use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
 use super_todo_core::{
     clean_todo_fields, direct_dependencies, direct_dependents, external_project_links,
-    filter_todos, graph_stats, involved_task_ids, list_open_count, project_graph_scope,
-    view_counts, AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView,
-    GithubSyncSettingsInput, Priority, RestoreTodoInput, SyncDirection, Todo, TodoDependency,
-    TodoList, UpdateListInput, UpdateTodoInput, View, ViewCounts, INBOX_LIST_ID,
+    filter_todos, graph_stats, list_open_count, project_graph_scope, view_counts, AppSnapshot,
+    CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncSettingsInput, Priority,
+    RestoreTodoInput, SyncDirection, Todo, TodoDependency, TodoList, UpdateListInput,
+    UpdateTodoInput, View, ViewCounts, INBOX_LIST_ID,
 };
 
 use components::composer::Composer;
@@ -20,7 +20,7 @@ use components::graph::GraphView;
 use components::icons::Icon;
 use components::language_modal::LanguageModal;
 use components::modals::{ListFormValues, ModalHost, ModalState, Toast, ToastTone, ToastView};
-use components::sidebar::Sidebar;
+use components::sidebar::{save_sidebar_collapsed, sidebar_collapsed, Sidebar};
 use components::sync_modal::SyncSettingsModal;
 use components::task_row::TaskRow;
 use components::theme_modal::{Theme, ThemeModal};
@@ -51,6 +51,12 @@ const HOTKEY_SCRIPT: &str = r#"
                 if (closeButton) {
                     event.preventDefault();
                     closeButton.click();
+                } else if (!topOverlay) {
+                    const projectPicker = document.querySelector('#graph-project-trigger[aria-expanded="true"]');
+                    if (projectPicker && projectPicker.getClientRects().length) {
+                        event.preventDefault();
+                        projectPicker.click();
+                    }
                 }
                 return;
             }
@@ -85,8 +91,9 @@ fn App() -> Element {
     let mut load_error = use_signal(|| None::<String>);
 
     let mut active_view = use_signal(|| View::All);
-    // `None` means the dependency graph shows every project.
     let mut graph_project = use_signal(|| INBOX_LIST_ID);
+    let mut sidebar_is_collapsed = use_signal(sidebar_collapsed);
+    let mut graph_projects_open = use_signal(|| false);
     let mut search = use_signal(String::new);
 
     let mut quick_title = use_signal(String::new);
@@ -255,6 +262,7 @@ fn App() -> Element {
     };
 
     let mut select_view = move |view: View| {
+        graph_projects_open.set(false);
         let today_now = date::today_iso();
         search.set(String::new());
         composer_error.set(None);
@@ -285,6 +293,14 @@ fn App() -> Element {
             focus_id_if_desktop("search-input");
         } else {
             focus_id_if_desktop("quick-add-input");
+        }
+    };
+
+    let mut select_graph_project = move |id: i64| {
+        graph_project.set(id);
+        if graph_projects_open() {
+            graph_projects_open.set(false);
+            focus_id("graph-project-trigger");
         }
     };
 
@@ -590,6 +606,24 @@ fn App() -> Element {
         });
     };
 
+    let mut reorder_lists = move |ids: Vec<i64>| {
+        if modal_busy() {
+            return;
+        }
+        modal_busy.set(true);
+        spawn(async move {
+            let result = api::reorder_lists(ids).await;
+            modal_busy.set(false);
+            match result {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    auto_sync();
+                }
+                Err(message) => toast_now(toast, message, ToastTone::Error),
+            }
+        });
+    };
+
     let confirm_complete_list = move |list: TodoList| {
         if modal_busy() {
             return;
@@ -689,10 +723,24 @@ fn App() -> Element {
     } else {
         lists.first().map(|list| list.id).unwrap_or(INBOX_LIST_ID)
     };
+    let in_graph = normalized_view == View::Graph;
+    let sidebar_preference = sidebar_is_collapsed();
+    let sidebar_temporarily_open = in_graph && graph_projects_open();
+    let project_trigger_icon = if sidebar_temporarily_open {
+        "chevron-right"
+    } else {
+        "chevron-left"
+    };
+    let graph_task_view = View::List(graph_project_value);
+    let task_view = if in_graph {
+        &graph_task_view
+    } else {
+        &normalized_view
+    };
     let counts = view_counts(&todos, &today);
-    let visible = filter_todos(&todos, &normalized_view, &search_value, &today);
+    let visible = filter_todos(&todos, task_view, &search_value, &today);
     let search_active = !search_value.trim().is_empty();
-    let groups = if normalized_view == View::Graph {
+    let groups = if in_graph {
         Vec::new()
     } else {
         build_groups(&normalized_view, &visible, &today, search_active)
@@ -785,7 +833,6 @@ fn App() -> Element {
                 Sidebar {
                     lists: lists.clone(),
                     todos: todos.clone(),
-                    dependencies: dependencies.clone(),
                     graph_project: graph_project_value,
                     active_view: normalized_view.clone(),
                     today_iso: today.clone(),
@@ -793,10 +840,23 @@ fn App() -> Element {
                     sync_config: sync_config(),
                     sync_running: sync_running(),
                     theme: theme(),
+                    is_collapsed: sidebar_preference && !sidebar_temporarily_open,
+                    on_toggle: move |_| {
+                        if sidebar_temporarily_open {
+                            graph_projects_open.set(false);
+                            focus_id("graph-project-trigger");
+                        } else {
+                            let collapsed = !sidebar_is_collapsed();
+                            sidebar_is_collapsed.set(collapsed);
+                            save_sidebar_collapsed(collapsed);
+                        }
+                    },
                     on_select: move |view| select_view(view),
+                    on_select_graph_project: move |id| select_graph_project(id),
                     on_new_list: move |_| open_modal(ModalState::CreateList),
                     on_edit_list: move |list| open_modal(ModalState::EditList(list)),
                     on_delete_list: move |list| open_modal(ModalState::DeleteList(list)),
+                    on_reorder_lists: move |ids| reorder_lists(ids),
                     on_open_sync: move |_| {
                         sync_modal_error.set(None);
                         sync_modal_open.set(true);
@@ -807,13 +867,39 @@ fn App() -> Element {
 
                 main { class: "main",
                     div {
-                        class: if normalized_view == View::Graph { "main-scroll graph-scroll-mode" } else { "main-scroll" },
+                        class: if in_graph { "main-scroll graph-scroll-mode" } else { "main-scroll" },
                         div {
-                            class: if normalized_view == View::Graph { "main-inner graph-mode" } else { "main-inner" },
+                            class: if in_graph { "main-inner graph-mode" } else { "main-inner" },
                             header { class: "topbar",
                                 div { class: "topbar-copy",
-                                    div { class: "eyebrow", "{eyebrow}" }
-                                    h1 { class: "page-title", "{page_title}" }
+                                    if in_graph {
+                                        h1 { class: "page-title", title: "{page_title}",
+                                            if sidebar_preference {
+                                                button {
+                                                    id: "graph-project-trigger",
+                                                    class: "graph-project-trigger",
+                                                    r#type: "button",
+                                                    aria_controls: "sidebar-projects",
+                                                    aria_expanded: if sidebar_temporarily_open { "true" } else { "false" },
+                                                    aria_label: tf(
+                                                        format!("{page_title}，在侧栏切换项目"),
+                                                        format!("{page_title}, switch projects in the sidebar"),
+                                                    ),
+                                                    onclick: move |_| {
+                                                        let open = !graph_projects_open();
+                                                        graph_projects_open.set(open);
+                                                        focus_id(if open { "sidebar-projects" } else { "graph-project-trigger" });
+                                                    },
+                                                    span { class: "graph-title-text", "{page_title}" }
+                                                    Icon { name: project_trigger_icon, size: 17 }
+                                                }
+                                            }
+                                            span { class: "graph-title-text graph-title-label", "{page_title}" }
+                                        }
+                                    } else {
+                                        div { class: "eyebrow", "{eyebrow}" }
+                                        h1 { class: "page-title", "{page_title}" }
+                                    }
                                     p { class: "page-subtitle", "{page_subtitle}" }
                                 }
                                 div { class: "topbar-actions",
@@ -858,36 +944,6 @@ fn App() -> Element {
                                 }
                             }
 
-                            if normalized_view == View::Graph {
-                                div { class: "graph-projects", role: "tablist", aria_label: tr("选择要查看的依赖图谱项目", "Choose the project whose graph to view"),
-                                    for list in lists.clone() {
-                                        {
-                                            let chip_id = list.id;
-                                            let chip_class = if graph_project_value == chip_id {
-                                                "project-chip active"
-                                            } else {
-                                                "project-chip"
-                                            };
-                                            let chip_selected = if graph_project_value == chip_id { "true" } else { "false" };
-                                            let chip_name = list.name.clone();
-                                            let chip_color = list.color.clone();
-                                            rsx! {
-                                                button {
-                                                    key: "graph-project-{chip_id}",
-                                                    class: "{chip_class}",
-                                                    role: "tab",
-                                                    aria_selected: "{chip_selected}",
-                                                    title: "{chip_name}",
-                                                    onclick: move |_| graph_project.set(chip_id),
-                                                    span { class: "project-chip-dot", style: "background: {chip_color};" }
-                                                    span { class: "project-chip-name", "{chip_name}" }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
                             if show_composer {
                                 div { class: "composer-dock",
                                     Composer {
@@ -919,7 +975,7 @@ fn App() -> Element {
                                 }
                             }
 
-                            if normalized_view == View::Graph {
+                            if in_graph {
                                 if search_active && visible.is_empty() {
                                     EmptyState {
                                         view: normalized_view.clone(),
@@ -943,7 +999,7 @@ fn App() -> Element {
                                         on_edit: move |todo| open_modal(ModalState::EditTodo(todo)),
                                         on_toggle: move |id| toggle_todo(id),
                                         on_open_all: move |_| select_view(View::List(graph_project_value)),
-                                        on_open_project: move |id| graph_project.set(id),
+                                        on_open_project: move |id| select_graph_project(id),
                                         on_export_image: move |result: Result<String, String>| match result {
                                             Ok(path) => toast_now(
                                                 toast,
@@ -1415,17 +1471,15 @@ fn view_header(
         View::Graph => {
             let (scope_todos, scope_dependencies) =
                 project_graph_scope(todos, dependencies, graph_project);
-            let mut stats = graph_stats(&scope_todos, &scope_dependencies);
+            let stats = graph_stats(&scope_todos, &scope_dependencies);
             let external_links =
                 external_project_links(&scope_todos, todos, dependencies, graph_project);
-            if !external_links.is_empty() {
-                let mut involved = involved_task_ids(&scope_dependencies);
-                for link in &external_links {
-                    involved.extend(link.waiting.iter().copied());
-                    stats.edge_count += link.links.len();
-                }
-                stats.involved_tasks = involved.len();
-            }
+            let task_count = scope_todos.len();
+            let edge_count = stats.edge_count
+                + external_links
+                    .iter()
+                    .map(|link| link.links.len())
+                    .sum::<usize>();
             let title = lists
                 .iter()
                 .find(|list| list.id == graph_project)
@@ -1436,57 +1490,15 @@ fn view_header(
                     )
                 })
                 .unwrap_or_else(|| tr("依赖图谱", "Dependency graph").to_string());
-            let scope_name = lists
-                .iter()
-                .find(|list| list.id == graph_project)
-                .map(|list| list.name.clone());
-            let subtitle = if stats.edge_count == 0 {
-                match &scope_name {
-                    Some(name) => tf(
-                        format!(
-                            "「{name}」中还没有依赖关系。编辑项目里的任务并添加前置依赖，关系图会自动生成。"
-                        ),
-                        format!(
-                            "\"{name}\" has no dependencies yet. Edit a task in this project and add prerequisites to build the graph."
-                        ),
-                    ),
-                    None => tr(
-                        "还没有依赖关系。编辑任务并添加前置依赖，就能在这里看到项目关系。",
-                        "No dependencies yet. Edit a task and add prerequisites to see the project graph here.",
-                    )
-                    .to_string(),
-                }
-            } else {
-                match &scope_name {
-                    Some(name) => tf(
-                        format!(
-                            "「{name}」：{} 个任务 · {} 条依赖；箭头由前置任务指向后续任务。",
-                            stats.involved_tasks, stats.edge_count
-                        ),
-                        format!(
-                            "\"{name}\": {} task{} · {} link{}; arrows point from a prerequisite to its dependents.",
-                            stats.involved_tasks,
-                            if stats.involved_tasks == 1 { "" } else { "s" },
-                            stats.edge_count,
-                            if stats.edge_count == 1 { "" } else { "s" }
-                        ),
-                    ),
-                    None => tf(
-                        format!(
-                            "{} 个任务 · {} 条依赖；箭头由前置任务指向后续任务。",
-                            stats.involved_tasks, stats.edge_count
-                        ),
-                        format!(
-                            "{} task{} · {} link{}; arrows point from a prerequisite to its dependents.",
-                            stats.involved_tasks,
-                            if stats.involved_tasks == 1 { "" } else { "s" },
-                            stats.edge_count,
-                            if stats.edge_count == 1 { "" } else { "s" }
-                        ),
-                    ),
-                }
-            };
-            ("DEPENDENCY MAP", title, subtitle)
+            let subtitle = tf(
+                format!("{task_count} 个任务 · {edge_count} 条依赖"),
+                format!(
+                    "{task_count} task{} · {edge_count} link{}",
+                    if task_count == 1 { "" } else { "s" },
+                    if edge_count == 1 { "" } else { "s" }
+                ),
+            );
+            ("", title, subtitle)
         }
         View::List(id) => {
             let name = lists

@@ -796,6 +796,40 @@ impl Database {
         self.snapshot()
     }
 
+    pub fn reorder_lists(&mut self, ids: &[i64]) -> Result<AppSnapshot, String> {
+        let current_ids: Vec<i64> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM lists ORDER BY position ASC, id ASC")
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, i64>(0))
+                .map_err(db_error)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db_error)?
+        };
+
+        let unique: BTreeSet<i64> = ids.iter().copied().collect();
+        let current: BTreeSet<i64> = current_ids.iter().copied().collect();
+        if unique.len() != ids.len() || unique != current {
+            return Err(t("db.list.order_invalid").to_string());
+        }
+        if current_ids == ids {
+            return self.snapshot();
+        }
+
+        let tx = self.conn.transaction().map_err(db_error)?;
+        for (position, id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE lists SET position = ?1 WHERE id = ?2",
+                params![position as i64, id],
+            )
+            .map_err(db_error)?;
+        }
+        Self::commit_change(tx, true)?;
+        self.snapshot()
+    }
+
     /// Deletes a custom list, moving its tasks to the inbox first so no work is
     /// silently lost.
     pub fn delete_list(&mut self, id: i64) -> Result<AppSnapshot, String> {
@@ -1533,6 +1567,48 @@ mod tests {
             .find(|todo| todo.id == task_id)
             .unwrap();
         assert_eq!(moved.list_id, INBOX_LIST_ID);
+    }
+
+    #[test]
+    fn reorders_lists_and_rejects_incomplete_orders() {
+        let mut db = Database::open_in_memory().unwrap();
+        let snapshot = db
+            .create_list(CreateListInput {
+                name: "阅读".into(),
+                color: "#C05DDB".into(),
+            })
+            .unwrap();
+        let ids: Vec<i64> = snapshot.lists.iter().map(|list| list.id).collect();
+        assert_eq!(ids.len(), 4);
+        let baseline = db.revision().unwrap();
+
+        let same = db.reorder_lists(&ids).unwrap();
+        assert_eq!(same.lists.iter().map(|l| l.id).collect::<Vec<_>>(), ids);
+        assert_eq!(db.revision().unwrap(), baseline);
+
+        let reversed: Vec<i64> = ids.iter().rev().copied().collect();
+        let reordered = db.reorder_lists(&reversed).unwrap();
+        assert_eq!(
+            reordered.lists.iter().map(|l| l.id).collect::<Vec<_>>(),
+            reversed
+        );
+        assert!(db.revision().unwrap() > baseline);
+
+        for invalid in [
+            ids[..3].to_vec(),
+            vec![ids[0], ids[0], ids[1], ids[2]],
+            vec![ids[0], ids[1], ids[2], 999],
+        ] {
+            let error = db.reorder_lists(&invalid).unwrap_err();
+            assert!(error.contains("项目排序无效"), "{error}");
+        }
+
+        // A rejected order leaves the stored order untouched.
+        let after = db.snapshot().unwrap();
+        assert_eq!(
+            after.lists.iter().map(|l| l.id).collect::<Vec<_>>(),
+            reversed
+        );
     }
 
     #[test]

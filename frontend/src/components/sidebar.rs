@@ -1,29 +1,113 @@
 use dioxus::prelude::*;
-use super_todo_core::{
-    graph_stats, list_open_count, project_graph_scope, view_counts, GithubSyncConfigView, Todo,
-    TodoDependency, TodoList, View, INBOX_LIST_ID,
-};
+use dioxus::web::WebEventExt;
+use super_todo_core::{view_counts, GithubSyncConfigView, Todo, TodoList, View};
 use wasm_bindgen::prelude::wasm_bindgen;
+use wasm_bindgen::JsCast;
 
 use crate::components::icons::Icon;
 use crate::components::project_menu::ProjectMenu;
+use crate::components::project_tree::ProjectList;
 use crate::components::theme_modal::Theme;
 use crate::i18n::{current_lang, tf, tr};
 
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_name = __superTodoSidebarCollapsed)]
-    fn sidebar_collapsed() -> bool;
+    pub(crate) fn sidebar_collapsed() -> bool;
 
     #[wasm_bindgen(js_name = __superTodoSetSidebarCollapsed)]
-    fn save_sidebar_collapsed(collapsed: bool);
+    pub(crate) fn save_sidebar_collapsed(collapsed: bool);
+
+    #[wasm_bindgen(js_name = __superTodoSidebarWidth)]
+    fn sidebar_width() -> i32;
+
+    #[wasm_bindgen(js_name = __superTodoSetSidebarWidth)]
+    fn save_sidebar_width(width: i32);
+}
+
+const DEFAULT_WIDTH: i32 = 320;
+const MIN_WIDTH: i32 = 240;
+const MAX_WIDTH: i32 = 440;
+
+#[component]
+fn SidebarResizeHandle(mut width: Signal<i32>) -> Element {
+    let mut drag = use_signal(|| None::<(i32, f64, i32)>);
+    let label = tr("调整侧栏宽度", "Resize sidebar");
+    let class = if drag().is_some() {
+        "sidebar-resize is-resizing"
+    } else {
+        "sidebar-resize"
+    };
+
+    rsx! {
+        div {
+            class: "{class}",
+            role: "separator",
+            tabindex: "0",
+            title: "{label}",
+            aria_label: "{label}",
+            aria_orientation: "vertical",
+            aria_valuemin: "{MIN_WIDTH}",
+            aria_valuemax: "{MAX_WIDTH}",
+            aria_valuenow: "{width}",
+            onpointerdown: move |event| {
+                let web_event = event.as_web_event();
+                if web_event.button() != 0 || drag().is_some() {
+                    return;
+                }
+                let Some(handle) = web_event.target().and_then(|target| target.dyn_into::<web_sys::Element>().ok()) else {
+                    return;
+                };
+                let pointer_id = web_event.pointer_id();
+                if handle.set_pointer_capture(pointer_id).is_ok() {
+                    drag.set(Some((pointer_id, event.client_coordinates().x, width())));
+                }
+            },
+            onpointermove: move |event| {
+                if let Some((pointer_id, start_x, start_width)) = drag() {
+                    if event.as_web_event().pointer_id() == pointer_id {
+                        let delta = (event.client_coordinates().x - start_x).round() as i32;
+                        width.set((start_width + delta).clamp(MIN_WIDTH, MAX_WIDTH));
+                    }
+                }
+            },
+            onpointerup: move |event| {
+                if drag().is_some_and(|(id, _, _)| id == event.as_web_event().pointer_id()) {
+                    drag.set(None);
+                    save_sidebar_width(width());
+                }
+            },
+            onlostpointercapture: move |event| {
+                if let Some((pointer_id, _, start_width)) = drag() {
+                    if event.as_web_event().pointer_id() == pointer_id {
+                        drag.set(None);
+                        width.set(start_width);
+                    }
+                }
+            },
+            onkeydown: move |event| {
+                let next = match event.key() {
+                    Key::ArrowLeft => width() - 16,
+                    Key::ArrowRight => width() + 16,
+                    Key::Home => MIN_WIDTH,
+                    Key::End => MAX_WIDTH,
+                    _ => return,
+                };
+                event.prevent_default();
+                if drag().is_none() {
+                    let next = next.clamp(MIN_WIDTH, MAX_WIDTH);
+                    width.set(next);
+                    save_sidebar_width(next);
+                }
+            },
+        }
+    }
 }
 
 #[component]
 pub fn Sidebar(
     lists: Vec<TodoList>,
     todos: Vec<Todo>,
-    dependencies: Vec<TodoDependency>,
     graph_project: i64,
     active_view: View,
     today_iso: String,
@@ -31,18 +115,24 @@ pub fn Sidebar(
     sync_config: GithubSyncConfigView,
     sync_running: bool,
     theme: Theme,
+    is_collapsed: bool,
+    on_toggle: EventHandler<()>,
     on_select: EventHandler<View>,
+    on_select_graph_project: EventHandler<i64>,
     on_new_list: EventHandler<()>,
     on_edit_list: EventHandler<TodoList>,
     on_delete_list: EventHandler<TodoList>,
+    on_reorder_lists: EventHandler<Vec<i64>>,
     on_open_sync: EventHandler<()>,
     on_open_theme: EventHandler<()>,
     on_open_language: EventHandler<()>,
 ) -> Element {
-    let mut collapsed = use_signal(|| sidebar_collapsed());
+    let width = use_signal(|| match sidebar_width() {
+        0 => DEFAULT_WIDTH,
+        saved => saved.clamp(MIN_WIDTH, MAX_WIDTH),
+    });
     let mut config_menu = use_signal(|| false);
     let mut project_filter = use_signal(String::new);
-    let is_collapsed = collapsed();
     let toggle_label = if is_collapsed {
         tr("展开侧栏", "Expand sidebar")
     } else {
@@ -54,9 +144,11 @@ pub fn Sidebar(
         "chevron-left"
     };
     let counts = view_counts(&todos, &today_iso);
-    let (graph_todos, graph_dependencies) =
-        project_graph_scope(&todos, &dependencies, graph_project);
-    let graph = graph_stats(&graph_todos, &graph_dependencies);
+    let graph_task_count = todos
+        .iter()
+        .filter(|todo| todo.list_id == graph_project)
+        .count();
+    let in_graph = active_view == View::Graph;
     let progress_project = match active_view {
         View::List(id) => Some(id),
         View::Graph => Some(graph_project),
@@ -65,15 +157,10 @@ pub fn Sidebar(
     // Long project lists get a filter box and a total count; shorter ones
     // stay a plain list.
     let many_projects = lists.len() > 6;
-    let query = project_filter().trim().to_lowercase();
-    let visible_lists: Vec<&TodoList> = lists
-        .iter()
-        .filter(|list| query.is_empty() || list.name.to_lowercase().contains(&query))
-        .collect();
     // Keep the selected project visible inside its own scroll area, both when
     // it is picked elsewhere (progress, graph) and after the list re-renders.
-    use_effect(use_reactive!(|active_view| {
-        let _ = &active_view;
+    use_effect(use_reactive!(|(progress_project, is_collapsed)| {
+        let _ = (progress_project, is_collapsed);
         spawn(async move {
             let _ = document::eval(
                 "requestAnimationFrame(() => requestAnimationFrame(() => { const row = document.querySelector('.project-list .list-row.active'); const box = row && row.closest('.project-list'); if (!box) return; const r = row.getBoundingClientRect(), b = box.getBoundingClientRect(), pad = 6; if (box.scrollHeight > box.clientHeight + 1) { if (r.top < b.top + pad) box.scrollTop -= b.top + pad - r.top; else if (r.bottom > b.bottom - pad) box.scrollTop += r.bottom - b.bottom + pad; } if (box.scrollWidth > box.clientWidth + 1) { if (r.left < b.left + pad) box.scrollLeft -= b.left + pad - r.left; else if (r.right > b.right - pad) box.scrollLeft += r.right - b.right + pad; } }));",
@@ -138,7 +225,7 @@ pub fn Sidebar(
             View::Graph,
             "graph",
             tr("依赖图谱", "Dependency graph"),
-            graph.involved_tasks,
+            graph_task_count,
         ),
         (
             View::Completed,
@@ -156,8 +243,11 @@ pub fn Sidebar(
         (false, false) => "sidebar",
     };
     rsx! {
-        aside { class: "{sidebar_class}",
+        aside { class: "{sidebar_class}", style: "--sidebar-width: {width}px;",
             div { class: "sidebar-glow" }
+            if !is_collapsed {
+                SidebarResizeHandle { width }
+            }
 
             div { class: "brand",
                 div { class: "brand-mark",
@@ -186,10 +276,8 @@ pub fn Sidebar(
                     aria_label: "{toggle_label}",
                     aria_expanded: !is_collapsed,
                     onclick: move |_| {
-                        let next = !collapsed();
-                        collapsed.set(next);
                         config_menu.set(false);
-                        save_sidebar_collapsed(next);
+                        on_toggle.call(());
                     },
                     Icon { name: toggle_icon, size: 18 }
                 }
@@ -222,7 +310,7 @@ pub fn Sidebar(
                     }
                 }
 
-                div { class: "sidebar-section lists-section",
+                div { class: "sidebar-section lists-section", id: "sidebar-projects", tabindex: "-1",
                     div { class: "section-heading",
                         span { class: "section-title",
                             span { class: "section-caption", {tr("我的项目", "My projects")} }
@@ -268,63 +356,27 @@ pub fn Sidebar(
                         }
                     }
 
-                    div { class: "project-list",
-                    for list in visible_lists.iter().copied() {
-                        {
-                            let list_id = list.id;
-                            let name = list.name.clone();
-                            let initial = name.chars().next().map(|c| c.to_string()).unwrap_or_default();
-                            let color = list.color.clone();
-                            let open_count = list_open_count(&todos, list_id);
-                            let can_delete = list_id != INBOX_LIST_ID;
-                            let is_active = matches!(&active_view, View::List(id) if *id == list_id);
-                            let edit_value = list.clone();
-                            let delete_value = list.clone();
-                            rsx! {
-                                div {
-                                    key: "{list_id}",
-                                    class: if is_active { "list-row active" } else { "list-row" },
-                                    button {
-                                        class: if is_active { "list-main active" } else { "list-main" },
-                                        title: "{name}",
-                                        aria_label: "{name}",
-                                        aria_current: if is_active { "page" } else { "false" },
-                                        onclick: move |_| {
-                                            project_filter.set(String::new());
-                                            on_select.call(View::List(list_id));
-                                        },
-                                        span { class: "list-dot", style: "background: {color};" }
-                                        span { class: "list-initial", aria_hidden: "true", "{initial}" }
-                                        span { class: "list-name", "{name}" }
-                                        if open_count > 0 {
-                                            span { class: "list-count", "{open_count}" }
-                                        }
-                                    }
-                                    div { class: "list-actions",
-                                        button {
-                                            class: "icon-btn list-action",
-                                            title: tr("编辑项目", "Edit project"),
-                                            aria_label: tr("编辑项目", "Edit project"),
-                                            onclick: move |_| on_edit_list.call(edit_value.clone()),
-                                            Icon { name: "edit", size: 13 }
-                                        }
-                                        if can_delete {
-                                            button {
-                                                class: "icon-btn list-action danger",
-                                                title: tr("删除项目", "Delete project"),
-                                                aria_label: tr("删除项目", "Delete project"),
-                                                onclick: move |_| on_delete_list.call(delete_value.clone()),
-                                                Icon { name: "trash", size: 13 }
-                                            }
-                                        }
-                                    }
-                                }
+                    ProjectList {
+                        lists: lists.clone(),
+                        todos: todos.clone(),
+                        active_id: progress_project,
+                        query: project_filter(),
+                        show_task_shortcut: in_graph,
+                        on_select: move |id| {
+                            project_filter.set(String::new());
+                            if in_graph {
+                                on_select_graph_project.call(id);
+                            } else {
+                                on_select.call(View::List(id));
                             }
-                        }
-                    }
-                    if visible_lists.is_empty() {
-                        div { class: "project-empty", {tr("没有匹配的项目", "No matching projects")} }
-                    }
+                        },
+                        on_open_tasks: move |id| {
+                            project_filter.set(String::new());
+                            on_select.call(View::List(id));
+                        },
+                        on_edit_list: move |list| on_edit_list.call(list),
+                        on_delete_list: move |list| on_delete_list.call(list),
+                        on_reorder_lists: move |ids| on_reorder_lists.call(ids),
                     }
                 }
             }

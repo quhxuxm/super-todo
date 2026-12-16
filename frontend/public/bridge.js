@@ -6,6 +6,7 @@
   const THEME_KEY = "__super_todo_theme_v1";
   const LANG_KEY = "__super_todo_lang_v1";
   const SIDEBAR_KEY = "__super_todo_sidebar_collapsed";
+  const SIDEBAR_WIDTH_KEY = "__super_todo_sidebar_width_v1";
   const GRAPH_POSITIONS_KEY = "__super_todo_graph_positions_v1";
   const GRAPH_LAYOUT_KEY = "__super_todo_graph_layout_v1";
   const THEMES = {
@@ -69,6 +70,21 @@
   window.__superTodoSetSidebarCollapsed = function (collapsed) {
     try {
       localStorage.setItem(SIDEBAR_KEY, String(collapsed));
+    } catch (_) {}
+  };
+
+  window.__superTodoSidebarWidth = function () {
+    try {
+      const width = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+      return Number.isInteger(width) && width > 0 && width <= 0x7fffffff ? width : 0;
+    } catch (_) {
+      return 0;
+    }
+  };
+
+  window.__superTodoSetSidebarWidth = function (width) {
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(width));
     } catch (_) {}
   };
 
@@ -824,6 +840,26 @@
           const clean = cleanList(input, input.id);
           list.name = clean.name;
           list.color = clean.color;
+          break;
+        }
+        case "reorder_lists": {
+          const ids = Array.isArray(args.ids) ? args.ids.map(Number) : [];
+          const current = db.lists
+            .slice()
+            .sort((a, b) => a.position - b.position || a.id - b.id)
+            .map((list) => list.id);
+          const unique = new Set(ids);
+          if (
+            ids.length !== unique.size ||
+            ids.length !== current.length ||
+            ids.some((id) => !current.includes(id))
+          ) {
+            throw "项目排序无效";
+          }
+          ids.forEach((id, position) => {
+            const list = db.lists.find((item) => item.id === id);
+            if (list) list.position = position;
+          });
           break;
         }
         case "complete_list": {

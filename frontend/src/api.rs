@@ -108,6 +108,10 @@ pub async fn update_list(input: UpdateListInput) -> Result<AppSnapshot, String> 
     call("update_list", json!({ "input": input })).await
 }
 
+pub async fn reorder_lists(ids: Vec<i64>) -> Result<AppSnapshot, String> {
+    call("reorder_lists", json!({ "ids": ids })).await
+}
+
 pub async fn complete_list(id: i64) -> Result<AppSnapshot, String> {
     call("complete_list", json!({ "id": id })).await
 }
