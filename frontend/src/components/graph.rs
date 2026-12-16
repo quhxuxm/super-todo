@@ -1030,7 +1030,6 @@ pub fn GraphView(
                 span { class: "hint-icon", Icon { name: "graph", size: 20 } }
                 div {
                     p { "{project_name} · {scoped_todos.len()} 个任务 · {visible_deps.len()} 条依赖" }
-                    span { class: "hint-description", "悬停聚焦依赖链路，双击或轻点任务查看详情。" }
                 }
             }
         }
@@ -1170,28 +1169,23 @@ pub fn GraphView(
                 }
             }
             div { class: "graph-legend",
-                span { class: "legend-title", "依赖流向" }
+                span { class: "legend-title", "流向" }
                 span { class: "legend-item",
                     span { class: "legend-line done" }
-                    "前置已完成"
+                    "已完成"
                 }
                 span { class: "legend-item",
                     span { class: "legend-line blocking" }
-                    "前置未完成"
+                    "未完成"
                 }
                 span { class: "legend-item",
                     span { class: "legend-line risk" }
-                    "风险关联"
+                    "风险"
                 }
                 span { class: "legend-item",
                     span { class: "legend-line critical" }
-                    "关键路径"
+                    "关键"
                 }
-                span { class: "legend-item",
-                    span { class: "legend-tag", Icon { name: "external", size: 11 } "外部" }
-                    "等待其他人或外部条件"
-                }
-                span { class: "legend-hint", "拖拽任务调整位置 · 拖拽空白平移 · 悬停聚焦链路 · 双击查看详情" }
                 div { class: "graph-controls",
                     button {
                         class: "graph-control",

@@ -1142,22 +1142,10 @@
         ctx.fillText(label, lx + 28, legendY + 1.5);
         lx += 28 + ctx.measureText(label).width + 18;
       };
-      legendLine(pal.done, [], "前置已完成");
-      legendLine(pal.blocking, [5, 5], "前置未完成");
-      legendLine(pal.risk, [7, 4], "风险关联");
-      legendLine(pal.critical, [], "关键路径");
-      ctx.font = "700 10.5px " + GRAPH_FONT;
-      const extLabel = "外部";
-      const extW = ctx.measureText(extLabel).width + 17;
-      roundRect(lx, legendY - 8, extW, 18, 9);
-      ctx.fillStyle = pal.extBadge;
-      ctx.fill();
-      ctx.fillStyle = pal.extText;
-      ctx.fillText(extLabel, lx + 10, legendY + 1.5);
-      lx += extW + 8;
-      ctx.font = "500 11.5px " + GRAPH_FONT;
-      ctx.fillStyle = pal.muted;
-      ctx.fillText("等待其他人或外部条件", lx, legendY + 1.5);
+      legendLine(pal.done, [], "已完成");
+      legendLine(pal.blocking, [5, 5], "未完成");
+      legendLine(pal.risk, [7, 4], "风险");
+      legendLine(pal.critical, [], "关键");
       ctx.restore();
 
       return (canvas.toDataURL("image/png").split(",")[1] || "");
