@@ -889,17 +889,19 @@ fn App() -> Element {
                             }
 
                             if show_composer {
-                                Composer {
-                                    lists: lists.clone(),
-                                    placeholder: placeholder.to_string(),
-                                    title: quick_title,
-                                    list_id: quick_list,
-                                    priority: quick_priority,
-                                    due_date: quick_due,
-                                    today: today.clone(),
-                                    submitting: submitting(),
-                                    error: composer_error(),
-                                    on_submit: move |_| submit_quick(()),
+                                div { class: "composer-dock",
+                                    Composer {
+                                        lists: lists.clone(),
+                                        placeholder: placeholder.to_string(),
+                                        title: quick_title,
+                                        list_id: quick_list,
+                                        priority: quick_priority,
+                                        due_date: quick_due,
+                                        today: today.clone(),
+                                        submitting: submitting(),
+                                        error: composer_error(),
+                                        on_submit: move |_| submit_quick(()),
+                                    }
                                 }
                             }
 
