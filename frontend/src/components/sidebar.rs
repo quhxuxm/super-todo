@@ -38,6 +38,7 @@ pub fn Sidebar(
     on_open_theme: EventHandler<()>,
 ) -> Element {
     let mut collapsed = use_signal(|| sidebar_collapsed());
+    let mut config_menu = use_signal(|| false);
     let mut project_filter = use_signal(String::new);
     let is_collapsed = collapsed();
     let toggle_label = if is_collapsed {
@@ -118,6 +119,7 @@ pub fn Sidebar(
         (View::Completed, "completed", "已完成", counts.completed),
     ];
 
+    let menu_open = config_menu();
     rsx! {
         aside { class: if is_collapsed { "sidebar is-collapsed" } else { "sidebar" },
             div { class: "sidebar-glow" }
@@ -151,6 +153,7 @@ pub fn Sidebar(
                     onclick: move |_| {
                         let next = !collapsed();
                         collapsed.set(next);
+                        config_menu.set(false);
                         save_sidebar_collapsed(next);
                     },
                     Icon { name: toggle_icon, size: 18 }
@@ -286,25 +289,66 @@ pub fn Sidebar(
                 default_project: progress_project,
             }
 
-            button {
-                class: "sidebar-foot theme-foot",
-                title: "选择 GitHub 或 VS Code 风格",
-                aria_label: "打开界面风格设置",
-                onclick: move |_| on_open_theme.call(()),
-                span { class: "status-dot theme-dot" }
-                span { class: "theme-foot-label", "界面风格 · {theme.label()}" }
-                span { class: "theme-foot-icon", Icon { name: "palette", size: 14 } }
-            }
-
-            button {
-                class: "sidebar-foot sync-foot {sync_class}",
-                title: "{sync_title}",
-                aria_label: "打开 GitHub 同步设置",
-                onclick: move |_| on_open_sync.call(()),
-                span { class: "status-dot" }
-                span { class: "sync-foot-label", "{sync_label}" }
-                span { class: "sync-foot-icon", Icon { name: "cloud", size: 14 } }
-            }
+            div { class: "config-foot-wrap",
+                    if menu_open {
+                        div { class: "config-backdrop", onclick: move |_| config_menu.set(false) }
+                    }
+                    button {
+                        class: if menu_open { "config-foot open" } else { "config-foot" },
+                        r#type: "button",
+                        title: "打开设置",
+                        aria_label: "打开设置",
+                        aria_haspopup: "menu",
+                        aria_expanded: if menu_open { "true" } else { "false" },
+                        aria_controls: "config-menu",
+                        onclick: move |_| config_menu.set(!menu_open),
+                        span { class: "config-foot-icon", aria_hidden: "true", Icon { name: "settings", size: 15 } }
+                        span { class: "config-foot-label", "设置" }
+                        span { class: "config-foot-chevron", aria_hidden: "true",
+                            Icon { name: "chevron-up", size: 13 }
+                        }
+                    }
+                    if menu_open {
+                        div { class: "config-menu", id: "config-menu", role: "menu", aria_label: "设置",
+                            button {
+                                class: "config-item",
+                                r#type: "button",
+                                role: "menuitem",
+                                title: "选择 GitHub 或 VS Code 风格",
+                                onclick: move |_| {
+                                    config_menu.set(false);
+                                    on_open_theme.call(());
+                                },
+                                span { class: "status-dot theme-dot" }
+                                span { class: "config-item-copy",
+                                    span { class: "config-item-title", "界面风格" }
+                                    span { class: "config-item-value", "{theme.label()}" }
+                                }
+                                span { class: "config-item-icon", aria_hidden: "true",
+                                    Icon { name: "palette", size: 15 }
+                                }
+                            }
+                            button {
+                                class: "config-item sync-item {sync_class}",
+                                r#type: "button",
+                                role: "menuitem",
+                                title: "{sync_title}",
+                                onclick: move |_| {
+                                    config_menu.set(false);
+                                    on_open_sync.call(());
+                                },
+                                span { class: "status-dot" }
+                                span { class: "config-item-copy",
+                                    span { class: "config-item-title", "GitHub 同步" }
+                                    span { class: "config-item-value", "{sync_label}" }
+                                }
+                                span { class: "config-item-icon", aria_hidden: "true",
+                                    Icon { name: "cloud", size: 15 }
+                                }
+                            }
+                        }
+                    }
+                }
         }
     }
 }

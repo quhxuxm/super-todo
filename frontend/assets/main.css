@@ -727,15 +727,132 @@ button:focus-visible {
     color: rgba(244, 239, 230, 0.46);
 }
 
-.sidebar-foot {
-    display: flex;
+.config-foot-wrap {
+    position: relative;
     flex-shrink: 0;
+    padding-top: 8px;
+}
+
+.config-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 4;
+}
+
+.config-foot {
+    position: relative;
+    z-index: 1;
+    display: flex;
     align-items: center;
-    gap: 7px;
-    padding: 13px 4px 0;
-    font-size: 11px;
+    gap: 8px;
+    width: 100%;
+    padding: 9px 8px;
+    border-radius: 10px;
+    text-align: left;
+    font-size: 11.5px;
+    font-weight: 500;
     letter-spacing: 0.02em;
-    color: rgba(244, 239, 230, 0.34);
+    color: rgba(244, 239, 230, 0.46);
+    transition: background 0.16s ease, color 0.16s ease;
+}
+
+.config-foot:hover,
+.config-foot.open {
+    background: rgba(255, 255, 255, 0.07);
+    color: rgba(255, 249, 240, 0.86);
+}
+
+.config-foot-icon {
+    display: inline-flex;
+    flex: none;
+    opacity: 0.85;
+}
+
+.config-foot-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.config-foot-chevron {
+    display: inline-flex;
+    flex: none;
+    opacity: 0.6;
+    transition: transform 0.16s ease;
+}
+
+.config-foot.open .config-foot-chevron {
+    transform: rotate(180deg);
+}
+
+.config-menu {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: calc(100% + 2px);
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 5px;
+    border: 1px solid var(--t-border-strong, rgba(255, 255, 255, 0.17));
+    border-radius: 12px;
+    background: var(--t-surface, var(--sidebar-soft));
+    box-shadow: var(--t-shadow, 0 12px 30px rgba(0, 0, 0, 0.38));
+}
+
+.config-item {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    padding: 8px;
+    border-radius: 8px;
+    text-align: left;
+    transition: background 0.15s ease;
+}
+
+.config-item:hover,
+.config-item:focus-visible {
+    background: var(--t-surface-3, rgba(255, 255, 255, 0.1));
+}
+
+.config-item:focus-visible {
+    outline: 1px solid var(--coral);
+    outline-offset: -1px;
+}
+
+.config-item .status-dot {
+    flex: none;
+}
+
+.config-item-copy {
+    display: grid;
+    flex: 1;
+    gap: 1px;
+    min-width: 0;
+}
+
+.config-item-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--t-text, #fff9f0);
+}
+
+.config-item-value {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    color: var(--t-muted, #bcb2a6);
+}
+
+.config-item-icon {
+    display: inline-flex;
+    flex: none;
+    color: var(--t-muted, #bcb2a6);
 }
 
 .status-dot {
@@ -784,9 +901,8 @@ button:focus-visible {
         .list-actions,
         .section-count,
         .progress-card,
-        .theme-foot-label,
-        .theme-dot,
-        .sync-foot-label
+        .config-foot-label,
+        .config-foot-chevron
     ) {
         display: none;
     }
@@ -849,7 +965,7 @@ button:focus-visible {
         padding: 0;
     }
 
-    .sidebar.is-collapsed :is(.nav-item, .list-main, .sidebar-add, .sidebar-foot) {
+    .sidebar.is-collapsed :is(.nav-item, .list-main, .sidebar-add, .config-foot) {
         justify-content: center;
         width: 42px;
         height: 42px;
@@ -878,27 +994,18 @@ button:focus-visible {
         box-shadow: none;
     }
 
-    .sidebar.is-collapsed .sidebar-foot {
+    .sidebar.is-collapsed .config-foot-wrap {
         align-self: center;
         margin-top: 4px;
     }
 
-    .sidebar.is-collapsed .sync-foot .status-dot {
-        position: absolute;
-        top: 8px;
-        right: 7px;
-        width: 5px;
-        height: 5px;
-    }
-
-    .sidebar.is-collapsed :is(.theme-foot-icon, .sync-foot-icon) {
-        display: inline-flex;
-        opacity: 1;
-    }
-
-    .sidebar.is-collapsed :is(.theme-foot-icon, .sync-foot-icon) .icon {
-        width: 18px;
-        height: 18px;
+    /* The rail is too narrow for a popup, so the menu opens beside it. */
+    .sidebar.is-collapsed .config-menu {
+        position: fixed;
+        left: 76px;
+        right: auto;
+        bottom: 14px;
+        width: 236px;
     }
 }
 
@@ -4383,66 +4490,33 @@ button:focus-visible {
    GitHub sync
    ========================================================================== */
 
-.sync-foot {
-    width: 100%;
-    margin-top: 8px;
-    padding: 9px 8px;
-    border-radius: 10px;
-    text-align: left;
-    color: rgba(244, 239, 230, 0.44);
-    transition: background 0.16s ease, color 0.16s ease;
-}
-
-.sync-foot:hover {
-    background: rgba(255, 255, 255, 0.06);
-    color: rgba(255, 249, 240, 0.82);
-}
-
-.sync-foot-label {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.sync-foot-icon {
-    display: inline-flex;
-    flex: none;
-    opacity: 0.55;
-}
-
-.sync-foot.sync-idle .status-dot {
+.config-item.sync-idle .status-dot {
     background: rgba(244, 239, 230, 0.3);
     box-shadow: none;
 }
 
-.sync-foot.sync-running {
-    color: rgba(246, 200, 132, 0.85);
-}
-
-.sync-foot.sync-running .status-dot {
+.config-item.sync-running .status-dot {
     background: #f0b35a;
     box-shadow: 0 0 0 3px rgba(240, 179, 90, 0.18);
     animation: pulseDot 1.1s ease-in-out infinite;
 }
 
-.sync-foot.sync-ok {
-    color: rgba(150, 215, 183, 0.8);
+.config-item.sync-running .config-item-value {
+    color: #f6c884;
 }
 
-.sync-foot.sync-ok .status-dot {
+.config-item.sync-ok .status-dot {
     background: #63b98b;
     box-shadow: 0 0 0 3px rgba(99, 185, 139, 0.16);
 }
 
-.sync-foot.sync-error {
-    color: #ffaf9b;
-}
-
-.sync-foot.sync-error .status-dot {
+.config-item.sync-error .status-dot {
     background: #ff8d70;
     box-shadow: 0 0 0 3px rgba(255, 141, 112, 0.18);
+}
+
+.config-item.sync-error .config-item-value {
+    color: #ffaf9b;
 }
 
 .sync-modal {
@@ -4754,25 +4828,38 @@ button:focus-visible {
         grid-column: 1 / -1;
     }
 
-    /* Sync and theme become icon buttons beside the brand, so the progress
-       card gets the whole last row. */
-    .sidebar > .theme-foot {
+    /* Settings become a single icon button beside the brand; the menu drops
+       down from it, so the progress card keeps the whole last row. */
+    .sidebar > .config-foot-wrap {
         position: absolute;
         top: calc(7px + env(safe-area-inset-top, 0px));
         right: 14px;
+        z-index: 3;
+        padding: 0;
+    }
+
+    .config-foot {
         justify-content: center;
-        gap: 5px;
         width: 36px;
         height: 36px;
-        margin: 0;
         padding: 0;
         border-radius: 12px;
         border: 1px solid rgba(255, 255, 255, 0.08);
         background: rgba(255, 255, 255, 0.07);
+        color: rgba(244, 239, 230, 0.72);
     }
 
-    .theme-foot-label {
+    .config-foot-label,
+    .config-foot-chevron {
         display: none;
+    }
+
+    .config-menu {
+        left: auto;
+        right: 0;
+        top: calc(100% + 8px);
+        bottom: auto;
+        width: 240px;
     }
 
     .sidebar-glow {
@@ -4784,7 +4871,7 @@ button:focus-visible {
     }
 
     .brand {
-        padding: 0 104px 6px 2px;
+        padding: 0 58px 6px 2px;
         gap: 9px;
     }
 
@@ -4801,56 +4888,6 @@ button:focus-visible {
 
     .brand-date {
         display: none;
-    }
-
-    .sidebar > .sync-foot {
-        position: absolute;
-        top: calc(7px + env(safe-area-inset-top, 0px));
-        right: 60px;
-        justify-content: center;
-        width: 36px;
-        height: 36px;
-        margin: 0;
-        padding: 0;
-        border-radius: 12px;
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        background: rgba(255, 255, 255, 0.07);
-        color: rgba(244, 239, 230, 0.72);
-    }
-
-    .sidebar > .sync-foot.sync-ok {
-        color: #9bd6b7;
-    }
-
-    .sidebar > .sync-foot.sync-error {
-        color: #ffaf9b;
-    }
-
-    .sidebar > .sync-foot.sync-running {
-        color: #f6c884;
-    }
-
-    .sync-foot-label,
-    .sidebar > .sync-foot .status-dot {
-        display: none;
-    }
-
-    /* Syncing, synced and failed states stay readable; the idle hint does
-       not need the space. */
-    .sidebar > .sync-foot:not(.sync-idle) {
-        width: auto;
-        padding: 0 9px;
-        gap: 6px;
-    }
-
-    .sidebar > .sync-foot:not(.sync-idle) .sync-foot-label {
-        display: inline;
-        max-width: 128px;
-        font-size: 10.5px;
-    }
-
-    .sync-foot-icon {
-        opacity: 0.85;
     }
 
     .sidebar-scroll {
@@ -6492,7 +6529,7 @@ button:focus-visible {
 :root[data-theme]:not([data-theme="paper"]) .section-caption,
 :root[data-theme]:not([data-theme="paper"]) .progress-label,
 :root[data-theme]:not([data-theme="paper"]) .progress-note,
-:root[data-theme]:not([data-theme="paper"]) .sidebar-foot {
+:root[data-theme]:not([data-theme="paper"]) .config-foot {
     color: var(--t-sidebar-muted);
 }
 
@@ -7631,25 +7668,6 @@ button:focus-visible {
 
 /* Appearance dialog ------------------------------------------------------ */
 
-.theme-foot {
-    width: 100%;
-    margin-top: 8px;
-    padding: 8px;
-    border-radius: 10px;
-    text-align: left;
-    font-size: 11.5px;
-    line-height: 1.5;
-    color: #a1988a;
-}
-
-.theme-foot:hover {
-    background: rgba(255, 255, 255, 0.06);
-}
-
-:root[data-theme]:not([data-theme="paper"]) .theme-foot:hover {
-    background: var(--t-sidebar-hover);
-}
-
 .theme-actions {
     display: flex;
     justify-content: flex-end;
@@ -7661,19 +7679,6 @@ button:focus-visible {
 .theme-dot {
     background: var(--coral);
     box-shadow: 0 0 0 3px rgba(232, 102, 61, 0.14);
-}
-
-.theme-foot .theme-foot-label {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.theme-foot-label,
-.theme-foot-icon {
-    pointer-events: none;
 }
 
 .theme-modal {
