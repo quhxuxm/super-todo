@@ -1732,15 +1732,15 @@ button:focus-visible {
 
 
 .external-toggle:hover {
-    border-color: #b9a4f0;
+    border-color: #7db8f0;
     color: var(--ink);
 }
 
 .external-toggle.active {
-    border-color: #6a3fd0;
-    background: #6a3fd0;
+    border-color: #0b6bcb;
+    background: #0b6bcb;
     color: #fff;
-    box-shadow: 0 3px 12px rgba(106, 63, 208, 0.34);
+    box-shadow: 0 3px 12px rgba(11, 107, 203, 0.34);
 }
 
 
@@ -3450,15 +3450,15 @@ button:focus-visible {
 }
 
 /* External tasks wait on other people and cannot be pushed from here, so they
-   get a vivid violet frame, a solid badge and a solid status chip. */
+   get a vivid azure frame, a solid badge and a solid status chip. */
 .graph-node.external {
-    border: 2px solid #6a3fd0;
-    background: #f0e9ff;
-    box-shadow: 0 0 0 3px rgba(106, 63, 208, 0.2), 0 8px 18px rgba(106, 63, 208, 0.18);
+    border: 2px solid #0b6bcb;
+    background: #e4f1fd;
+    box-shadow: 0 0 0 3px rgba(11, 107, 203, 0.2), 0 8px 18px rgba(11, 107, 203, 0.18);
 }
 
 .graph-node.external:not(.state-completed):not(.state-blocked) .node-status {
-    background: #6a3fd0;
+    background: #0b6bcb;
     color: #fff;
 }
 
@@ -3529,7 +3529,7 @@ button:focus-visible {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    background: #6a3fd0;
+    background: #0b6bcb;
     color: #fff;
     font-weight: 700;
     white-space: nowrap;
@@ -3539,7 +3539,7 @@ button:focus-visible {
 .legend-tag,
 .inspector-external,
 .pill-external {
-    box-shadow: 0 2px 8px rgba(106, 63, 208, 0.32);
+    box-shadow: 0 2px 8px rgba(11, 107, 203, 0.32);
 }
 
 .node-external .icon,
@@ -3576,13 +3576,13 @@ button:focus-visible {
 }
 
 .pill-external {
-    background: #6a3fd0;
+    background: #0b6bcb;
     color: #fff;
     font-weight: 700;
 }
 
 .task-row.external {
-    border-left: 4px solid #6a3fd0;
+    border-left: 4px solid #0b6bcb;
     padding-left: 12px;
 }
 
@@ -7243,9 +7243,9 @@ button:focus-visible {
 }
 
 :root[data-theme]:not([data-theme="paper"]) .graph-node.external {
-    background: linear-gradient(rgba(124, 86, 230, 0.26), rgba(124, 86, 230, 0.26)), var(--t-surface);
-    border: 2px solid #b49bff;
-    box-shadow: 0 0 0 3px rgba(124, 86, 230, 0.3), var(--t-shadow);
+    background: linear-gradient(rgba(25, 118, 210, 0.26), rgba(25, 118, 210, 0.26)), var(--t-surface);
+    border: 2px solid #6bb6f5;
+    box-shadow: 0 0 0 3px rgba(25, 118, 210, 0.3), var(--t-shadow);
 }
 
 :root[data-theme]:not([data-theme="paper"]) .graph-node.external:not(.state-completed):not(.state-blocked) .node-status,
@@ -7254,13 +7254,13 @@ button:focus-visible {
 :root[data-theme]:not([data-theme="paper"]) .inspector-external,
 :root[data-theme]:not([data-theme="paper"]) .pill-external,
 :root[data-theme]:not([data-theme="paper"]) .external-toggle.active {
-    background: #7d55e6;
+    background: #1976d2;
     color: #fff;
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
 :root[data-theme]:not([data-theme="paper"]) .task-row.external {
-    border-left-color: #b49bff;
+    border-left-color: #6bb6f5;
 }
 
 :root[data-theme]:not([data-theme="paper"]) .external-toggle {
@@ -7270,8 +7270,8 @@ button:focus-visible {
 }
 
 :root[data-theme]:not([data-theme="paper"]) .external-toggle.active {
-    border-color: #b49bff;
-    background: #7d55e6;
+    border-color: #6bb6f5;
+    background: #1976d2;
     color: #fff;
 }
 
