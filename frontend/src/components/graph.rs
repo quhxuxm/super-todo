@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -61,6 +61,28 @@ struct NodeDrag {
     pointer: (f32, f32),
     position: (f32, f32),
     view_origin: (f32, f32),
+}
+
+/// A dependency change produced by dragging a connection on the canvas.
+/// `prerequisite_id` is the source of the arrow (the task that must be done
+/// first). `previous_dependent_id`, when set, loses that prerequisite;
+/// `next_dependent_id` gains it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DependencyChange {
+    pub prerequisite_id: i64,
+    pub previous_dependent_id: Option<i64>,
+    pub next_dependent_id: i64,
+}
+
+#[derive(Clone, Copy)]
+struct LinkDrag {
+    source_id: i64,
+    /// Some when an existing edge is being moved to a different dependent.
+    previous_dependent_id: Option<i64>,
+    pointer: (f64, f64),
+    origin: (f32, f32),
+    canvas: (f32, f32),
+    target: Option<i64>,
 }
 
 /// Resolves on the next animation frame.
@@ -128,6 +150,7 @@ fn mode_label(mode: GraphMode) -> &'static str {
     }
 }
 
+#[derive(Clone)]
 struct GraphNodeView {
     id: i64,
     title: String,
@@ -187,6 +210,11 @@ struct GraphEdgeView {
     critical: bool,
     critical_dimmed: bool,
     project: bool,
+    prerequisite_id: i64,
+    dependent_id: i64,
+    draggable: bool,
+    start: (f32, f32),
+    tip: (f32, f32),
 }
 
 /// Dependency map for one project: tasks are placed in topological columns
@@ -207,6 +235,7 @@ pub fn GraphView(
     on_toggle: EventHandler<i64>,
     on_open_all: EventHandler<()>,
     on_open_project: EventHandler<i64>,
+    on_relink: EventHandler<DependencyChange>,
     on_export_image: EventHandler<Result<String, String>>,
 ) -> Element {
     let mut selected = use_signal(|| None::<i64>);
@@ -242,6 +271,7 @@ pub fn GraphView(
     // Set to bring the view back to the top-left (top-down layouts start there).
     let mut scroll_home = use_signal(|| false);
     let mut drag_moved = use_signal(|| false);
+    let mut link_drag = use_signal(|| None::<LinkDrag>);
     let mut tap_target = use_signal(|| None::<i64>);
     let mut tap_at = use_signal(|| 0.0_f64);
     let mut exporting = use_signal(|| false);
@@ -257,6 +287,7 @@ pub fn GraphView(
         hovered.set(None);
         drag_state.set(None);
         drag_moved.set(false);
+        link_drag.set(None);
         tap_target.set(None);
         drag_bounds.set((0.0, 0.0, 0.0, 0.0));
         let mut loaded = HashMap::new();
@@ -499,6 +530,7 @@ pub fn GraphView(
     // pointer but stops a padding inside the viewport; once the pointer
     // reaches an edge zone the canvas scrolls under it instead.
     let loop_origin = canvas_origin.clone();
+    let link_origin = canvas_origin.clone();
     let update_drag = Rc::new(move |point: (f64, f64)| {
         let mut drag_moved = drag_moved;
         let mut manual_positions = manual_positions;
@@ -751,7 +783,7 @@ pub fn GraphView(
         ) else {
             continue;
         };
-        let (path, arrow_path) = match mode {
+        let (path, arrow_path, start, tip) = match mode {
             GraphMode::Horizontal => {
                 let start_x = source_x + NODE_WIDTH;
                 let start_y = source_y + NODE_HEIGHT / 2.0;
@@ -769,7 +801,7 @@ pub fn GraphView(
                     tip_y - 4.2,
                     tip_y + 4.2
                 );
-                (path, arrow_path)
+                (path, arrow_path, (start_x, start_y), (tip_x, tip_y))
             }
             GraphMode::Vertical | GraphMode::Tree => {
                 let start_x = source_x + NODE_WIDTH / 2.0;
@@ -788,7 +820,7 @@ pub fn GraphView(
                     tip_x - 4.2,
                     tip_x + 4.2
                 );
-                (path, arrow_path)
+                (path, arrow_path, (start_x, start_y), (tip_x, tip_y))
             }
             GraphMode::Star => {
                 // Straight edge between node borders with an arrow at the target.
@@ -830,7 +862,7 @@ pub fn GraphView(
                     base.0 - perp.0 * 4.2,
                     base.1 - perp.1 * 4.2
                 );
-                (path, arrow_path)
+                (path, arrow_path, start, tip)
             }
         };
 
@@ -877,6 +909,11 @@ pub fn GraphView(
             critical: edge.critical,
             critical_dimmed: show_critical && !edge.critical,
             project: edge.project,
+            prerequisite_id: edge.depends_on_id,
+            dependent_id: edge.todo_id,
+            draggable: !edge.project,
+            start,
+            tip,
         });
     }
     let focus_edges: Vec<GraphEdgeView> =
@@ -922,6 +959,9 @@ pub fn GraphView(
         }
         if hovered_id == Some(todo.id) {
             class.push_str(" hovered");
+        }
+        if link_drag().and_then(|drag| drag.target) == Some(todo.id) {
+            class.push_str(" link-target");
         }
         if focus_id.is_some() && !related.contains(&todo.id) {
             class.push_str(" dimmed");
@@ -983,6 +1023,46 @@ pub fn GraphView(
             critical_dimmed: show_critical && !on_critical,
         });
     }
+
+    // Translate a client pointer into canvas coordinates and find the task
+    // card underneath it. Hit testing in canvas space also works while the
+    // canvas is scrolled or zoomed, and avoids relying on pointer capture.
+    let hit_nodes = node_views.clone();
+    let update_link_drag = Rc::new(RefCell::new(move |point: (f64, f64)| {
+        let Some(mut drag) = link_drag() else {
+            return;
+        };
+        drag.pointer = point;
+        drag.target = None;
+        drag.canvas = (0.0, 0.0);
+        if let Some(element) = mounted().and_then(|data| data.try_as_web_event()) {
+            let rect = element.get_bounding_client_rect();
+            let (origin_x, origin_y) = link_origin.get();
+            let canvas = (
+                ((point.0 - rect.left() + element.scroll_left() as f64) / zoom_value as f64) as f32
+                    + origin_x,
+                ((point.1 - rect.top() + element.scroll_top() as f64) / zoom_value as f64) as f32
+                    + origin_y,
+            );
+            drag.canvas = canvas;
+            for node in hit_nodes.iter().rev() {
+                if node.id == drag.source_id
+                    || node.id == drag.previous_dependent_id.unwrap_or_default()
+                {
+                    continue;
+                }
+                if canvas.0 >= node.x
+                    && canvas.0 <= node.x + NODE_WIDTH
+                    && canvas.1 >= node.y
+                    && canvas.1 <= node.y + NODE_HEIGHT
+                {
+                    drag.target = Some(node.id);
+                    break;
+                }
+            }
+        }
+        link_drag.set(Some(drag));
+    }));
 
     // --------------------------------------------------------------- inspector
     let inspector: Option<(Todo, Vec<(Todo, bool)>, Vec<(Todo, bool)>, Vec<String>)> = selected_id
@@ -1490,6 +1570,10 @@ pub fn GraphView(
                         }
                     }
                 }
+                span { class: "graph-link-hint",
+                    Icon { name: "git-branch", size: 12 }
+                    {tr("拖拽连线改依赖", "Drag a line to relink")}
+                }
                 div { class: "graph-controls",
                     button {
                         class: "graph-control",
@@ -1680,6 +1764,11 @@ pub fn GraphView(
                     }
                 },
                 onpointermove: move |event| {
+                    if link_drag().is_some() {
+                        let point = event.client_coordinates();
+                        update_link_drag.borrow_mut()((point.x, point.y));
+                        return;
+                    }
                     if drag_state().is_some() {
                         let point = event.client_coordinates();
                         drag_pointer.set((point.x, point.y));
@@ -1707,6 +1796,22 @@ pub fn GraphView(
                     }
                 },
                 onpointerup: move |event| {
+                    if let Some(drag) = link_drag() {
+                        link_drag.set(None);
+                        if let Some(target_id) = drag.target {
+                            let already_linked = dependencies.iter().any(|edge| {
+                                edge.todo_id == target_id && edge.depends_on_id == drag.source_id
+                            });
+                            if !already_linked && drag.previous_dependent_id != Some(target_id) {
+                                on_relink.call(DependencyChange {
+                                    prerequisite_id: drag.source_id,
+                                    previous_dependent_id: drag.previous_dependent_id,
+                                    next_dependent_id: target_id,
+                                });
+                            }
+                        }
+                        return;
+                    }
                     if let Some(drag) = drag_state() {
                         drag_state.set(None);
                         if drag_moved() {
@@ -1721,6 +1826,10 @@ pub fn GraphView(
                     drag_origin.set(None);
                 },
                 onpointercancel: move |_| {
+                    if link_drag().is_some() {
+                        link_drag.set(None);
+                        return;
+                    }
                     if drag_state().is_some() {
                         drag_state.set(None);
                         persist_positions();
@@ -1731,6 +1840,10 @@ pub fn GraphView(
                     drag_origin.set(None);
                 },
                 onpointerleave: move |_| {
+                    if link_drag().is_some() {
+                        link_drag.set(None);
+                        return;
+                    }
                     if drag_state().is_some() {
                         drag_state.set(None);
                         persist_positions();
@@ -1754,7 +1867,7 @@ pub fn GraphView(
                         width: "{canvas_w}",
                         height: "{canvas_h}",
                         view_box: "0 0 {canvas_w} {canvas_h}",
-                        for edge in edges {
+                        for edge in &edges {
                             g { key: "{edge.key}",
                                 path { class: "{edge.class}", d: "{edge.path}" }
                                 path { class: "{edge.arrow_class}", d: "{edge.arrow_path}" }
@@ -1772,6 +1885,86 @@ pub fn GraphView(
                                 g { key: "focus-{edge.key}",
                                     path { class: "{edge.class}", d: "{edge.path}" }
                                     path { class: "{edge.arrow_class}", d: "{edge.arrow_path}" }
+                                }
+                            }
+                        }
+                    }
+
+                    // Invisible, generous hit areas let an existing edge be
+                    // grabbed anywhere along its length and retargeted.
+                    svg {
+                        class: "graph-edges graph-edges-links",
+                        width: "{canvas_w}",
+                        height: "{canvas_h}",
+                        view_box: "0 0 {canvas_w} {canvas_h}",
+                        for edge in edges.iter().filter(|edge| edge.draggable) {
+                            {
+                                let prerequisite_id = edge.prerequisite_id;
+                                let previous_dependent_id = edge.dependent_id;
+                                let origin = edge.start;
+                                let tip = edge.tip;
+                                let path = edge.path.clone();
+                                let edge_key = edge.key.clone();
+                                let move_update = update_link_drag.clone();
+                                let mut start_link = move |event: Event<dioxus::html::events::PointerData>| {
+                                    event.stop_propagation();
+                                    if event.trigger_button() != Some(MouseButton::Primary) {
+                                        return;
+                                    }
+                                    event.prevent_default();
+                                    let point = event.client_coordinates();
+                                    link_drag.set(Some(LinkDrag {
+                                        source_id: prerequisite_id,
+                                        previous_dependent_id: Some(previous_dependent_id),
+                                        pointer: (point.x, point.y),
+                                        origin,
+                                        canvas: origin,
+                                        target: None,
+                                    }));
+                                    move_update.borrow_mut()((point.x, point.y));
+                                };
+                                rsx! {
+                                    g { key: "hit-{edge_key}", onpointerdown: move |event| start_link(event),
+                                        path { class: "graph-edge-hit", d: "{path}" }
+                                        circle {
+                                            class: "graph-edge-grip",
+                                            cx: "{tip.0}",
+                                            cy: "{tip.1}",
+                                            r: "5",
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(drag) = link_drag() {
+                        {
+                            let (sx, sy) = drag.origin;
+                            let (tx, ty) = drag.canvas;
+                            let control_x = (tx - sx) * 0.5;
+                            let control_y = (ty - sy) * 0.5;
+                            let preview_path = if matches!(mode, GraphMode::Vertical | GraphMode::Tree) {
+                                format!(
+                                    "M {sx:.1} {sy:.1} C {sx:.1} {:.1}, {tx:.1} {:.1}, {tx:.1} {ty:.1}",
+                                    sy + control_y,
+                                    ty - control_y
+                                )
+                            } else {
+                                format!(
+                                    "M {sx:.1} {sy:.1} C {:.1} {sy:.1}, {:.1} {ty:.1}, {tx:.1} {ty:.1}",
+                                    sx + control_x,
+                                    tx - control_x
+                                )
+                            };
+                            rsx! {
+                                svg {
+                                    class: "graph-edges graph-edges-preview",
+                                    width: "{canvas_w}",
+                                    height: "{canvas_h}",
+                                    view_box: "0 0 {canvas_w} {canvas_h}",
+                                    path { class: "graph-edge-preview", d: "{preview_path}" }
+                                    circle { class: "graph-link-cursor", cx: "{tx}", cy: "{ty}", r: "5" }
                                 }
                             }
                         }
@@ -1893,6 +2086,22 @@ pub fn GraphView(
                                 format!("View dependencies: {}", node.title),
                             );
                             let start_autoscroll = start_autoscroll.clone();
+                            let vertical = matches!(mode, GraphMode::Vertical | GraphMode::Tree);
+                            let handle_class = if vertical {
+                                "node-link-handle vertical"
+                            } else {
+                                "node-link-handle"
+                            };
+                            let handle_origin = if vertical {
+                                (node.x + NODE_WIDTH / 2.0, node.y + NODE_HEIGHT)
+                            } else {
+                                (node.x + NODE_WIDTH, node.y + NODE_HEIGHT / 2.0)
+                            };
+                            let node_update = update_link_drag.clone();
+                            let handle_tip = tf(
+                                format!("拖拽到其他任务，添加「{}」为前置", node.title),
+                                format!("Drag to another task to make \"{}\" its prerequisite", node.title),
+                            );
                             rsx! {
                                 button {
                                     key: "graph-node-{node_id}",
@@ -1981,6 +2190,29 @@ pub fn GraphView(
                                             }
                                             span { class: "node-status", "{node.status}" }
                                         }
+                                    }
+                                    span {
+                                        class: "{handle_class}",
+                                        title: "{handle_tip}",
+                                        aria_label: "{handle_tip}",
+                                        onpointerdown: move |event| {
+                                            event.stop_propagation();
+                                            if event.trigger_button() != Some(MouseButton::Primary) {
+                                                return;
+                                            }
+                                            event.prevent_default();
+                                            let point = event.client_coordinates();
+                                            link_drag.set(Some(LinkDrag {
+                                                source_id: node_id,
+                                                previous_dependent_id: None,
+                                                        pointer: (point.x, point.y),
+                                                origin: handle_origin,
+                                                canvas: handle_origin,
+                                                target: None,
+                                            }));
+                                            node_update.borrow_mut()((point.x, point.y));
+                                        },
+                                        Icon { name: "plus", size: 9 }
                                     }
                                 }
                             }

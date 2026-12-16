@@ -10,14 +10,14 @@ use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
 use super_todo_core::{
     clean_todo_fields, direct_dependencies, direct_dependents, external_project_links,
-    filter_todos, graph_stats, list_open_count, project_graph_scope, view_counts, AppSnapshot,
-    CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncSettingsInput, Priority,
-    RestoreTodoInput, SyncDirection, Todo, TodoDependency, TodoList, UpdateListInput,
-    UpdateTodoInput, View, ViewCounts, INBOX_LIST_ID,
+    filter_todos, graph_stats, list_open_count, project_graph_scope, view_counts,
+    would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView,
+    GithubSyncSettingsInput, Priority, RestoreTodoInput, SyncDirection, Todo, TodoDependency,
+    TodoList, UpdateListInput, UpdateTodoInput, View, ViewCounts, INBOX_LIST_ID,
 };
 
 use components::composer::Composer;
-use components::graph::GraphView;
+use components::graph::{DependencyChange, GraphView};
 use components::icons::Icon;
 use components::language_modal::LanguageModal;
 use components::modals::{ListFormValues, ModalHost, ModalState, Toast, ToastTone, ToastView};
@@ -407,6 +407,150 @@ fn App() -> Element {
                     if let Some((message, tone)) = notice {
                         toast_now(toast, message, tone);
                     }
+                    auto_sync();
+                }
+                Err(message) => toast_now(toast, message, ToastTone::Error),
+            }
+        });
+    };
+
+    // Dragging a connection on the graph produces a prerequisite change that
+    // can touch two tasks: the old dependent loses the edge and the new one
+    // gains it. Both sides are validated before either write goes out.
+    let relink_dependency = move |change: DependencyChange| {
+        let Some(data) = snapshot() else {
+            return;
+        };
+        let prerequisite_id = change.prerequisite_id;
+        let old_dependent_id = change.previous_dependent_id;
+        let new_dependent_id = change.next_dependent_id;
+        if prerequisite_id == new_dependent_id {
+            return;
+        }
+        let Some(prerequisite) = data
+            .todos
+            .iter()
+            .find(|todo| todo.id == prerequisite_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(next) = data
+            .todos
+            .iter()
+            .find(|todo| todo.id == new_dependent_id)
+            .cloned()
+        else {
+            return;
+        };
+        if data
+            .dependencies
+            .iter()
+            .any(|edge| edge.todo_id == new_dependent_id && edge.depends_on_id == prerequisite_id)
+        {
+            return;
+        }
+        let graph: Vec<TodoDependency> = data
+            .dependencies
+            .iter()
+            .filter(|edge| {
+                !(old_dependent_id == Some(edge.todo_id) && edge.depends_on_id == prerequisite_id)
+            })
+            .cloned()
+            .collect();
+        if would_create_cycle(new_dependent_id, prerequisite_id, &graph) {
+            toast_now(
+                toast,
+                tr(
+                    "不能添加该依赖：会形成循环依赖",
+                    "Cannot add this dependency: it would create a cycle",
+                ),
+                ToastTone::Error,
+            );
+            return;
+        }
+        if next.completed && !prerequisite.completed {
+            toast_now(
+                toast,
+                tf(
+                    format!(
+                        "已完成的「{}」不能依赖未完成的任务",
+                        shorten(&next.title, 16)
+                    ),
+                    format!(
+                        "Completed task \"{}\" cannot depend on an unfinished task",
+                        shorten(&next.title, 16)
+                    ),
+                ),
+                ToastTone::Error,
+            );
+            return;
+        }
+
+        let build_input = |todo: &Todo, add: Option<i64>, remove: Option<i64>| {
+            let mut ids: Vec<i64> = data
+                .dependencies
+                .iter()
+                .filter(|edge| {
+                    edge.todo_id == todo.id
+                        && edge.depends_on_id != todo.id
+                        && edge.depends_on_id != remove.unwrap_or_default()
+                })
+                .map(|edge| edge.depends_on_id)
+                .collect();
+            if let Some(id) = add {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            UpdateTodoInput {
+                id: todo.id,
+                title: todo.title.clone(),
+                notes: todo.notes.clone(),
+                priority: todo.priority,
+                due_date: todo.due_date.clone(),
+                risk_date: todo.risk_date.clone(),
+                external: todo.external,
+                list_id: todo.list_id,
+                depends_on_ids: Some(ids),
+            }
+        };
+        let old_input = old_dependent_id.and_then(|id| {
+            data.todos
+                .iter()
+                .find(|todo| todo.id == id)
+                .map(|todo| build_input(todo, None, Some(prerequisite_id)))
+        });
+        let moved_edge = old_input.is_some();
+        let next_input = build_input(&next, Some(prerequisite_id), None);
+        let next_title = shorten(&next.title, 16);
+        spawn(async move {
+            if let Some(input) = old_input {
+                match api::update_todo(input).await {
+                    Ok(data) => snapshot.set(Some(data)),
+                    Err(message) => {
+                        toast_now(toast, message, ToastTone::Error);
+                        return;
+                    }
+                }
+            }
+            match api::update_todo(next_input).await {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    let message = if moved_edge {
+                        tf(
+                            format!("已把前置依赖改为「{next_title}」"),
+                            format!("Moved prerequisite to \"{next_title}\""),
+                        )
+                    } else {
+                        tf(
+                            format!("已添加前置依赖「{next_title}」"),
+                            format!("Added prerequisite \"{next_title}\""),
+                        )
+                    };
+                    toast_now(toast, message, ToastTone::Success);
                     auto_sync();
                 }
                 Err(message) => toast_now(toast, message, ToastTone::Error),
@@ -1001,6 +1145,7 @@ fn App() -> Element {
                                         on_toggle: move |id| toggle_todo(id),
                                         on_open_all: move |_| select_view(View::List(graph_project_value)),
                                         on_open_project: move |id| select_graph_project(id),
+                                        on_relink: move |change| relink_dependency(change),
                                         on_export_image: move |result: Result<String, String>| match result {
                                             Ok(path) => toast_now(
                                                 toast,
