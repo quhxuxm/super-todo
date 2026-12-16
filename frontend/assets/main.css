@@ -6312,10 +6312,19 @@ button:focus-visible {
     color: var(--t-sidebar-muted);
 }
 
-:root[data-theme]:not([data-theme="paper"]) .nav-item:hover,
-:root[data-theme]:not([data-theme="paper"]) .list-row:hover .list-main {
+:root[data-theme]:not([data-theme="paper"]) .nav-item:hover {
     color: var(--t-sidebar-text);
     background: var(--t-sidebar-hover);
+}
+
+/* The row itself carries the hover tint; tinting the inner button too would
+   paint a second rounded rectangle inside the selected row's border. */
+:root[data-theme]:not([data-theme="paper"]) .list-row:hover .list-main:not(.active) {
+    color: var(--t-sidebar-text);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .list-row:hover .list-main.active {
+    color: var(--t-sidebar-active-text);
 }
 
 :root[data-theme]:not([data-theme="paper"]) .nav-item.active {
