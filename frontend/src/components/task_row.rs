@@ -20,10 +20,10 @@ pub fn TaskRow(
 ) -> Element {
     let id = todo.id;
     let title = todo.title.clone();
-    let notes = todo.notes.clone();
+    let notes = crate::richtext::plain_text(&todo.notes);
     let completed = todo.completed;
     let priority = todo.priority;
-    let has_notes = !notes.trim().is_empty();
+    let has_notes = !notes.is_empty();
     let at_risk = is_at_risk(&todo, &today);
     let risk_date = todo.risk_date.clone();
     let risk_label = risk_date

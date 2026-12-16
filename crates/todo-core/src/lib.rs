@@ -16,7 +16,9 @@ pub use sync::*;
 /// project is chosen, and it cannot be deleted.
 pub const INBOX_LIST_ID: i64 = 1;
 pub const TITLE_MAX_CHARS: usize = 200;
-pub const NOTES_MAX_CHARS: usize = 5000;
+/// Rich notes are stored as a small HTML fragment, so the budget is larger
+/// than the visible text alone would suggest.
+pub const NOTES_MAX_CHARS: usize = 20000;
 pub const LIST_NAME_MAX_CHARS: usize = 48;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

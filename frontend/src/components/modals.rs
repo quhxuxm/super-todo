@@ -192,6 +192,193 @@ pub fn ModalHost(
     }
 }
 
+const RICH_EDITOR_ID: &str = "notes-rich-editor";
+
+fn js_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn rich_call(action: &str, command: &str, extra: &str) {
+    let script = format!(
+        "window.__superTodoRichText({}, {}, {}, {});",
+        js_string(action),
+        js_string(RICH_EDITOR_ID),
+        js_string(command),
+        js_string(extra)
+    );
+    spawn(async move {
+        let _ = document::eval(&script).await;
+    });
+}
+
+/// Full-screen notes editor. The task dialog keeps a short preview; writing
+/// rich notes happens here so headings, lists and links have room to breathe.
+#[component]
+fn RichTextEditorModal(
+    initial: String,
+    on_done: EventHandler<String>,
+    on_cancel: EventHandler<()>,
+) -> Element {
+    let mut link_open = use_signal(|| false);
+    let mut link_url = use_signal(String::new);
+
+    let placeholder = tr(
+        "在这里写备注，可加粗、列表、插入链接…",
+        "Write notes here — bold, lists, links…",
+    );
+    use_effect(move || {
+        let html = crate::richtext::sanitize(&initial);
+        let script = format!(
+            "window.__superTodoRichText(\"mount\", {}, {}, {});",
+            js_string(RICH_EDITOR_ID),
+            js_string(&html),
+            js_string(placeholder)
+        );
+        spawn(async move {
+            let _ = document::eval(&script).await;
+        });
+    });
+
+    let cancel = move |_| on_cancel.call(());
+    let done = move |_| {
+        let eval = document::eval(&format!(
+            "return window.__superTodoRichText(\"read\", {});",
+            js_string(RICH_EDITOR_ID)
+        ));
+        let commit = on_done;
+        spawn(async move {
+            if let Ok(html) = eval.join::<String>().await {
+                let clean = crate::richtext::sanitize(&html);
+                rich_call("destroy", "", "");
+                commit.call(clean);
+            }
+        });
+    };
+
+    rsx! {
+        div { class: "modal-overlay notes-editor-overlay",
+            div { class: "modal-backdrop", onclick: cancel }
+            div { class: "modal-card notes-editor-card", role: "dialog", aria_label: tr("富文本备注", "Rich-text notes"),
+                div { class: "modal-head",
+                    div {
+                        div { class: "modal-eyebrow", "RICH NOTES" }
+                        h2 { class: "modal-title", {tr("编辑备注", "Edit notes")} }
+                    }
+                    button {
+                        class: "icon-btn modal-close",
+                        title: tr("关闭", "Close"),
+                        aria_label: tr("关闭", "Close"),
+                        onclick: cancel,
+                        Icon { name: "close", size: 18 }
+                    }
+                }
+
+                div { class: "rich-toolbar", onmousedown: move |event| event.prevent_default(),
+                    button { class: "rich-tool rich-bold", r#type: "button",
+                        title: tr("加粗", "Bold"), aria_label: tr("加粗", "Bold"),
+                        onclick: move |_| rich_call("exec", "bold", ""), "B" }
+                    button { class: "rich-tool rich-italic", r#type: "button",
+                        title: tr("斜体", "Italic"), aria_label: tr("斜体", "Italic"),
+                        onclick: move |_| rich_call("exec", "italic", ""), "I" }
+                    button { class: "rich-tool rich-underline", r#type: "button",
+                        title: tr("下划线", "Underline"), aria_label: tr("下划线", "Underline"),
+                        onclick: move |_| rich_call("exec", "underline", ""), "U" }
+                    button { class: "rich-tool rich-strike", r#type: "button",
+                        title: tr("删除线", "Strikethrough"), aria_label: tr("删除线", "Strikethrough"),
+                        onclick: move |_| rich_call("exec", "strikeThrough", ""), "S" }
+                    span { class: "rich-sep" }
+                    button { class: "rich-tool", r#type: "button",
+                        title: tr("二级标题", "Heading"), aria_label: tr("二级标题", "Heading"),
+                        onclick: move |_| rich_call("exec", "formatBlock", "h2"), "H2" }
+                    button { class: "rich-tool", r#type: "button",
+                        title: tr("正文", "Paragraph"), aria_label: tr("正文", "Paragraph"),
+                        onclick: move |_| rich_call("exec", "formatBlock", "p"), "¶" }
+                    span { class: "rich-sep" }
+                    button { class: "rich-tool", r#type: "button",
+                        title: tr("无序列表", "Bulleted list"), aria_label: tr("无序列表", "Bulleted list"),
+                        onclick: move |_| rich_call("exec", "insertUnorderedList", ""), "• —" }
+                    button { class: "rich-tool", r#type: "button",
+                        title: tr("有序列表", "Numbered list"), aria_label: tr("有序列表", "Numbered list"),
+                        onclick: move |_| rich_call("exec", "insertOrderedList", ""), "1." }
+                    button { class: "rich-tool", r#type: "button",
+                        title: tr("引用", "Quote"), aria_label: tr("引用", "Quote"),
+                        onclick: move |_| rich_call("exec", "formatBlock", "blockquote"), "❝" }
+                    button { class: "rich-tool", r#type: "button",
+                        title: tr("代码", "Code"), aria_label: tr("代码", "Code"),
+                        onclick: move |_| rich_call("exec", "formatBlock", "pre"), "</>" }
+                    span { class: "rich-sep" }
+                    button { class: "rich-tool", r#type: "button",
+                        title: tr("链接", "Link"), aria_label: tr("链接", "Link"),
+                        onclick: move |_| {
+                            rich_call("save-range", "", "");
+                            link_open.set(true);
+                        },
+                        Icon { name: "external", size: 14 } }
+                    button { class: "rich-tool", r#type: "button",
+                        title: tr("移除链接", "Remove link"), aria_label: tr("移除链接", "Remove link"),
+                        onclick: move |_| rich_call("exec", "unlink", ""), "⤫" }
+                    button { class: "rich-tool", r#type: "button",
+                        title: tr("清除格式", "Clear formatting"), aria_label: tr("清除格式", "Clear formatting"),
+                        onclick: move |_| rich_call("exec", "removeFormat", ""), "⌫" }
+                    span { class: "rich-toolbar-spacer" }
+                    button { class: "rich-tool", r#type: "button",
+                        title: tr("撤销", "Undo"), aria_label: tr("撤销", "Undo"),
+                        onclick: move |_| rich_call("exec", "undo", ""), "↶" }
+                    button { class: "rich-tool", r#type: "button",
+                        title: tr("重做", "Redo"), aria_label: tr("重做", "Redo"),
+                        onclick: move |_| rich_call("exec", "redo", ""), "↷" }
+                }
+
+                if link_open() {
+                    form { class: "rich-link-form",
+                        onsubmit: move |event| {
+                            event.prevent_default();
+                            let url = link_url();
+                            if !url.trim().is_empty() {
+                                rich_call("link", "", &url);
+                            }
+                            link_url.set(String::new());
+                            link_open.set(false);
+                        },
+                        input {
+                            class: "text-input rich-link-input",
+                            r#type: "text",
+                            placeholder: tr("https://example.com", "https://example.com"),
+                            value: "{link_url()}",
+                            oninput: move |event| link_url.set(event.value()),
+                        }
+                        button { r#type: "submit", class: "btn-soft", {tr("插入链接", "Insert link")} }
+                        button { r#type: "button", class: "btn-secondary",
+                            onclick: move |_| link_open.set(false), {tr("取消", "Cancel")} }
+                    }
+                }
+
+                div {
+                    id: RICH_EDITOR_ID,
+                    class: "rich-surface",
+                    contenteditable: "true",
+                    role: "textbox",
+                    aria_multiline: "true",
+                    aria_label: tr("备注内容", "Notes content"),
+                }
+
+                div { class: "rich-footer",
+                    span { class: "rich-count-wrap",
+                        span { id: format!("{RICH_EDITOR_ID}-count"), class: "rich-count", "0" }
+                        span { class: "rich-count-max", " / {NOTES_MAX_CHARS}" }
+                    }
+                    div { class: "rich-footer-actions",
+                        button { r#type: "button", class: "btn-secondary", onclick: cancel,
+                            {tr("取消", "Cancel")} }
+                        button { r#type: "button", class: "btn-primary", onclick: done,
+                            {tr("完成", "Done")} }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn EditTodoModal(
     todo: Todo,
@@ -210,6 +397,7 @@ fn EditTodoModal(
     let todo_completed = todo.completed;
     let mut title = use_signal(|| todo.title.clone());
     let mut notes = use_signal(|| todo.notes.clone());
+    let mut editing_notes = use_signal(|| false);
     let mut priority = use_signal(|| todo.priority);
     let mut external = use_signal(|| todo.external);
     let mut due_date = use_signal(|| todo.due_date.clone().unwrap_or_default());
@@ -429,15 +617,24 @@ fn EditTodoModal(
                     }
 
                     div { class: "field",
-                        label { class: "field-label", r#for: "edit-notes", {tr("备注", "Notes")} }
-                        textarea {
+                        span { class: "field-label", {tr("备注", "Notes")} }
+                        button {
+                            r#type: "button",
                             id: "edit-notes",
-                            class: "text-input notes-input",
-                            rows: "2",
-                            maxlength: "{NOTES_MAX_CHARS}",
-                            placeholder: tr("补充细节、链接或下一步行动…", "Add details, links or next steps…"),
-                            value: "{current_notes}",
-                            oninput: move |event| notes.set(event.value()),
+                            class: "notes-field",
+                            aria_label: tr("编辑富文本备注", "Edit rich-text notes"),
+                            onclick: move |_| editing_notes.set(true),
+                            span { class: "notes-field-body",
+                                if current_notes.trim().is_empty() {
+                                    span { class: "notes-field-placeholder", {tr("补充细节、链接或下一步行动…", "Add details, links or next steps…")} }
+                                } else {
+                                    span { class: "notes-field-text", {crate::richtext::plain_text(&current_notes)} }
+                                }
+                            }
+                            span { class: "notes-field-action",
+                                Icon { name: "edit", size: 14 }
+                                {tr("编辑", "Edit")}
+                            }
                         }
                     }
 
@@ -763,6 +960,17 @@ fn EditTodoModal(
             }
         }
 
+        if editing_notes() {
+            RichTextEditorModal {
+                initial: notes(),
+                on_done: move |html| {
+                    notes.set(html);
+                    editing_notes.set(false);
+                },
+                on_cancel: move |_| editing_notes.set(false),
+            }
+        }
+
         if creating_task() {
             CreateTaskModal {
                 lists: lists_for_child,
@@ -795,6 +1003,7 @@ fn CreateTaskModal(
 ) -> Element {
     let mut title = use_signal(String::new);
     let mut notes = use_signal(String::new);
+    let mut editing_notes = use_signal(|| false);
     let mut priority = use_signal(|| Priority::Medium);
     let mut external = use_signal(|| false);
     let mut due_date = use_signal(String::new);
@@ -929,15 +1138,24 @@ fn CreateTaskModal(
                     }
 
                     div { class: "field",
-                        label { class: "field-label", r#for: "create-notes", {tr("备注", "Notes")} }
-                        textarea {
+                        span { class: "field-label", {tr("备注", "Notes")} }
+                        button {
+                            r#type: "button",
                             id: "create-notes",
-                            class: "text-input notes-input",
-                            rows: "2",
-                            maxlength: "{NOTES_MAX_CHARS}",
-                            placeholder: tr("补充细节、链接或下一步行动…", "Add details, links or next steps…"),
-                            value: "{current_notes}",
-                            oninput: move |event| notes.set(event.value()),
+                            class: "notes-field",
+                            aria_label: tr("编辑富文本备注", "Edit rich-text notes"),
+                            onclick: move |_| editing_notes.set(true),
+                            span { class: "notes-field-body",
+                                if current_notes.trim().is_empty() {
+                                    span { class: "notes-field-placeholder", {tr("补充细节、链接或下一步行动…", "Add details, links or next steps…")} }
+                                } else {
+                                    span { class: "notes-field-text", {crate::richtext::plain_text(&current_notes)} }
+                                }
+                            }
+                            span { class: "notes-field-action",
+                                Icon { name: "edit", size: 14 }
+                                {tr("编辑", "Edit")}
+                            }
                         }
                     }
 
@@ -1082,6 +1300,17 @@ fn CreateTaskModal(
                         }
                     }
                 }
+            }
+        }
+
+        if editing_notes() {
+            RichTextEditorModal {
+                initial: notes(),
+                on_done: move |html| {
+                    notes.set(html);
+                    editing_notes.set(false);
+                },
+                on_cancel: move |_| editing_notes.set(false),
             }
         }
     }

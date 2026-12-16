@@ -2,6 +2,7 @@ mod api;
 mod components;
 mod date;
 mod i18n;
+mod richtext;
 
 use std::collections::BTreeMap;
 

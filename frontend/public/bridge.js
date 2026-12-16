@@ -356,7 +356,7 @@
       if (!title) throw "任务标题不能为空";
       if ([...title].length > 200) throw "任务标题不能超过 200 个字符";
       const notes = String(input.notes || "").trim();
-      if ([...notes].length > 5000) throw "备注不能超过 5000 个字符";
+      if ([...notes].length > 20000) throw "备注不能超过 20000 个字符";
       function cleanDate(value, label) {
         const text = value ? String(value).trim() : null;
         if (!text) return null;
@@ -1414,4 +1414,85 @@
       });
     }
   };
+
+  // The notes editor is a contenteditable surface driven by a small toolbar.
+  // Keeping the selection-aware commands here avoids racing Dioxus re-renders
+  // with the browser's own editing operations.
+  (function installRichTextEditor() {
+    let savedRange = null;
+
+    const length = (text) => [...(text || "")].length;
+
+    function updateCount(el) {
+      const counter = document.getElementById(el.id + "-count");
+      if (counter) counter.textContent = String(length(el.innerText || el.textContent || ""));
+    }
+
+    function caretToEnd(el) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
+      const selection = window.getSelection();
+      if (selection) {
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+    }
+
+    window.__superTodoRichText = function (action, id, value, extra) {
+      const el = document.getElementById(id);
+      if (!el) return "";
+
+      if (action === "mount") {
+        el.innerHTML = value || "";
+        el.setAttribute("data-placeholder", extra || "");
+        try { document.execCommand("styleWithCSS", false, false); } catch (_) {}
+        if (!el.__superTodoRichInput) {
+          el.__superTodoRichInput = () => updateCount(el);
+          el.addEventListener("input", el.__superTodoRichInput);
+        }
+        el.focus();
+        caretToEnd(el);
+        updateCount(el);
+        return String(length(el.innerText || ""));
+      }
+
+      if (action === "save-range") {
+        const selection = window.getSelection();
+        if (selection && selection.rangeCount && el.contains(selection.anchorNode)) {
+          savedRange = selection.getRangeAt(0).cloneRange();
+        }
+        return "";
+      }
+
+      if (action === "exec" || action === "link") {
+        el.focus();
+        const selection = window.getSelection();
+        if (savedRange && el.contains(savedRange.commonAncestorContainer)) {
+          selection.removeAllRanges();
+          selection.addRange(savedRange);
+        }
+        try {
+          if (action === "link") document.execCommand("createLink", false, extra || "");
+          else document.execCommand(value, false, null);
+        } catch (_) {}
+        savedRange = null;
+        updateCount(el);
+        return String(length(el.innerText || ""));
+      }
+
+      if (action === "read") return el.innerHTML;
+      if (action === "count") return String(length(el.innerText || ""));
+
+      if (action === "destroy") {
+        if (el.__superTodoRichInput) {
+          el.removeEventListener("input", el.__superTodoRichInput);
+          el.__superTodoRichInput = null;
+        }
+        savedRange = null;
+        return "";
+      }
+      return "";
+    };
+  })();
 })();

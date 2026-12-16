@@ -2381,6 +2381,276 @@ button:focus-visible {
     resize: vertical;
 }
 
+/* Rich-text notes -------------------------------------------------------- */
+
+.notes-field {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 56px;
+    padding: 9px 12px;
+    border: 1px solid rgba(139, 121, 99, 0.3);
+    border-radius: 12px;
+    background: #fffefa;
+    color: var(--ink);
+    text-align: left;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.notes-field:hover {
+    border-color: rgba(232, 102, 61, 0.55);
+}
+
+.notes-field:focus-visible {
+    outline: none;
+    border-color: var(--coral-deep);
+    box-shadow: 0 0 0 4px rgba(232, 102, 61, 0.12);
+}
+
+.notes-field-body {
+    display: -webkit-box;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.notes-field-placeholder {
+    color: #aaa092;
+}
+
+.notes-field-action {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 5px;
+    color: var(--coral-deep);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.notes-editor-overlay {
+    z-index: 60;
+}
+
+.notes-editor-card {
+    display: flex;
+    flex-direction: column;
+    width: min(860px, 100%);
+    max-height: calc(100vh - 48px);
+    padding: 20px 24px 16px;
+}
+
+.rich-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    padding: 7px 8px;
+    margin: 6px 0 10px;
+    border: 1px solid rgba(139, 121, 99, 0.24);
+    border-radius: 12px;
+    background: #faf6ef;
+}
+
+.rich-tool {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 30px;
+    height: 30px;
+    padding: 0 7px;
+    border-radius: 8px;
+    color: #6f6457;
+    font-size: 12.5px;
+    font-weight: 700;
+    background: transparent;
+    transition: background 0.12s ease, color 0.12s ease;
+}
+
+.rich-tool:hover {
+    background: #efe7db;
+    color: var(--ink);
+}
+
+.rich-tool:active {
+    background: var(--coral-soft);
+    color: var(--coral-deep);
+}
+
+.rich-bold { font-weight: 900; }
+.rich-italic { font-style: italic; font-family: Georgia, serif; }
+.rich-underline { text-decoration: underline; }
+.rich-strike { text-decoration: line-through; }
+
+.rich-sep {
+    width: 1px;
+    height: 18px;
+    margin: 0 4px;
+    background: rgba(139, 121, 99, 0.25);
+}
+
+.rich-toolbar-spacer {
+    flex: 1;
+}
+
+.rich-link-form {
+    display: flex;
+    gap: 8px;
+    margin: -2px 0 10px;
+}
+
+.rich-link-input {
+    flex: 1;
+    min-width: 0;
+    height: 38px;
+}
+
+.rich-surface {
+    flex: 1;
+    min-height: 260px;
+    max-height: 52vh;
+    overflow-y: auto;
+    padding: 16px 18px;
+    border: 1px solid rgba(139, 121, 99, 0.32);
+    border-radius: 12px;
+    background: #fffefa;
+    color: var(--ink);
+    font-size: 14px;
+    line-height: 1.7;
+    outline: none;
+    word-break: break-word;
+}
+
+.rich-surface:empty::before {
+    content: attr(data-placeholder);
+    color: #aaa092;
+    pointer-events: none;
+}
+
+.rich-surface:focus {
+    border-color: rgba(232, 102, 61, 0.65);
+    box-shadow: 0 0 0 4px rgba(232, 102, 61, 0.1);
+}
+
+.rich-surface p,
+.rich-surface div {
+    margin: 0 0 8px;
+}
+
+.rich-surface h2,
+.rich-surface h3 {
+    margin: 14px 0 8px;
+    font-weight: 700;
+    line-height: 1.35;
+}
+
+.rich-surface h2 { font-size: 18px; }
+.rich-surface h3 { font-size: 16px; }
+
+.rich-surface ul,
+.rich-surface ol {
+    margin: 8px 0;
+    padding-left: 24px;
+}
+
+.rich-surface li {
+    margin: 2px 0;
+}
+
+.rich-surface blockquote {
+    margin: 8px 0;
+    padding: 4px 0 4px 12px;
+    border-left: 3px solid var(--coral);
+    color: var(--muted);
+}
+
+.rich-surface pre {
+    overflow-x: auto;
+    margin: 8px 0;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: #f5efe6;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px;
+}
+
+.rich-surface code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.rich-surface a {
+    color: var(--coral-deep);
+    text-decoration: underline;
+}
+
+.rich-surface::-webkit-scrollbar {
+    width: 8px;
+}
+
+.rich-surface::-webkit-scrollbar-thumb {
+    border: 2px solid transparent;
+    border-radius: 999px;
+    background: rgba(96, 78, 58, 0.22);
+    background-clip: padding-box;
+}
+
+.rich-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 12px;
+}
+
+.rich-count-wrap {
+    font-size: 12px;
+    color: #938879;
+}
+
+.rich-count-max {
+    color: #b3a99a;
+}
+
+.rich-footer-actions {
+    display: flex;
+    gap: 8px;
+}
+
+@media (max-width: 940px) {
+    .notes-editor-card {
+        max-height: calc(100dvh - 20px);
+        padding: 14px 14px 12px;
+    }
+
+    .rich-toolbar {
+        gap: 2px;
+        padding: 6px;
+    }
+
+    .rich-tool {
+        min-width: 28px;
+        height: 30px;
+        padding: 0 5px;
+    }
+
+    .rich-surface {
+        min-height: 38vh;
+        max-height: none;
+        font-size: 16px;
+    }
+
+    .rich-footer {
+        flex-wrap: wrap;
+    }
+}
+
 .text-input::placeholder {
     color: #aaa092;
     font-weight: 400;
@@ -7091,6 +7361,46 @@ button:focus-visible {
 }
 
 :root[data-theme]:not([data-theme="paper"]) .field-label {
+    color: var(--t-text-soft);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .notes-field {
+    background: var(--t-surface-2);
+    border-color: var(--t-border);
+    color: var(--t-text);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .notes-field-placeholder,
+:root[data-theme]:not([data-theme="paper"]) .rich-count-wrap,
+:root[data-theme]:not([data-theme="paper"]) .rich-count-max {
+    color: var(--t-muted);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .rich-toolbar {
+    background: var(--t-surface-2);
+    border-color: var(--t-border);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .rich-tool {
+    color: var(--t-text-soft);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .rich-tool:hover {
+    background: var(--t-surface-3);
+    color: var(--t-text);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .rich-surface {
+    background: var(--t-surface-2);
+    border-color: var(--t-border);
+    color: var(--t-text);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .rich-surface pre {
+    background: var(--t-surface-3);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .rich-surface blockquote {
     color: var(--t-text-soft);
 }
 
