@@ -10,8 +10,8 @@ use super_todo_core::{
     clean_todo_fields, direct_dependencies, direct_dependents, filter_todos, graph_stats,
     list_open_count, project_graph_scope, view_counts, AppSnapshot, CreateListInput,
     CreateTodoInput, GithubSyncConfigView, GithubSyncSettingsInput, Priority, RestoreTodoInput,
-    Todo, TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, View, ViewCounts,
-    INBOX_LIST_ID,
+    SyncDirection, Todo, TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, View,
+    ViewCounts, INBOX_LIST_ID,
 };
 
 use components::composer::Composer;
@@ -1143,11 +1143,16 @@ fn run_sync_worker(
                     view.last_sync_url = Some(result.url.clone());
                     view.last_sync_error = None;
                     sync_config.set(view);
+                    let message = match result.direction {
+                        SyncDirection::Pulled => "已获取 GitHub 最新数据并更新本机",
+                        SyncDirection::Uploaded => "本机数据较新，已更新到 GitHub",
+                        SyncDirection::Unchanged => "本机与 GitHub 数据一致，无需更新",
+                    };
                     if let Some(restored) = result.restored_snapshot {
                         snapshot.set(Some(restored));
-                        toast_now(toast, "已从 GitHub 更新项目和任务", ToastTone::Success);
+                        toast_now(toast, message, ToastTone::Success);
                     } else if report_toast {
-                        toast_now(toast, "已与 GitHub 同步", ToastTone::Success);
+                        toast_now(toast, message, ToastTone::Success);
                     }
                 }
                 Err(message) => {

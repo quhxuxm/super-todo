@@ -498,6 +498,7 @@
           syncedAt,
           sizeBytes: 4096,
           fileName: path,
+          direction: "uploaded",
         };
       }
       return undefined;

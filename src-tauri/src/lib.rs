@@ -4,7 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super_todo_core::{
     AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncResult,
-    GithubSyncSettingsInput, RestoreTodoInput, ToggleTodoResult, UpdateListInput, UpdateTodoInput,
+    GithubSyncSettingsInput, RestoreTodoInput, SyncDirection, ToggleTodoResult, UpdateListInput,
+    UpdateTodoInput,
 };
 use tauri::{AppHandle, Manager, State};
 
@@ -13,6 +14,8 @@ mod github;
 #[cfg(test)]
 mod ipc_tests;
 mod notifications;
+#[cfg(desktop)]
+mod tray;
 use db::{Database, SyncDecision};
 use github::GithubSyncStore;
 use notifications::NotificationScheduler;
@@ -216,16 +219,25 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
                 let decision = with_db(&state, |db| db.reconcile_backup(&state.data_dir, &bytes))?;
                 match decision {
                     SyncDecision::Pull(snapshot) => {
-                        return Ok((outcome, bytes.len() as u64, Some(snapshot)))
+                        return Ok((
+                            outcome,
+                            bytes.len() as u64,
+                            Some(snapshot),
+                            SyncDirection::Pulled,
+                        ))
                     }
-                    SyncDecision::Unchanged => return Ok((outcome, bytes.len() as u64, None)),
+                    SyncDecision::Unchanged => {
+                        return Ok((outcome, bytes.len() as u64, None, SyncDirection::Unchanged))
+                    }
                     SyncDecision::Upload => {}
                 }
             }
 
             let bytes = snapshot_for_sync(&state)?;
             match github::upload_snapshot(&client, &target, &bytes, remote.as_deref()).await {
-                Ok(outcome) => return Ok((outcome, bytes.len() as u64, None)),
+                Ok(outcome) => {
+                    return Ok((outcome, bytes.len() as u64, None, SyncDirection::Uploaded))
+                }
                 Err(error) if attempt < 2 => match github::remote_sha(&client, &target).await {
                     Ok(current) if current != remote => remote = current,
                     _ => return Err(error),
@@ -238,7 +250,7 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
     .await;
 
     match transfer {
-        Ok((outcome, size_bytes, restored_snapshot)) => {
+        Ok((outcome, size_bytes, restored_snapshot, direction)) => {
             let synced_at = now_ms();
             let _ = with_sync(&state, |sync| sync.record_sync_success(&outcome, synced_at));
             // A pull may have replaced the whole database; rebuild reminders.
@@ -251,6 +263,7 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
                 synced_at,
                 size_bytes,
                 file_name: outcome.file_name,
+                direction,
                 restored_snapshot,
             })
         }
@@ -291,6 +304,8 @@ pub fn run() {
                 data_dir,
                 app_handle: Some(app.handle().clone()),
             });
+            #[cfg(desktop)]
+            tray::setup(app.handle())?;
             #[cfg(target_os = "macos")]
             notifications::setup_macos();
             #[cfg(target_os = "android")]
@@ -298,6 +313,19 @@ pub fn run() {
             scheduler.reschedule(app.handle(), &initial_snapshot);
             app.manage(scheduler);
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window on macOS keeps the app in the menu bar, like
+            // minimizing does; Cmd+Q or the tray menu still quits.
+            #[cfg(target_os = "macos")]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    api.prevent_close();
+                    tray::hide_main(window.app_handle());
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (window, event);
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,

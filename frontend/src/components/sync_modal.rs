@@ -48,7 +48,7 @@ pub fn SyncSettingsModal(
             "running",
             "cloud",
             "正在同步数据库…".to_string(),
-            "请保持应用开启，完成后会自动更新同步状态。".to_string(),
+            "正在比较本机与 GitHub 的版本，请保持应用开启。".to_string(),
         )
     } else if let Some(message) = last_sync_error.clone() {
         ("error", "alert", "上次同步失败".to_string(), message)
@@ -65,7 +65,8 @@ pub fn SyncSettingsModal(
             "idle",
             "cloud",
             "已启用，尚未同步".to_string(),
-            "点击「保存并同步」，以较新的数据库版本为准。".to_string(),
+            "点击「同步」比较版本：GitHub 较新时获取最新数据，本机较新时更新到 GitHub。"
+                .to_string(),
         )
     } else {
         (
@@ -77,9 +78,9 @@ pub fn SyncSettingsModal(
     };
 
     let submit_label = if busy {
-        "保存中…"
+        "同步中…"
     } else if current_enabled {
-        "保存并同步"
+        "同步"
     } else {
         "保存设置"
     };
@@ -89,7 +90,7 @@ pub fn SyncSettingsModal(
         "ghp_…（需 repo 或 Contents 读写权限）"
     };
     let toggle_desc = if current_enabled {
-        "本地 SQLite 会自动备份到 GitHub 仓库"
+        "本机与 GitHub 仓库自动保持同步，以较新的一方为准"
     } else {
         "仅使用本地 SQLite，不上传任何数据"
     };
@@ -176,13 +177,6 @@ pub fn SyncSettingsModal(
                             path: current_path,
                         });
                     },
-
-                    div { class: "sync-intro",
-                        span { class: "sync-intro-icon", Icon { name: "git-branch", size: 20 } }
-                        p {
-                            "同步时以最后修改的数据库版本为准。GitHub 较新则下载，本机较新则上传。"
-                        }
-                    }
 
                     div { class: "sync-toggle-row",
                         div { class: "sync-toggle-copy",
@@ -300,7 +294,7 @@ pub fn SyncSettingsModal(
                     }
 
                     div { class: "modal-foot",
-                        span { class: "modal-foot-hint", "Windows · macOS · Linux 通用" }
+                        span { class: "modal-foot-hint", "同步前会先保存以上设置" }
                         div { class: "modal-foot-right",
                             button {
                                 r#type: "button",

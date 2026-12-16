@@ -209,11 +209,60 @@ button:focus-visible {
 }
 
 .sidebar-scroll {
+    display: flex;
+    flex-direction: column;
     flex: 1;
     min-height: 0;
     margin: 0 -4px;
-    padding: 2px 4px 12px;
+    padding: 2px 4px 0;
+    overflow: hidden;
+}
+
+.sidebar-scroll > .sidebar-section:first-child {
+    flex: none;
+}
+
+/* The project list scrolls on its own so the smart views above it and the
+   progress card below it never move, however many projects there are. */
+.lists-section {
+    flex: 1 1 auto;
+    min-height: 0;
+    margin-bottom: 10px;
+}
+
+.project-list {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    gap: 3px;
+    min-height: 0;
+    margin: 0 -6px 0 -4px;
+    padding: 0 6px 0 4px;
     overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+}
+
+.project-list > .list-row {
+    flex: none;
+}
+
+.project-list::-webkit-scrollbar {
+    width: 6px;
+}
+
+.project-list::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.project-list::-webkit-scrollbar-thumb {
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.18);
+}
+
+.project-list::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.32);
 }
 
 .sidebar-scroll::-webkit-scrollbar {
@@ -250,6 +299,67 @@ button:focus-visible {
 
 .section-heading .section-caption {
     padding-bottom: 0;
+}
+
+.section-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+}
+
+.section-count {
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: rgba(244, 239, 230, 0.58);
+    background: rgba(255, 255, 255, 0.09);
+}
+
+.project-filter {
+    position: relative;
+    display: flex;
+    align-items: center;
+    flex: none;
+    margin: 4px 2px 7px;
+}
+
+.project-filter .icon {
+    position: absolute;
+    left: 9px;
+    width: 13px;
+    height: 13px;
+    color: rgba(244, 239, 230, 0.42);
+    pointer-events: none;
+}
+
+.project-filter input {
+    width: 100%;
+    height: 30px;
+    padding: 0 9px 0 27px;
+    border-radius: 9px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: rgba(255, 255, 255, 0.06);
+    color: #fff9f0;
+    font-size: 12.5px;
+}
+
+.project-filter input::placeholder {
+    color: rgba(244, 239, 230, 0.38);
+}
+
+.project-filter input:focus {
+    outline: none;
+    border-color: rgba(232, 102, 61, 0.65);
+    background: rgba(255, 255, 255, 0.09);
+}
+
+.project-empty {
+    padding: 8px 10px;
+    font-size: 12px;
+    color: rgba(244, 239, 230, 0.42);
 }
 
 .sidebar-add {
@@ -369,7 +479,7 @@ button:focus-visible {
     color: rgba(244, 239, 230, 0.74);
 }
 
-.list-row:hover .list-main {
+.list-row:hover .list-main:not(.active) {
     color: #fff9f0;
 }
 
@@ -672,6 +782,7 @@ button:focus-visible {
         .list-name,
         .list-count,
         .list-actions,
+        .section-count,
         .progress-card,
         .theme-foot-label,
         .theme-dot,
@@ -697,6 +808,27 @@ button:focus-visible {
         padding-top: 5px;
         padding-inline: 3px;
         scrollbar-width: none;
+    }
+
+    .sidebar.is-collapsed .lists-section {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        flex: 1 1 auto;
+        min-height: 0;
+    }
+
+    .sidebar.is-collapsed .project-list {
+        align-items: center;
+        margin: 0;
+        padding: 0;
+        scrollbar-width: none;
+    }
+
+    .sidebar.is-collapsed .project-list::-webkit-scrollbar,
+    .sidebar.is-collapsed .project-filter,
+    .sidebar.is-collapsed .project-empty {
+        display: none;
     }
 
     .sidebar.is-collapsed .sidebar-scroll::-webkit-scrollbar {
@@ -767,6 +899,35 @@ button:focus-visible {
     .sidebar.is-collapsed :is(.theme-foot-icon, .sync-foot-icon) .icon {
         width: 18px;
         height: 18px;
+    }
+}
+
+/* Short desktop windows: tighten the sidebar chrome so the project list keeps
+   room for a couple of rows next to the filter box. */
+@media (min-width: 941px) and (max-height: 760px) {
+    .sidebar {
+        padding-top: 18px;
+        padding-bottom: 12px;
+    }
+
+    .brand {
+        padding-bottom: 14px;
+    }
+
+    .sidebar-section {
+        margin-bottom: 12px;
+    }
+
+    .nav-item {
+        padding: 7px 12px;
+    }
+
+    .progress-card {
+        padding: 10px 13px 9px;
+    }
+
+    .progress-note {
+        display: none;
     }
 }
 
@@ -4378,19 +4539,37 @@ button:focus-visible {
         width: 100%;
         height: auto;
         max-height: none;
-        padding: calc(12px + env(safe-area-inset-top, 0px)) 14px 10px;
+        padding: calc(6px + env(safe-area-inset-top, 0px)) 14px 12px;
         overflow: visible;
         border-radius: 0 0 22px 22px;
         box-shadow: 0 12px 28px rgba(20, 15, 10, 0.16);
     }
 
     .sidebar > .brand,
-    .sidebar > .sidebar-scroll {
+    .sidebar > .sidebar-scroll,
+    .sidebar > .progress-card {
         grid-column: 1 / -1;
     }
 
+    /* Sync and theme become icon buttons beside the brand, so the progress
+       card gets the whole last row. */
     .sidebar > .theme-foot {
-        align-self: center;
+        position: absolute;
+        top: calc(7px + env(safe-area-inset-top, 0px));
+        right: 14px;
+        justify-content: center;
+        gap: 5px;
+        width: 36px;
+        height: 36px;
+        margin: 0;
+        padding: 0;
+        border-radius: 12px;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        background: rgba(255, 255, 255, 0.07);
+    }
+
+    .theme-foot-label {
+        display: none;
     }
 
     .sidebar-glow {
@@ -4402,19 +4581,19 @@ button:focus-visible {
     }
 
     .brand {
-        padding: 0 152px 10px 2px;
+        padding: 0 104px 6px 2px;
         gap: 9px;
     }
 
     .brand-mark {
-        flex-basis: 34px;
-        width: 34px;
-        height: 34px;
+        flex-basis: 30px;
+        width: 30px;
+        height: 30px;
         filter: none;
     }
 
     .brand-name {
-        font-size: 19px;
+        font-size: 17px;
     }
 
     .brand-date {
@@ -4423,13 +4602,14 @@ button:focus-visible {
 
     .sidebar > .sync-foot {
         position: absolute;
-        top: calc(13px + env(safe-area-inset-top, 0px));
-        right: 12px;
-        width: auto;
+        top: calc(7px + env(safe-area-inset-top, 0px));
+        right: 60px;
+        justify-content: center;
+        width: 36px;
+        height: 36px;
         margin: 0;
-        padding: 8px 9px;
-        gap: 6px;
-        border-radius: 11px;
+        padding: 0;
+        border-radius: 12px;
         border: 1px solid rgba(255, 255, 255, 0.08);
         background: rgba(255, 255, 255, 0.07);
         color: rgba(244, 239, 230, 0.72);
@@ -4447,9 +4627,22 @@ button:focus-visible {
         color: #f6c884;
     }
 
-    .sync-foot-label {
+    .sync-foot-label,
+    .sidebar > .sync-foot .status-dot {
+        display: none;
+    }
+
+    /* Syncing, synced and failed states stay readable; the idle hint does
+       not need the space. */
+    .sidebar > .sync-foot:not(.sync-idle) {
+        width: auto;
+        padding: 0 9px;
+        gap: 6px;
+    }
+
+    .sidebar > .sync-foot:not(.sync-idle) .sync-foot-label {
         display: inline;
-        max-width: 98px;
+        max-width: 128px;
         font-size: 10.5px;
     }
 
@@ -4461,7 +4654,7 @@ button:focus-visible {
         flex: none;
         display: flex;
         flex-direction: column;
-        gap: 7px;
+        gap: 5px;
         margin: 0;
         padding: 0;
         overflow: visible;
@@ -4509,9 +4702,9 @@ button:focus-visible {
         flex: none;
         width: auto;
         gap: 7px;
-        padding: 8px 11px;
+        padding: 8px 12px;
         border-radius: 10px;
-        font-size: 12.5px;
+        font-size: 13px;
         white-space: nowrap;
     }
 
@@ -4526,6 +4719,32 @@ button:focus-visible {
         font-size: 10.5px;
     }
 
+    .lists-section {
+        flex: none;
+        min-height: 0;
+        margin-bottom: 0;
+        overflow: visible;
+    }
+
+    .project-filter {
+        display: none;
+    }
+
+    .project-list {
+        flex: 1 1 auto;
+        flex-direction: row;
+        min-width: 0;
+        margin: 0;
+        padding: 2px 2px 2px 0;
+        overflow-x: auto;
+        overflow-y: hidden;
+        scrollbar-width: none;
+    }
+
+    .project-list::-webkit-scrollbar {
+        display: none;
+    }
+
     .list-row {
         flex: none;
         border-radius: 10px;
@@ -4534,9 +4753,9 @@ button:focus-visible {
     .list-main {
         flex: none;
         gap: 7px;
-        padding: 8px 9px 8px 10px;
+        padding: 8px 10px 8px 11px;
         border-radius: 10px;
-        font-size: 12.5px;
+        font-size: 13px;
         white-space: nowrap;
     }
 
@@ -4567,9 +4786,9 @@ button:focus-visible {
         display: grid;
         grid-template-columns: auto minmax(0, 1fr) auto;
         align-items: center;
-        gap: 2px 8px;
-        margin-top: 6px;
-        padding: 3px 9px;
+        gap: 0 10px;
+        margin-top: 1px;
+        padding: 5px 10px;
         border-radius: 11px;
     }
 
@@ -4578,7 +4797,7 @@ button:focus-visible {
     }
 
     .progress-label {
-        grid-area: 1 / 1 / 2 / 3;
+        grid-area: 1 / 1;
         justify-self: start;
     }
 
@@ -4593,14 +4812,12 @@ button:focus-visible {
     }
 
     .progress-track {
-        grid-area: 2 / 2 / 3 / -1;
+        grid-area: 1 / 2;
         height: 4px;
     }
 
     .progress-note {
-        grid-area: 2 / 1;
-        margin: 0;
-        font-size: 10.5px;
+        display: none;
     }
 
     .main {
@@ -4611,7 +4828,7 @@ button:focus-visible {
     }
 
     .main-scroll {
-        padding: 16px 14px calc(36px + env(safe-area-inset-bottom, 0px));
+        padding: 14px 14px calc(36px + env(safe-area-inset-bottom, 0px));
     }
 
     .main-inner {
@@ -4619,7 +4836,7 @@ button:focus-visible {
     }
 
     .topbar {
-        margin-bottom: 16px;
+        margin-bottom: 12px;
         gap: 10px;
     }
 
@@ -4629,11 +4846,11 @@ button:focus-visible {
     }
 
     .page-title {
-        font-size: 27px;
+        font-size: 23px;
     }
 
     .page-subtitle {
-        margin-top: 6px;
+        margin-top: 4px;
         font-size: 12.5px;
         line-height: 1.55;
     }
@@ -4652,9 +4869,16 @@ button:focus-visible {
     }
 
     .composer {
-        margin-bottom: 18px;
+        margin-bottom: 14px;
         padding: 11px 12px 10px;
         border-radius: 16px;
+    }
+
+    /* Project, priority and date only take space while the user is adding a
+       task, so the list starts right below the input. */
+    .composer:not(:focus-within):not(:has(.composer-input:not(:placeholder-shown)))
+        .composer-options {
+        display: none;
     }
 
     .composer-main {
@@ -4759,8 +4983,26 @@ button:focus-visible {
         font-size: 12.5px;
     }
 
+    /* Pills sit after the title while they fit on the same line. */
+    .task-main {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 5px 6px;
+    }
+
+    .task-title,
     .task-meta {
-        margin-top: 7px;
+        flex: 0 1 auto;
+        min-width: 0;
+    }
+
+    .task-notes {
+        flex-basis: 100%;
+    }
+
+    .task-meta {
+        margin-top: 0;
         gap: 5px;
     }
 
@@ -4845,13 +5087,17 @@ button:focus-visible {
     }
 
     .modal-overlay {
-        padding: 10px;
+        padding: calc(10px + env(safe-area-inset-top, 0px)) 10px
+            calc(10px + env(safe-area-inset-bottom, 0px));
     }
 
     .modal-card {
         width: 100%;
         max-height: calc(100vh - 20px);
-        max-height: calc(100dvh - 20px);
+        max-height: calc(
+            100dvh - 20px - env(safe-area-inset-top, 0px) -
+                env(safe-area-inset-bottom, 0px)
+        );
         padding: 16px 16px 14px;
         border-radius: 20px;
     }
@@ -5011,8 +5257,49 @@ button:focus-visible {
     }
 }
 
+/* Phones in landscape have little height: views and projects share one row
+   and the progress card steps aside. */
+@media (max-width: 940px) and (orientation: landscape) and (max-height: 520px) {
+    /* Landscape phones report no top safe area, so reserve the status bar. */
+    .sidebar {
+        padding-top: calc(30px + env(safe-area-inset-top, 0px));
+        padding-bottom: 8px;
+    }
+
+    .modal-overlay {
+        padding: calc(34px + env(safe-area-inset-top, 0px))
+            calc(10px + env(safe-area-inset-right, 0px))
+            calc(10px + env(safe-area-inset-bottom, 0px))
+            calc(10px + env(safe-area-inset-left, 0px));
+    }
+
+    .brand {
+        padding-bottom: 4px;
+    }
+
+    .sidebar-scroll {
+        flex-direction: row;
+        gap: 8px;
+    }
+
+    .sidebar-scroll > .sidebar-section {
+        flex: 1 1 0;
+        min-width: 0;
+    }
+
+    .sidebar > .progress-card {
+        display: none;
+    }
+}
+
 /* Touch devices in wider layouts (e.g. Android tablets in landscape). */
 @media (hover: none) {
+    /* The endlessly rotating orbit leaves stale tiles behind in the Android
+       WebView; the illustration stays static on touch screens. */
+    .orbit-a {
+        animation: none;
+    }
+
     .task-actions {
         opacity: 1;
         transform: none;

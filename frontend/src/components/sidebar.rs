@@ -38,6 +38,7 @@ pub fn Sidebar(
     on_open_theme: EventHandler<()>,
 ) -> Element {
     let mut collapsed = use_signal(|| sidebar_collapsed());
+    let mut project_filter = use_signal(String::new);
     let is_collapsed = collapsed();
     let toggle_label = if is_collapsed {
         "展开侧栏"
@@ -58,6 +59,25 @@ pub fn Sidebar(
         View::Graph => Some(graph_project),
         _ => None,
     };
+    // Long project lists get a filter box and a total count; shorter ones
+    // stay a plain list.
+    let many_projects = lists.len() > 6;
+    let query = project_filter().trim().to_lowercase();
+    let visible_lists: Vec<&TodoList> = lists
+        .iter()
+        .filter(|list| query.is_empty() || list.name.to_lowercase().contains(&query))
+        .collect();
+    // Keep the selected project visible inside its own scroll area, both when
+    // it is picked elsewhere (progress, graph) and after the list re-renders.
+    use_effect(use_reactive!(|active_view| {
+        let _ = &active_view;
+        spawn(async move {
+            let _ = document::eval(
+                "requestAnimationFrame(() => requestAnimationFrame(() => { const row = document.querySelector('.project-list .list-row.active'); const box = row && row.closest('.project-list'); if (!box) return; const r = row.getBoundingClientRect(), b = box.getBoundingClientRect(), pad = 6; if (box.scrollHeight > box.clientHeight + 1) { if (r.top < b.top + pad) box.scrollTop -= b.top + pad - r.top; else if (r.bottom > b.bottom - pad) box.scrollTop += r.bottom - b.bottom + pad; } if (box.scrollWidth > box.clientWidth + 1) { if (r.left < b.left + pad) box.scrollLeft -= b.left + pad - r.left; else if (r.right > b.right - pad) box.scrollLeft += r.right - b.right + pad; } }));",
+            )
+            .await;
+        });
+    }));
 
     let (sync_class, sync_label, sync_title) = if !sync_config.enabled {
         (
@@ -166,17 +186,41 @@ pub fn Sidebar(
 
                 div { class: "sidebar-section lists-section",
                     div { class: "section-heading",
-                        span { class: "section-caption", "我的项目" }
+                        span { class: "section-title",
+                            span { class: "section-caption", "我的项目" }
+                            if many_projects {
+                                span { class: "section-count", title: "共 {lists.len()} 个项目", "{lists.len()}" }
+                            }
+                        }
                         button {
                             class: "icon-btn sidebar-add",
                             title: "新建项目",
                             aria_label: "新建项目",
-                            onclick: move |_| on_new_list.call(()),
+                            onclick: move |_| {
+                                project_filter.set(String::new());
+                                on_new_list.call(());
+                            },
                             Icon { name: "plus", size: 16 }
                         }
                     }
 
-                    for list in &lists {
+                    if many_projects {
+                        label { class: "project-filter",
+                            Icon { name: "search", size: 13 }
+                            input {
+                                r#type: "text",
+                                placeholder: "筛选项目",
+                                aria_label: "筛选项目",
+                                autocomplete: "off",
+                                spellcheck: "false",
+                                value: "{project_filter}",
+                                oninput: move |event| project_filter.set(event.value()),
+                            }
+                        }
+                    }
+
+                    div { class: "project-list",
+                    for list in visible_lists.iter().copied() {
                         {
                             let list_id = list.id;
                             let name = list.name.clone();
@@ -196,7 +240,10 @@ pub fn Sidebar(
                                         title: "{name}",
                                         aria_label: "{name}",
                                         aria_current: if is_active { "page" } else { "false" },
-                                        onclick: move |_| on_select.call(View::List(list_id)),
+                                        onclick: move |_| {
+                                            project_filter.set(String::new());
+                                            on_select.call(View::List(list_id));
+                                        },
                                         span { class: "list-dot", style: "background: {color};" }
                                         span { class: "list-initial", aria_hidden: "true", "{initial}" }
                                         span { class: "list-name", "{name}" }
@@ -225,6 +272,10 @@ pub fn Sidebar(
                                 }
                             }
                         }
+                    }
+                    if visible_lists.is_empty() {
+                        div { class: "project-empty", "没有匹配的项目" }
+                    }
                     }
                 }
             }

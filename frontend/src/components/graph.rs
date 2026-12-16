@@ -1,5 +1,9 @@
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll};
 
 use dioxus::html::geometry::PixelsVector2D;
 use dioxus::html::input_data::MouseButton;
@@ -14,10 +18,14 @@ use super_todo_core::{
 
 use crate::components::icons::Icon;
 use crate::{date, shorten};
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::wasm_bindgen;
 
 #[wasm_bindgen]
 extern "C" {
+    #[wasm_bindgen(js_namespace = window, js_name = requestAnimationFrame)]
+    fn request_animation_frame(callback: &Closure<dyn FnMut()>);
+
     #[wasm_bindgen(js_name = __superTodoGraphPositions)]
     fn graph_positions(project_id: i64) -> String;
 
@@ -30,6 +38,13 @@ const NODE_HEIGHT: f32 = 112.0;
 const COLUMN_GAP: f32 = 86.0;
 const ROW_GAP: f32 = 26.0;
 const CANVAS_PAD: f32 = 24.0;
+// Dragging near a container edge scrolls the canvas. The speed grows linearly
+// from zero at the inner side of the edge zone to the maximum at the edge.
+const EDGE_ZONE: f64 = 72.0;
+const EDGE_MAX_SPEED: f64 = 420.0;
+// Canvas grown in one go ahead of an auto-scroll that reaches the end of the
+// canvas, so the scroll only pauses for the single frame the growth takes.
+const DRAG_RUNWAY: f32 = 96.0;
 
 #[derive(Clone, Copy)]
 struct NodeDrag {
@@ -39,18 +54,41 @@ struct NodeDrag {
     view_origin: (f32, f32),
 }
 
-#[derive(Clone, Copy)]
-enum CanvasScroll {
-    Center,
-    Follow {
-        node: (f32, f32),
-        view_origin: (f32, f32),
-    },
+/// Resolves on the next animation frame.
+struct NextFrame {
+    fired: Rc<Cell<bool>>,
+    closure: Option<Closure<dyn FnMut()>>,
 }
 
-fn reveal_axis(view_start: f32, view_size: f32, node_start: f32, node_size: f32) -> f32 {
-    let trailing = node_start + node_size - view_size;
-    view_start.clamp(node_start.min(trailing), node_start.max(trailing))
+impl Future for NextFrame {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.fired.get() {
+            return Poll::Ready(());
+        }
+        let fired = self.fired.clone();
+        let waker = cx.waker().clone();
+        self.closure = Some(Closure::wrap(Box::new(move || {
+            fired.set(true);
+            waker.wake_by_ref();
+        })));
+        request_animation_frame(self.closure.as_ref().expect("frame callback"));
+        Poll::Pending
+    }
+}
+
+/// Scroll speed in pixels per second for a pointer position along one axis.
+/// Negative values scroll towards the start of the axis.
+fn edge_scroll_speed(position: f64, size: f64) -> f64 {
+    let into_start_zone = EDGE_ZONE - position;
+    let into_end_zone = position - (size - EDGE_ZONE);
+    let (depth, direction) = if into_start_zone > into_end_zone {
+        (into_start_zone, -1.0)
+    } else {
+        (into_end_zone, 1.0)
+    };
+    direction * EDGE_MAX_SPEED * (depth / EDGE_ZONE).clamp(0.0, 1.0)
 }
 
 struct GraphNodeView {
@@ -110,7 +148,16 @@ pub fn GraphView(
     // Node positions the user has dragged, persisted per project in the browser.
     let mut manual_positions = use_signal(|| HashMap::<i64, (f32, f32)>::new());
     let mut drag_state = use_signal(|| None::<NodeDrag>);
-    let mut canvas_scroll = use_signal(|| None::<CanvasScroll>);
+    let mut drag_pointer = use_signal(|| (0.0f64, 0.0f64));
+    // Furthest canvas edges reached by drags in this view, in canvas units:
+    // (left, top, right, bottom). The canvas only grows, so moving a node
+    // back or releasing it never pulls the view out from under it.
+    let mut drag_bounds = use_signal(|| (0.0f32, 0.0f32, 0.0f32, 0.0f32));
+    // Canvas offset of the current render, readable from the drag loop without
+    // subscribing to it.
+    let canvas_origin = use_hook(|| Rc::new(Cell::new((0.0f32, 0.0f32))));
+    // Set to center the automatic layout in the viewport after a rearrange.
+    let mut center_canvas = use_signal(|| false);
     let mut drag_moved = use_signal(|| false);
     let mut tap_target = use_signal(|| None::<i64>);
 
@@ -123,6 +170,7 @@ pub fn GraphView(
         drag_state.set(None);
         drag_moved.set(false);
         tap_target.set(None);
+        drag_bounds.set((0.0, 0.0, 0.0, 0.0));
         let mut loaded = HashMap::new();
         let raw = graph_positions(project_id);
         if let Ok(stored) = serde_json::from_str::<HashMap<String, (f32, f32)>>(&raw) {
@@ -279,32 +327,164 @@ pub fn GraphView(
         }
     }
 
+    let (drag_left, drag_top, drag_right, drag_bottom) = drag_bounds();
+    left = left.min(drag_left);
+    top = top.min(drag_top);
+    right = right.max(drag_right);
+    bottom = bottom.max(drag_bottom);
     let canvas_w = right - left;
     let canvas_h = bottom - top;
     let scaled_w = canvas_w * zoom_value;
     let scaled_h = canvas_h * zoom_value;
     let zoom_percent = format!("{:.0}%", zoom_value * 100.0);
-    use_effect(move || {
-        let Some(request) = canvas_scroll() else {
+    canvas_origin.set((left, top));
+
+    // Place the dragged node for a pointer position. The node follows the
+    // pointer but stops a padding inside the viewport; once the pointer
+    // reaches an edge zone the canvas scrolls under it instead.
+    let loop_origin = canvas_origin.clone();
+    let update_drag = Rc::new(move |point: (f64, f64)| {
+        let mut drag_moved = drag_moved;
+        let mut manual_positions = manual_positions;
+        let Some(drag) = drag_state() else {
             return;
         };
         let Some(element) = mounted().and_then(|data| data.try_as_web_event()) else {
             return;
         };
+        let (origin_x, origin_y) = Cell::get(&canvas_origin);
+        let scroll = (
+            element.scroll_left() as f32 / zoom_value,
+            element.scroll_top() as f32 / zoom_value,
+        );
+        let view_size = (
+            element.client_width() as f32 / zoom_value,
+            element.client_height() as f32 / zoom_value,
+        );
+        let pointer_delta = (
+            (point.0 as f32 - drag.pointer.0) / zoom_value,
+            (point.1 as f32 - drag.pointer.1) / zoom_value,
+        );
+        let view_start = (origin_x + scroll.0, origin_y + scroll.1);
+        let raw = (
+            drag.position.0 + pointer_delta.0 + view_start.0 - drag.view_origin.0,
+            drag.position.1 + pointer_delta.1 + view_start.1 - drag.view_origin.1,
+        );
+        let node = (
+            raw.0.clamp(
+                view_start.0 + CANVAS_PAD,
+                (view_start.0 + view_size.0 - CANVAS_PAD - NODE_WIDTH)
+                    .max(view_start.0 + CANVAS_PAD),
+            ),
+            raw.1.clamp(
+                view_start.1 + CANVAS_PAD,
+                (view_start.1 + view_size.1 - CANVAS_PAD - NODE_HEIGHT)
+                    .max(view_start.1 + CANVAS_PAD),
+            ),
+        );
+        if !drag_moved() {
+            if (node.0 - drag.position.0).abs() <= 0.5 && (node.1 - drag.position.1).abs() <= 0.5 {
+                return;
+            }
+            drag_moved.set(true);
+        }
+        manual_positions.write().insert(drag.id, node);
+    });
+
+    // While a node is dragged, scroll the canvas when the pointer rests in an
+    // edge zone. Runs per animation frame, so the speed stays independent of
+    // how far the pointer moved or how many pointer events were delivered.
+    let loop_drag = update_drag.clone();
+    let start_autoscroll = Rc::new(move || {
+        let update_drag = loop_drag.clone();
+        let canvas_origin = loop_origin.clone();
+        spawn(async move {
+            let mut last = None::<f64>;
+            let mut carry = (0.0f64, 0.0f64);
+            loop {
+                NextFrame {
+                    fired: Rc::new(Cell::new(false)),
+                    closure: None,
+                }
+                .await;
+                if drag_state().is_none() {
+                    break;
+                }
+                let Some(element) = mounted().and_then(|data| data.try_as_web_event()) else {
+                    break;
+                };
+                let rect = element.get_bounding_client_rect();
+                let point = drag_pointer();
+                let now = js_sys::Date::now();
+                let elapsed = last.map_or(0.0, |previous| ((now - previous) / 1000.0).min(0.05));
+                last = Some(now);
+                let speed = (
+                    edge_scroll_speed(point.0 - rect.left(), rect.width()),
+                    edge_scroll_speed(point.1 - rect.top(), rect.height()),
+                );
+                carry.0 += speed.0 * elapsed;
+                carry.1 += speed.1 * elapsed;
+                let step = (carry.0.trunc(), carry.1.trunc());
+                carry.0 -= step.0;
+                carry.1 -= step.1;
+                if step == (0.0, 0.0) {
+                    continue;
+                }
+                // An auto-scroll that runs into an edge of the canvas grows the
+                // canvas so the scroll can continue.
+                let (origin_x, origin_y) = Cell::get(&canvas_origin);
+                let view = (
+                    origin_x + element.scroll_left() as f32 / zoom_value,
+                    origin_y + element.scroll_top() as f32 / zoom_value,
+                );
+                let view_size = (
+                    element.client_width() as f32 / zoom_value,
+                    element.client_height() as f32 / zoom_value,
+                );
+                let reach = (
+                    element.scroll_width() - element.client_width(),
+                    element.scroll_height() - element.client_height(),
+                );
+                let mut bounds = drag_bounds();
+                let grown = (step.0 as f32 / zoom_value, step.1 as f32 / zoom_value);
+                if step.0 > 0.0 && element.scroll_left() >= reach.0 {
+                    bounds.2 = bounds.2.max(view.0 + view_size.0 + DRAG_RUNWAY);
+                }
+                if step.0 < 0.0 && element.scroll_left() == 0 {
+                    bounds.0 = bounds.0.min(view.0 + grown.0);
+                }
+                if step.1 > 0.0 && element.scroll_top() >= reach.1 {
+                    bounds.3 = bounds.3.max(view.1 + view_size.1 + DRAG_RUNWAY);
+                }
+                if step.1 < 0.0 && element.scroll_top() == 0 {
+                    bounds.1 = bounds.1.min(view.1 + grown.1);
+                }
+                if bounds != drag_bounds() {
+                    let mut drag_bounds = drag_bounds;
+                    drag_bounds.set(bounds);
+                    // Growing towards the start shifts the canvas in the next
+                    // render; place the node as if that had already happened.
+                    canvas_origin.set((origin_x.min(bounds.0), origin_y.min(bounds.1)));
+                }
+                element.set_scroll_left((element.scroll_left() as f64 + step.0).max(0.0) as i32);
+                element.set_scroll_top((element.scroll_top() as f64 + step.1).max(0.0) as i32);
+                update_drag(point);
+            }
+        });
+    });
+
+    use_effect(move || {
+        if !center_canvas() {
+            return;
+        }
+        let Some(element) = mounted().and_then(|data| data.try_as_web_event()) else {
+            return;
+        };
         let width = element.client_width() as f32;
         let height = element.client_height() as f32;
-        let (x, y) = match request {
-            CanvasScroll::Center => ((scaled_w - width) / 2.0, (scaled_h - height) / 2.0),
-            CanvasScroll::Follow { node, view_origin } => (
-                (reveal_axis(view_origin.0, width / zoom_value, node.0, NODE_WIDTH) - left)
-                    * zoom_value,
-                (reveal_axis(view_origin.1, height / zoom_value, node.1, NODE_HEIGHT) - top)
-                    * zoom_value,
-            ),
-        };
-        element.set_scroll_left(x.round() as i32);
-        element.set_scroll_top(y.round() as i32);
-        canvas_scroll.set(None);
+        element.set_scroll_left(((scaled_w - width) / 2.0).round() as i32);
+        element.set_scroll_top(((scaled_h - height) / 2.0).round() as i32);
+        center_canvas.set(false);
     });
 
     for (x, y) in positions.values_mut() {
@@ -768,8 +948,9 @@ pub fn GraphView(
                         onclick: move |_| {
                             manual_positions.set(HashMap::new());
                             drag_state.set(None);
+                            drag_bounds.set((0.0, 0.0, 0.0, 0.0));
                             save_graph_positions(project_id, "");
-                            canvas_scroll.set(Some(CanvasScroll::Center));
+                            center_canvas.set(true);
                         },
                         Icon { name: "restore", size: 14 }
                     }
@@ -898,28 +1079,10 @@ pub fn GraphView(
                     }
                 },
                 onpointermove: move |event| {
-                    if let Some(drag) = drag_state() {
-                        let Some(element) = mounted().and_then(|data| data.try_as_web_event()) else {
-                            return;
-                        };
-                        let view_origin = (
-                            left + element.scroll_left() as f32 / zoom_value,
-                            top + element.scroll_top() as f32 / zoom_value,
-                        );
+                    if drag_state().is_some() {
                         let point = event.client_coordinates();
-                        let dx = (point.x as f32 - drag.pointer.0) / zoom_value
-                            + view_origin.0 - drag.view_origin.0;
-                        let dy = (point.y as f32 - drag.pointer.1) / zoom_value
-                            + view_origin.1 - drag.view_origin.1;
-                        if !drag_moved() {
-                            if dx.abs() <= 0.5 && dy.abs() <= 0.5 {
-                                return;
-                            }
-                            drag_moved.set(true);
-                        }
-                        let node = (drag.position.0 + dx, drag.position.1 + dy);
-                        manual_positions.write().insert(drag.id, node);
-                        canvas_scroll.set(Some(CanvasScroll::Follow { node, view_origin }));
+                        drag_pointer.set((point.x, point.y));
+                        update_drag((point.x, point.y));
                         return;
                     }
                     let Some((start_x, start_y, origin_x, origin_y)) = drag_origin() else {
@@ -1019,6 +1182,7 @@ pub fn GraphView(
                             let node_x = node.x;
                             let node_y = node.y;
                             let aria = format!("查看依赖关系：{}", node.title);
+                            let start_autoscroll = start_autoscroll.clone();
                             rsx! {
                                 button {
                                     key: "graph-node-{node_id}",
@@ -1046,6 +1210,8 @@ pub fn GraphView(
                                                 ),
                                             }));
                                         }
+                                        drag_pointer.set((point.x, point.y));
+                                        start_autoscroll();
                                     },
                                     onmouseenter: move |_| hovered.set(Some(node_id)),
                                     onmouseleave: move |_| hovered.set(None),

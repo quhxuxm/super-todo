@@ -9,7 +9,7 @@ use crate::api;
 use crate::components::date_field::DateField;
 use crate::components::icons::Icon;
 use crate::components::project_menu::ProjectField;
-use crate::{date, focus_selector, shorten};
+use crate::{date, focus_selector, focus_selector_if_desktop, shorten};
 
 const PALETTE: [&str; 7] = [
     "#E8663D", "#E0A128", "#3F9B72", "#3D9FB8", "#5B7CFA", "#8B62D9", "#D85C7A",
@@ -231,7 +231,7 @@ fn EditTodoModal(
     let mut form_error = use_signal(|| None::<String>);
     let mut confirming_delete = use_signal(|| false);
 
-    use_effect(move || focus_selector("#edit-title"));
+    use_effect(move || focus_selector_if_desktop("#edit-title"));
 
     let today_chip = today.clone();
     let tomorrow_chip = date::add_days(&today, 1);

@@ -51,6 +51,18 @@ impl Default for GithubSyncConfigView {
     }
 }
 
+/// Which side of the sync changed, so the UI can say what actually happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncDirection {
+    /// GitHub held the newer database, so the local data was replaced.
+    Pulled,
+    /// The local database was newer and was written to GitHub.
+    Uploaded,
+    /// Both sides already hold the same database.
+    Unchanged,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GithubSyncResult {
@@ -59,6 +71,7 @@ pub struct GithubSyncResult {
     pub synced_at: i64,
     pub size_bytes: u64,
     pub file_name: String,
+    pub direction: SyncDirection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_snapshot: Option<crate::AppSnapshot>,
 }
