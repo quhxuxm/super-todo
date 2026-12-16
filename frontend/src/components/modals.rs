@@ -1,4 +1,6 @@
 use dioxus::prelude::*;
+use std::collections::HashMap;
+
 use super_todo_core::{
     clean_color, clean_list_name, clean_todo_fields, direct_dependents, would_create_cycle,
     AppSnapshot, CreateTodoInput, Priority, RestoreTodoInput, Todo, TodoDependency, TodoList,
@@ -8,7 +10,7 @@ use super_todo_core::{
 use crate::api;
 use crate::components::date_field::DateField;
 use crate::components::icons::Icon;
-use crate::components::project_menu::ProjectField;
+use crate::components::project_menu::{ProjectField, ProjectFilter};
 use crate::i18n::{priority_label, tf, tr};
 use crate::{date, focus_selector, focus_selector_if_desktop, shorten};
 
@@ -229,6 +231,7 @@ fn EditTodoModal(
         ids
     });
     let mut dep_search = use_signal(String::new);
+    let mut dep_list_filter = use_signal(|| None::<i64>);
     let mut creating_task = use_signal(|| false);
     let mut form_error = use_signal(|| None::<String>);
     let mut confirming_delete = use_signal(|| false);
@@ -252,6 +255,11 @@ fn EditTodoModal(
     let selected_deps = depends_on();
     let current_dep_search = dep_search();
     let dep_query = current_dep_search.trim().to_lowercase();
+    let current_dep_list_filter = dep_list_filter();
+    let list_meta: HashMap<i64, (String, String)> = lists
+        .iter()
+        .map(|list| (list.id, (list.name.clone(), list.color.clone())))
+        .collect();
 
     let selected_todos: Vec<Todo> = todos
         .iter()
@@ -277,6 +285,7 @@ fn EditTodoModal(
     let candidates: Vec<(Todo, bool, &'static str)> = todos
         .iter()
         .filter(|item| item.id != todo_id && !selected_deps.contains(&item.id))
+        .filter(|item| current_dep_list_filter.is_none_or(|list| item.list_id == list))
         .filter(|item| {
             dep_query.is_empty()
                 || item.title.to_lowercase().contains(&dep_query)
@@ -299,10 +308,12 @@ fn EditTodoModal(
 
     let selected_count = selected_todos.len();
     let dependents_count = dependent_todos.len();
-    let dep_cand_empty_text = if dep_query.is_empty() {
-        tr("没有更多可添加的任务", "No more tasks to add")
-    } else {
+    let dep_cand_empty_text = if !dep_query.is_empty() {
         tr("没有匹配的任务", "No matching tasks")
+    } else if current_dep_list_filter.is_some() {
+        tr("该项目没有可添加的任务", "No tasks in this project to add")
+    } else {
+        tr("没有更多可添加的任务", "No more tasks to add")
     };
 
     // Clicking this card opens the full task editor for a new prerequisite;
@@ -558,11 +569,9 @@ fn EditTodoModal(
                             span { class: "field-hint", {tr("必须先完成这些任务，当前任务才能完成", "These must be finished before this task can be completed")} }
                         }
 
-                        div { class: "dep-selected",
-                            if selected_todos.is_empty() {
-                                div { class: "dep-empty", {tr("还没有前置依赖，这个任务可以直接完成。", "No prerequisites yet; this task can be completed right away.")} }
-                            }
-                            for dep in selected_todos {
+                        if !selected_todos.is_empty() {
+                            div { class: "dep-selected",
+                                for dep in selected_todos {
                                 {
                                     let dep_id = dep.id;
                                     let dep_title = shorten(&dep.title, 18);
@@ -596,9 +605,11 @@ fn EditTodoModal(
                                     }
                                 }
                             }
+                            }
                         }
 
                         div { class: "dep-picker",
+                            div { class: "dep-toolbar",
                             div { class: "dep-search",
                                 Icon { name: "search", size: 14 }
                                 input {
@@ -614,6 +625,15 @@ fn EditTodoModal(
                                         }
                                     },
                                 }
+                            }
+                            div { class: "dep-filter-row",
+                                ProjectFilter {
+                                    id: "dep-list-filter",
+                                    lists: lists.clone(),
+                                    selected: current_dep_list_filter,
+                                    on_change: move |id: Option<i64>| dep_list_filter.set(id),
+                                }
+                            }
                             }
                             div { class: "dep-cand-list",
                                 button {
@@ -646,6 +666,10 @@ fn EditTodoModal(
                                         let candidate_title = candidate.title.clone();
                                         let candidate_done = candidate.completed;
                                         let candidate_key = format!("cand-{candidate_id}");
+                                        let candidate_list = list_meta
+                                            .get(&candidate.list_id)
+                                            .cloned()
+                                            .unwrap_or_default();
                                         rsx! {
                                             button {
                                                 key: "{candidate_key}",
@@ -665,6 +689,12 @@ fn EditTodoModal(
                                                     }
                                                 }
                                                 span { class: "dep-cand-title", "{candidate_title}" }
+                                                if !candidate_list.0.is_empty() {
+                                                    span { class: "dep-cand-project", title: "{candidate_list.0}",
+                                                        span { class: "dep-cand-project-dot", style: "background: {candidate_list.1};" }
+                                                        span { class: "dep-cand-project-name", "{candidate_list.0}" }
+                                                    }
+                                                }
                                                 if reason.is_empty() {
                                                     span { class: "dep-cand-add", Icon { name: "plus", size: 13 } }
                                                 } else {

@@ -149,8 +149,14 @@ pub fn Sidebar(
     ];
 
     let menu_open = config_menu();
+    let sidebar_class = match (is_collapsed, menu_open) {
+        (true, true) => "sidebar is-collapsed menu-open",
+        (true, false) => "sidebar is-collapsed",
+        (false, true) => "sidebar menu-open",
+        (false, false) => "sidebar",
+    };
     rsx! {
-        aside { class: if is_collapsed { "sidebar is-collapsed" } else { "sidebar" },
+        aside { class: "{sidebar_class}",
             div { class: "sidebar-glow" }
 
             div { class: "brand",

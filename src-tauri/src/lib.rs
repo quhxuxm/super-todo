@@ -446,7 +446,12 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        tray::show_main(app);
+    }));
+    builder
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let data_dir = app
@@ -512,8 +517,22 @@ pub fn run() {
             export_graph_image,
             set_ui_language
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Super Todo");
+        .build(tauri::generate_context!())
+        .expect("error while building Super Todo")
+        .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } = event
+            {
+                if !has_visible_windows {
+                    tray::show_main(app_handle);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app_handle, event);
+        });
 }
 
 #[cfg(test)]
