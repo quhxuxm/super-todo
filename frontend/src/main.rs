@@ -876,6 +876,10 @@ fn App() -> Element {
                                         on_edit: move |todo| open_modal(ModalState::EditTodo(todo)),
                                         on_toggle: move |id| toggle_todo(id),
                                         on_open_all: move |_| select_view(View::List(graph_project_value)),
+                                        on_export_image: move |result: Result<String, String>| match result {
+                                            Ok(path) => toast_now(toast, format!("已导出图片：{path}"), ToastTone::Success),
+                                            Err(message) => toast_now(toast, format!("导出图片失败：{message}"), ToastTone::Error),
+                                        },
                                     }
                                 }
                             } else if groups.is_empty() {

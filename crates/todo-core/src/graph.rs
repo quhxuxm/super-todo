@@ -548,10 +548,7 @@ pub fn layout_dependency_graph(
         }
         for sub_column in 0..columns {
             let start = sub_column * GRID_MAX_ROWS;
-            let count = nodes
-                .len()
-                .saturating_sub(start)
-                .min(GRID_MAX_ROWS);
+            let count = nodes.len().saturating_sub(start).min(GRID_MAX_ROWS);
             let offset = (max_rows - count) as f32 / 2.0;
             for row in 0..count {
                 placements.push(GraphPlacement {
@@ -569,6 +566,495 @@ pub fn layout_dependency_graph(
         placements,
         layer_count: column_cursor,
         max_rows,
+    }
+}
+
+/// Node box and spacing in canvas units, shared with the frontend renderer.
+pub const NODE_WIDTH: f32 = 208.0;
+pub const NODE_HEIGHT: f32 = 112.0;
+pub const COLUMN_GAP: f32 = 86.0;
+pub const ROW_GAP: f32 = 26.0;
+
+/// How the dependency graph arranges its tasks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GraphMode {
+    /// Topological columns from left to right (the classic view).
+    #[default]
+    Horizontal,
+    /// Topological layers from top to bottom.
+    Vertical,
+    /// Top-down tree: roots at the top, children centered under their parent.
+    Tree,
+    /// Radial star around the best-connected task, grouped by hop distance.
+    Star,
+}
+
+impl GraphMode {
+    pub const ALL: [GraphMode; 4] = [
+        GraphMode::Horizontal,
+        GraphMode::Vertical,
+        GraphMode::Tree,
+        GraphMode::Star,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GraphMode::Horizontal => "horizontal",
+            GraphMode::Vertical => "vertical",
+            GraphMode::Tree => "tree",
+            GraphMode::Star => "star",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "horizontal" => Some(GraphMode::Horizontal),
+            "vertical" => Some(GraphMode::Vertical),
+            "tree" => Some(GraphMode::Tree),
+            "star" => Some(GraphMode::Star),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GraphMode::Horizontal => "横排",
+            GraphMode::Vertical => "竖排",
+            GraphMode::Tree => "树形",
+            GraphMode::Star => "星形",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphPoint {
+    pub todo_id: i64,
+    /// Top-left corner of the node inside the graph content box.
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphPositions {
+    pub points: Vec<GraphPoint>,
+    /// Size of the content box that encloses every node.
+    pub width: f32,
+    pub height: f32,
+}
+
+fn graph_neighbors(
+    visible_ids: &[i64],
+    dependencies: &[TodoDependency],
+) -> (HashMap<i64, Vec<i64>>, HashMap<i64, Vec<i64>>) {
+    let visible: HashSet<i64> = visible_ids.iter().copied().collect();
+    let mut deps_of: HashMap<i64, Vec<i64>> =
+        visible_ids.iter().map(|id| (*id, Vec::new())).collect();
+    let mut dependents_of: HashMap<i64, Vec<i64>> =
+        visible_ids.iter().map(|id| (*id, Vec::new())).collect();
+    let mut seen: BTreeSet<(i64, i64)> = BTreeSet::new();
+    for edge in dependencies {
+        if edge.todo_id == edge.depends_on_id
+            || !visible.contains(&edge.todo_id)
+            || !visible.contains(&edge.depends_on_id)
+            || !seen.insert((edge.todo_id, edge.depends_on_id))
+        {
+            continue;
+        }
+        if let Some(list) = deps_of.get_mut(&edge.todo_id) {
+            list.push(edge.depends_on_id);
+        }
+        if let Some(list) = dependents_of.get_mut(&edge.depends_on_id) {
+            list.push(edge.todo_id);
+        }
+    }
+    (deps_of, dependents_of)
+}
+
+/// Topological layers (prerequisites first), each ordered by the average
+/// position of its prerequisites so related tasks stay close together.
+fn ordered_layers(
+    visible_ids: &[i64],
+    deps_of: &HashMap<i64, Vec<i64>>,
+    dependents_of: &HashMap<i64, Vec<i64>>,
+) -> Vec<Vec<i64>> {
+    let order: HashMap<i64, usize> = visible_ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (*id, index))
+        .collect();
+    let mut indegree: HashMap<i64, usize> =
+        deps_of.iter().map(|(id, list)| (*id, list.len())).collect();
+    let mut layer: HashMap<i64, usize> = visible_ids.iter().map(|id| (*id, 0)).collect();
+    let mut queue: VecDeque<i64> = visible_ids
+        .iter()
+        .copied()
+        .filter(|id| indegree.get(id).copied().unwrap_or(0) == 0)
+        .collect();
+    while let Some(node) = queue.pop_front() {
+        let next_layer = layer.get(&node).copied().unwrap_or(0) + 1;
+        if let Some(children) = dependents_of.get(&node) {
+            for child in children.iter().copied() {
+                if next_layer > layer.get(&child).copied().unwrap_or(0) {
+                    layer.insert(child, next_layer);
+                }
+                if let Some(remaining) = indegree.get_mut(&child) {
+                    *remaining = remaining.saturating_sub(1);
+                    if *remaining == 0 {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+    }
+    let max_layer = visible_ids
+        .iter()
+        .map(|id| layer.get(id).copied().unwrap_or(0))
+        .max()
+        .unwrap_or(0);
+    let mut layers: Vec<Vec<i64>> = vec![Vec::new(); max_layer + 1];
+    for id in visible_ids {
+        let index = layer.get(id).copied().unwrap_or(0).min(max_layer);
+        layers[index].push(*id);
+    }
+    let mut normalized: HashMap<i64, f32> = HashMap::new();
+    for (layer_index, nodes) in layers.iter_mut().enumerate() {
+        if layer_index == 0 {
+            nodes.sort_by_key(|id| order.get(id).copied().unwrap_or(usize::MAX));
+        } else {
+            let mut scored: Vec<(f32, usize, i64)> = nodes
+                .iter()
+                .map(|id| {
+                    let mut sum = 0.0_f32;
+                    let mut count = 0_usize;
+                    if let Some(prerequisites) = deps_of.get(id) {
+                        for prerequisite in prerequisites {
+                            if let Some(value) = normalized.get(prerequisite) {
+                                sum += *value;
+                                count += 1;
+                            }
+                        }
+                    }
+                    let barycenter = if count > 0 { sum / count as f32 } else { 0.5 };
+                    (
+                        barycenter,
+                        order.get(id).copied().unwrap_or(usize::MAX),
+                        *id,
+                    )
+                })
+                .collect();
+            scored.sort_by(|left, right| {
+                left.0
+                    .partial_cmp(&right.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| left.1.cmp(&right.1))
+            });
+            *nodes = scored.into_iter().map(|(_, _, id)| id).collect();
+        }
+        let len = nodes.len();
+        for (row, id) in nodes.iter().enumerate() {
+            let ratio = if len <= 1 {
+                0.5
+            } else {
+                row as f32 / (len - 1) as f32
+            };
+            normalized.insert(*id, ratio);
+        }
+    }
+    layers
+}
+
+fn tree_place_slots(
+    node: i64,
+    children: &HashMap<i64, Vec<i64>>,
+    slots: &mut HashMap<i64, f32>,
+    next_slot: &mut f32,
+) -> f32 {
+    let kids = children
+        .get(&node)
+        .map(|list| list.as_slice())
+        .unwrap_or(&[]);
+    let slot = if kids.is_empty() {
+        let value = *next_slot;
+        *next_slot += 1.0;
+        value
+    } else {
+        let mut sum = 0.0_f32;
+        for kid in kids {
+            sum += tree_place_slots(*kid, children, slots, next_slot);
+        }
+        sum / kids.len() as f32
+    };
+    slots.insert(node, slot);
+    slot
+}
+
+/// Places every visible task for the chosen layout mode. The coordinates are
+/// relative to the content box's top-left corner.
+pub fn layout_graph_positions(
+    visible_ids: &[i64],
+    dependencies: &[TodoDependency],
+    mode: GraphMode,
+) -> GraphPositions {
+    if visible_ids.is_empty() {
+        return GraphPositions {
+            points: Vec::new(),
+            width: 0.0,
+            height: 0.0,
+        };
+    }
+    let order: HashMap<i64, usize> = visible_ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (*id, index))
+        .collect();
+    let (deps_of, dependents_of) = graph_neighbors(visible_ids, dependencies);
+
+    match mode {
+        GraphMode::Horizontal => {
+            let layout = layout_dependency_graph(visible_ids, dependencies);
+            let points: Vec<GraphPoint> = layout
+                .placements
+                .iter()
+                .map(|placement| GraphPoint {
+                    todo_id: placement.todo_id,
+                    x: placement.layer as f32 * (NODE_WIDTH + COLUMN_GAP),
+                    y: placement.y_slot * (NODE_HEIGHT + ROW_GAP),
+                })
+                .collect();
+            let width = if layout.layer_count == 0 {
+                0.0
+            } else {
+                layout.layer_count as f32 * NODE_WIDTH
+                    + (layout.layer_count - 1) as f32 * COLUMN_GAP
+            };
+            let height = if layout.max_rows == 0 {
+                0.0
+            } else {
+                layout.max_rows as f32 * NODE_HEIGHT + (layout.max_rows - 1) as f32 * ROW_GAP
+            };
+            GraphPositions {
+                points,
+                width,
+                height,
+            }
+        }
+        GraphMode::Vertical => {
+            let layers = ordered_layers(visible_ids, &deps_of, &dependents_of);
+            let row_width = |count: usize| {
+                count as f32 * NODE_WIDTH + count.saturating_sub(1) as f32 * COLUMN_GAP
+            };
+            let width = layers
+                .iter()
+                .map(|nodes| row_width(nodes.len()))
+                .fold(0.0_f32, f32::max);
+            let mut points = Vec::new();
+            for (row, nodes) in layers.iter().enumerate() {
+                let offset = (width - row_width(nodes.len())) / 2.0;
+                for (column, id) in nodes.iter().enumerate() {
+                    points.push(GraphPoint {
+                        todo_id: *id,
+                        x: offset + column as f32 * (NODE_WIDTH + COLUMN_GAP),
+                        y: row as f32 * (NODE_HEIGHT + ROW_GAP),
+                    });
+                }
+            }
+            let height =
+                layers.len() as f32 * NODE_HEIGHT + layers.len().saturating_sub(1) as f32 * ROW_GAP;
+            GraphPositions {
+                points,
+                width,
+                height,
+            }
+        }
+        GraphMode::Tree => {
+            const TREE_GAP_X: f32 = 44.0;
+            const TREE_GAP_Y: f32 = 68.0;
+            let layers = ordered_layers(visible_ids, &deps_of, &dependents_of);
+            let mut depth: HashMap<i64, usize> = HashMap::new();
+            for (index, nodes) in layers.iter().enumerate() {
+                for id in nodes {
+                    depth.insert(*id, index);
+                }
+            }
+            // Each task hangs under its first prerequisite; extra prerequisites
+            // become cross edges without duplicating the node.
+            let mut children: HashMap<i64, Vec<i64>> =
+                visible_ids.iter().map(|id| (*id, Vec::new())).collect();
+            let mut has_parent: HashSet<i64> = HashSet::new();
+            for id in visible_ids {
+                let mut parents = deps_of.get(id).cloned().unwrap_or_default();
+                parents.sort_by_key(|parent| order.get(parent).copied().unwrap_or(usize::MAX));
+                if let Some(primary) = parents.first() {
+                    children.entry(*primary).or_default().push(*id);
+                    has_parent.insert(*id);
+                }
+            }
+            for list in children.values_mut() {
+                list.sort_by_key(|child| order.get(child).copied().unwrap_or(usize::MAX));
+            }
+            let roots: Vec<i64> = visible_ids
+                .iter()
+                .copied()
+                .filter(|id| !has_parent.contains(id))
+                .collect();
+            let mut slots: HashMap<i64, f32> = HashMap::new();
+            let mut next_slot = 0.0_f32;
+            for root in roots {
+                tree_place_slots(root, &children, &mut slots, &mut next_slot);
+            }
+            let max_depth = depth.values().copied().max().unwrap_or(0);
+            let max_slot = slots.values().copied().fold(0.0_f32, f32::max);
+            let points: Vec<GraphPoint> = visible_ids
+                .iter()
+                .map(|id| GraphPoint {
+                    todo_id: *id,
+                    x: slots.get(id).copied().unwrap_or(0.0) * (NODE_WIDTH + TREE_GAP_X),
+                    y: depth.get(id).copied().unwrap_or(0) as f32 * (NODE_HEIGHT + TREE_GAP_Y),
+                })
+                .collect();
+            GraphPositions {
+                points,
+                width: (max_slot + 1.0) * (NODE_WIDTH + TREE_GAP_X) - TREE_GAP_X,
+                height: (max_depth + 1) as f32 * NODE_HEIGHT + max_depth as f32 * TREE_GAP_Y,
+            }
+        }
+        GraphMode::Star => {
+            let mut degree: HashMap<i64, usize> = visible_ids.iter().map(|id| (*id, 0)).collect();
+            for (id, prerequisites) in &deps_of {
+                if let Some(count) = degree.get_mut(id) {
+                    *count += prerequisites.len();
+                }
+            }
+            for (id, dependents) in &dependents_of {
+                if let Some(count) = degree.get_mut(id) {
+                    *count += dependents.len();
+                }
+            }
+            // The best-connected task sits in the middle.
+            let mut center = visible_ids[0];
+            let mut best_degree = degree.get(&center).copied().unwrap_or(0);
+            for id in visible_ids {
+                let value = degree.get(id).copied().unwrap_or(0);
+                if value > best_degree {
+                    best_degree = value;
+                    center = *id;
+                }
+            }
+            let mut ring: HashMap<i64, usize> = HashMap::new();
+            ring.insert(center, 0);
+            let mut rings: Vec<Vec<i64>> = vec![vec![center]];
+            let mut queue: VecDeque<i64> = VecDeque::from([center]);
+            while let Some(node) = queue.pop_front() {
+                let current = ring.get(&node).copied().unwrap_or(0);
+                let mut neighbors: Vec<i64> = deps_of
+                    .get(&node)
+                    .into_iter()
+                    .flatten()
+                    .chain(dependents_of.get(&node).into_iter().flatten())
+                    .copied()
+                    .collect();
+                neighbors.sort_by_key(|other| order.get(other).copied().unwrap_or(usize::MAX));
+                neighbors.dedup();
+                for other in neighbors {
+                    if ring.contains_key(&other) {
+                        continue;
+                    }
+                    ring.insert(other, current + 1);
+                    if rings.len() <= current + 1 {
+                        rings.push(Vec::new());
+                    }
+                    rings[current + 1].push(other);
+                    queue.push_back(other);
+                }
+            }
+            // Disconnected pieces share an outer ring instead of vanishing.
+            let disconnected: Vec<i64> = visible_ids
+                .iter()
+                .copied()
+                .filter(|id| !ring.contains_key(id))
+                .collect();
+            if !disconnected.is_empty() {
+                rings.push(disconnected);
+            }
+            let mut positions: HashMap<i64, (f32, f32)> = HashMap::new();
+            positions.insert(center, (-NODE_WIDTH / 2.0, -NODE_HEIGHT / 2.0));
+            let mut angles: HashMap<i64, f32> = HashMap::new();
+            angles.insert(center, 0.0);
+            let mut previous_radius = 0.0_f32;
+            for ring_nodes in rings.iter().skip(1) {
+                let mut ordered: Vec<(f32, usize, i64)> = ring_nodes
+                    .iter()
+                    .map(|id| {
+                        let parent_angle = deps_of
+                            .get(id)
+                            .into_iter()
+                            .flatten()
+                            .chain(dependents_of.get(id).into_iter().flatten())
+                            .filter_map(|other| angles.get(other))
+                            .next()
+                            .copied()
+                            .unwrap_or(-std::f32::consts::FRAC_PI_2);
+                        (
+                            parent_angle,
+                            order.get(id).copied().unwrap_or(usize::MAX),
+                            *id,
+                        )
+                    })
+                    .collect();
+                ordered.sort_by(|left, right| {
+                    left.0
+                        .partial_cmp(&right.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| left.1.cmp(&right.1))
+                });
+                let count = ordered.len() as f32;
+                let circumference_radius =
+                    count * (NODE_WIDTH + 40.0) / (2.0 * std::f32::consts::PI);
+                let radius = (previous_radius + NODE_HEIGHT + 150.0).max(circumference_radius);
+                previous_radius = radius;
+                for (slot, (_, _, id)) in ordered.into_iter().enumerate() {
+                    let angle =
+                        -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * slot as f32 / count;
+                    angles.insert(id, angle);
+                    let cx = radius * angle.cos();
+                    let cy = radius * angle.sin();
+                    positions.insert(id, (cx - NODE_WIDTH / 2.0, cy - NODE_HEIGHT / 2.0));
+                }
+            }
+            let min_x = positions
+                .values()
+                .map(|(x, _)| *x)
+                .fold(f32::INFINITY, f32::min);
+            let min_y = positions
+                .values()
+                .map(|(_, y)| *y)
+                .fold(f32::INFINITY, f32::min);
+            let max_x = positions
+                .values()
+                .map(|(x, _)| *x + NODE_WIDTH)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let max_y = positions
+                .values()
+                .map(|(_, y)| *y + NODE_HEIGHT)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let points: Vec<GraphPoint> = visible_ids
+                .iter()
+                .map(|id| {
+                    let (x, y) = positions.get(id).copied().unwrap_or((0.0, 0.0));
+                    GraphPoint {
+                        todo_id: *id,
+                        x: x - min_x,
+                        y: y - min_y,
+                    }
+                })
+                .collect();
+            GraphPositions {
+                points,
+                width: max_x - min_x,
+                height: max_y - min_y,
+            }
+        }
     }
 }
 
@@ -840,5 +1326,93 @@ mod tests {
         let (scoped, scoped_edges) = project_graph_scope(&todos, &deps, 99);
         assert!(scoped.is_empty());
         assert!(scoped_edges.is_empty());
+    }
+
+    fn no_overlap(positions: &GraphPositions) {
+        for (i, left) in positions.points.iter().enumerate() {
+            for right in positions.points.iter().skip(i + 1) {
+                let overlap_x = (left.x - right.x).abs() < NODE_WIDTH - 0.5;
+                let overlap_y = (left.y - right.y).abs() < NODE_HEIGHT - 0.5;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "nodes {} and {} overlap: {:?} {:?}",
+                    left.todo_id,
+                    right.todo_id,
+                    left,
+                    right
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn layout_modes_place_every_task_without_overlap() {
+        let ids = vec![1, 2, 3, 4, 5, 6];
+        let edges = vec![edge(2, 1), edge(3, 1), edge(4, 2), edge(4, 3), edge(5, 4)];
+        for mode in GraphMode::ALL {
+            let positions = layout_graph_positions(&ids, &edges, mode);
+            assert_eq!(positions.points.len(), ids.len(), "{mode:?}");
+            assert!(positions.width > 0.0 && positions.height > 0.0, "{mode:?}");
+            no_overlap(&positions);
+            for point in &positions.points {
+                assert!(point.x >= -0.01 && point.y >= -0.01, "{mode:?} {:?}", point);
+                assert!(point.x + NODE_WIDTH <= positions.width + 0.01, "{mode:?}");
+                assert!(point.y + NODE_HEIGHT <= positions.height + 0.01, "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_layout_stacks_layers_top_to_bottom() {
+        let ids = vec![1, 2, 3];
+        let edges = vec![edge(2, 1), edge(3, 2)];
+        let positions = layout_graph_positions(&ids, &edges, GraphMode::Vertical);
+        let find = |id: i64| positions.points.iter().find(|p| p.todo_id == id).unwrap();
+        assert!(find(1).y < find(2).y && find(2).y < find(3).y);
+        assert_eq!(find(1).x, find(2).x);
+        assert_eq!(find(2).x, find(3).x);
+    }
+
+    #[test]
+    fn tree_layout_centers_parents_over_children() {
+        let ids = vec![1, 2, 3, 4];
+        let edges = vec![edge(2, 1), edge(3, 1), edge(4, 2)];
+        let positions = layout_graph_positions(&ids, &edges, GraphMode::Tree);
+        let find = |id: i64| positions.points.iter().find(|p| p.todo_id == id).unwrap();
+        assert!(find(1).y < find(2).y && find(2).y < find(4).y);
+        assert_eq!(find(2).y, find(3).y);
+        // Root sits between its two children; task 4 hangs directly under 2.
+        assert!((find(1).x - (find(2).x + find(3).x) / 2.0).abs() < 0.01);
+        assert_eq!(find(4).x, find(2).x);
+    }
+
+    #[test]
+    fn star_layout_puts_the_best_connected_task_in_the_center() {
+        let ids = vec![1, 2, 3, 4, 5];
+        let edges = vec![edge(2, 1), edge(3, 1), edge(4, 1), edge(5, 2)];
+        let positions = layout_graph_positions(&ids, &edges, GraphMode::Star);
+        let find = |id: i64| positions.points.iter().find(|p| p.todo_id == id).unwrap();
+        let center = find(1);
+        let center_pt = (center.x + NODE_WIDTH / 2.0, center.y + NODE_HEIGHT / 2.0);
+        // Task 1 has the most connections, so it sits nearest the middle.
+        let distance = |id: i64| {
+            let p = find(id);
+            let dx = p.x + NODE_WIDTH / 2.0 - center_pt.0;
+            let dy = p.y + NODE_HEIGHT / 2.0 - center_pt.1;
+            (dx * dx + dy * dy).sqrt()
+        };
+        assert!(distance(2) > 100.0 && distance(3) > 100.0 && distance(4) > 100.0);
+        assert!(distance(5) > distance(2));
+        assert_eq!(positions.points.len(), 5);
+        no_overlap(&positions);
+    }
+
+    #[test]
+    fn star_layout_keeps_disconnected_pieces_visible() {
+        let ids = vec![1, 2, 3, 4];
+        let edges = vec![edge(2, 1), edge(4, 3)];
+        let positions = layout_graph_positions(&ids, &edges, GraphMode::Star);
+        assert_eq!(positions.points.len(), 4);
+        no_overlap(&positions);
     }
 }

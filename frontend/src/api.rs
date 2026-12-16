@@ -113,3 +113,12 @@ pub async fn github_sync_save_settings(
 pub async fn github_sync_now() -> Result<GithubSyncResult, String> {
     call("github_sync_now", json!({})).await
 }
+
+/// Saves a base64 PNG of the dependency graph and returns the file path.
+pub async fn export_graph_image(data: String, file_name: String) -> Result<String, String> {
+    call(
+        "export_graph_image",
+        json!({ "data": data, "fileName": file_name }),
+    )
+    .await
+}

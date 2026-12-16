@@ -12,10 +12,11 @@ use dioxus::prelude::*;
 use dioxus::web::WebEventExt;
 use super_todo_core::{
     critical_path, dependency_ancestors, dependency_descendants, direct_dependencies,
-    direct_dependents, is_at_risk, layout_dependency_graph, project_graph_scope, Todo,
-    TodoDependency, TodoList,
+    direct_dependents, is_at_risk, layout_graph_positions, project_graph_scope, GraphMode, Todo,
+    TodoDependency, TodoList, NODE_HEIGHT, NODE_WIDTH,
 };
 
+use crate::api;
 use crate::components::icons::Icon;
 use crate::{date, shorten};
 use wasm_bindgen::closure::Closure;
@@ -29,14 +30,20 @@ extern "C" {
     #[wasm_bindgen(js_name = __superTodoGraphPositions)]
     fn graph_positions(project_id: i64) -> String;
 
+    /// Draws the graph on a canvas in the page and returns a base64 PNG.
+    #[wasm_bindgen(js_name = __superTodoGraphPng)]
+    fn graph_png(payload: &str) -> String;
+
     #[wasm_bindgen(js_name = __superTodoSetGraphPositions)]
     fn save_graph_positions(project_id: i64, positions_json: &str);
+
+    #[wasm_bindgen(js_name = __superTodoGraphLayout)]
+    fn graph_layout_mode() -> String;
+
+    #[wasm_bindgen(js_name = __superTodoSetGraphLayout)]
+    fn save_graph_layout(mode: &str);
 }
 
-const NODE_WIDTH: f32 = 208.0;
-const NODE_HEIGHT: f32 = 112.0;
-const COLUMN_GAP: f32 = 86.0;
-const ROW_GAP: f32 = 26.0;
 const CANVAS_PAD: f32 = 24.0;
 // Dragging near a container edge scrolls the canvas. The speed grows linearly
 // from zero at the inner side of the edge zone to the maximum at the edge.
@@ -107,6 +114,8 @@ struct GraphNodeView {
     due_state: &'static str,
     at_risk: bool,
     external: bool,
+    critical: bool,
+    critical_dimmed: bool,
 }
 
 #[derive(Clone)]
@@ -117,6 +126,10 @@ struct GraphEdgeView {
     class: String,
     arrow_class: String,
     related: bool,
+    done: bool,
+    risk: bool,
+    critical: bool,
+    critical_dimmed: bool,
 }
 
 /// Dependency map for one project: tasks are placed in topological columns
@@ -136,6 +149,7 @@ pub fn GraphView(
     on_edit: EventHandler<Todo>,
     on_toggle: EventHandler<i64>,
     on_open_all: EventHandler<()>,
+    on_export_image: EventHandler<Result<String, String>>,
 ) -> Element {
     let mut selected = use_signal(|| None::<i64>);
     let mut hovered = use_signal(|| None::<i64>);
@@ -145,6 +159,8 @@ pub fn GraphView(
     let mut panning = use_signal(|| false);
     let mut pointer_active = use_signal(|| false);
     let mut zoom = use_signal(|| 1.0_f32);
+    let mut graph_mode =
+        use_signal(|| GraphMode::from_str(&graph_layout_mode()).unwrap_or_default());
     let mut critical_mode = use_signal(|| false);
     // Node positions the user has dragged, persisted per project in the browser.
     let mut manual_positions = use_signal(|| HashMap::<i64, (f32, f32)>::new());
@@ -159,8 +175,11 @@ pub fn GraphView(
     let canvas_origin = use_hook(|| Rc::new(Cell::new((0.0f32, 0.0f32))));
     // Set to center the automatic layout in the viewport after a rearrange.
     let mut center_canvas = use_signal(|| false);
+    // Set to bring the view back to the top-left (top-down layouts start there).
+    let mut scroll_home = use_signal(|| false);
     let mut drag_moved = use_signal(|| false);
     let mut tap_target = use_signal(|| None::<i64>);
+    let mut exporting = use_signal(|| false);
 
     use_effect(move || {
         let _ = project_id;
@@ -229,7 +248,8 @@ pub fn GraphView(
     let project_empty = scoped_todos.is_empty();
 
     let connected_ids: Vec<i64> = connected_todos.iter().map(|todo| todo.id).collect();
-    let layout = layout_dependency_graph(&connected_ids, &visible_deps);
+    let mode = graph_mode();
+    let layout = layout_graph_positions(&connected_ids, &visible_deps, mode);
     let by_id: HashMap<i64, &Todo> = connected_todos.iter().map(|todo| (todo.id, todo)).collect();
     let all_by_id: HashMap<i64, &Todo> = all_todos.iter().map(|todo| (todo.id, todo)).collect();
     let list_by_id: HashMap<i64, &TodoList> = lists.iter().map(|list| (list.id, list)).collect();
@@ -270,19 +290,15 @@ pub fn GraphView(
     };
 
     // ------------------------------------------------------------ pixel layout
-    let content_w = if layout.layer_count == 0 {
+    let content_w = if layout.points.is_empty() {
         0.0
     } else {
-        CANVAS_PAD * 2.0
-            + layout.layer_count as f32 * NODE_WIDTH
-            + (layout.layer_count - 1) as f32 * COLUMN_GAP
+        CANVAS_PAD * 2.0 + layout.width
     };
-    let content_h = if layout.max_rows == 0 {
+    let content_h = if layout.points.is_empty() {
         0.0
     } else {
-        CANVAS_PAD * 2.0
-            + layout.max_rows as f32 * NODE_HEIGHT
-            + (layout.max_rows - 1) as f32 * ROW_GAP
+        CANVAS_PAD * 2.0 + layout.height
     };
     // Fill the viewport when the graph is smaller so the canvas uses the whole
     // screen; keep the automatic content centered inside it. Centering is based
@@ -296,12 +312,12 @@ pub fn GraphView(
     let offset_x = ((base_w - content_w) * 0.5).max(0.0);
     let offset_y = ((base_h - content_h) * 0.5).max(0.0);
     let mut positions: HashMap<i64, (f32, f32)> = layout
-        .placements
+        .points
         .iter()
-        .map(|placement| {
-            let x = offset_x + CANVAS_PAD + placement.layer as f32 * (NODE_WIDTH + COLUMN_GAP);
-            let y = offset_y + CANVAS_PAD + placement.y_slot * (NODE_HEIGHT + ROW_GAP);
-            (placement.todo_id, (x, y))
+        .map(|point| {
+            let x = offset_x + CANVAS_PAD + point.x;
+            let y = offset_y + CANVAS_PAD + point.y;
+            (point.todo_id, (x, y))
         })
         .collect();
 
@@ -488,6 +504,18 @@ pub fn GraphView(
         center_canvas.set(false);
     });
 
+    use_effect(move || {
+        if !scroll_home() {
+            return;
+        }
+        let Some(element) = mounted().and_then(|data| data.try_as_web_event()) else {
+            return;
+        };
+        element.set_scroll_left(0);
+        element.set_scroll_top(0);
+        scroll_home.set(false);
+    });
+
     for (x, y) in positions.values_mut() {
         *x -= left;
         *y -= top;
@@ -502,22 +530,88 @@ pub fn GraphView(
         ) else {
             continue;
         };
-        let start_x = source_x + NODE_WIDTH;
-        let start_y = source_y + NODE_HEIGHT / 2.0;
-        let tip_x = target_x - 3.0;
-        let tip_y = target_y + NODE_HEIGHT / 2.0;
-        let base_x = tip_x - 9.0;
-        let control = ((base_x - start_x) * 0.5).max(36.0);
-        let path = format!(
-            "M {start_x:.1} {start_y:.1} C {:.1} {start_y:.1}, {:.1} {tip_y:.1}, {base_x:.1} {tip_y:.1}",
-            start_x + control,
-            base_x - control
-        );
-        let arrow_path = format!(
-            "M {tip_x:.1} {tip_y:.1} L {base_x:.1} {:.1} L {base_x:.1} {:.1} Z",
-            tip_y - 4.2,
-            tip_y + 4.2
-        );
+        let (path, arrow_path) = match mode {
+            GraphMode::Horizontal => {
+                let start_x = source_x + NODE_WIDTH;
+                let start_y = source_y + NODE_HEIGHT / 2.0;
+                let tip_x = target_x - 3.0;
+                let tip_y = target_y + NODE_HEIGHT / 2.0;
+                let base_x = tip_x - 9.0;
+                let control = ((base_x - start_x) * 0.5).max(36.0);
+                let path = format!(
+                    "M {start_x:.1} {start_y:.1} C {:.1} {start_y:.1}, {:.1} {tip_y:.1}, {base_x:.1} {tip_y:.1}",
+                    start_x + control,
+                    base_x - control
+                );
+                let arrow_path = format!(
+                    "M {tip_x:.1} {tip_y:.1} L {base_x:.1} {:.1} L {base_x:.1} {:.1} Z",
+                    tip_y - 4.2,
+                    tip_y + 4.2
+                );
+                (path, arrow_path)
+            }
+            GraphMode::Vertical | GraphMode::Tree => {
+                let start_x = source_x + NODE_WIDTH / 2.0;
+                let start_y = source_y + NODE_HEIGHT;
+                let tip_y = target_y - 3.0;
+                let tip_x = target_x + NODE_WIDTH / 2.0;
+                let base_y = tip_y - 9.0;
+                let control = ((base_y - start_y) * 0.5).max(28.0);
+                let path = format!(
+                    "M {start_x:.1} {start_y:.1} C {start_x:.1} {:.1}, {tip_x:.1} {:.1}, {tip_x:.1} {base_y:.1}",
+                    start_y + control,
+                    base_y - control
+                );
+                let arrow_path = format!(
+                    "M {tip_x:.1} {tip_y:.1} L {:.1} {base_y:.1} L {:.1} {base_y:.1} Z",
+                    tip_x - 4.2,
+                    tip_x + 4.2
+                );
+                (path, arrow_path)
+            }
+            GraphMode::Star => {
+                // Straight edge between node borders with an arrow at the target.
+                let sx = source_x + NODE_WIDTH / 2.0;
+                let sy = source_y + NODE_HEIGHT / 2.0;
+                let tx = target_x + NODE_WIDTH / 2.0;
+                let ty = target_y + NODE_HEIGHT / 2.0;
+                let dx = tx - sx;
+                let dy = ty - sy;
+                let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                let (ux, uy) = (dx / len, dy / len);
+                let reach = |distance: f32| {
+                    let along_x = if ux.abs() > 1e-3 {
+                        (NODE_WIDTH / 2.0) / ux.abs()
+                    } else {
+                        f32::INFINITY
+                    };
+                    let along_y = if uy.abs() > 1e-3 {
+                        (NODE_HEIGHT / 2.0) / uy.abs()
+                    } else {
+                        f32::INFINITY
+                    };
+                    along_x.min(along_y) + distance
+                };
+                let start = (sx + ux * reach(4.0), sy + uy * reach(4.0));
+                let tip = (tx - ux * reach(3.0), ty - uy * reach(3.0));
+                let base = (tip.0 - ux * 9.0, tip.1 - uy * 9.0);
+                let perp = (-uy, ux);
+                let path = format!(
+                    "M {:.1} {:.1} L {:.1} {:.1}",
+                    start.0, start.1, base.0, base.1
+                );
+                let arrow_path = format!(
+                    "M {:.1} {:.1} L {:.1} {:.1} L {:.1} {:.1} Z",
+                    tip.0,
+                    tip.1,
+                    base.0 + perp.0 * 4.2,
+                    base.1 + perp.1 * 4.2,
+                    base.0 - perp.0 * 4.2,
+                    base.1 - perp.1 * 4.2
+                );
+                (path, arrow_path)
+            }
+        };
 
         let prerequisite_done = by_id
             .get(&edge.depends_on_id)
@@ -565,6 +659,10 @@ pub fn GraphView(
                 "graph-arrow {base_class} {relation_class}{critical_class}{risk_class}"
             ),
             related: edge_is_related,
+            done: prerequisite_done,
+            risk: risk_edge,
+            critical: on_critical,
+            critical_dimmed: show_critical && !on_critical,
         });
     }
     let focus_edges: Vec<GraphEdgeView> =
@@ -572,7 +670,7 @@ pub fn GraphView(
 
     // ------------------------------------------------------------------ nodes
     let mut node_views: Vec<GraphNodeView> = Vec::new();
-    for placement in &layout.placements {
+    for placement in &layout.points {
         let Some(todo) = by_id.get(&placement.todo_id).copied() else {
             continue;
         };
@@ -597,8 +695,9 @@ pub fn GraphView(
         if todo.external {
             class.push_str(" external");
         }
+        let on_critical = show_critical && critical_ids.contains(&todo.id);
         if show_critical {
-            if critical_ids.contains(&todo.id) {
+            if on_critical {
                 class.push_str(" critical");
             } else {
                 class.push_str(" critical-dimmed");
@@ -663,6 +762,8 @@ pub fn GraphView(
             due_state,
             at_risk,
             external: todo.external,
+            critical: on_critical,
+            critical_dimmed: show_critical && !on_critical,
         });
     }
 
@@ -937,8 +1038,137 @@ pub fn GraphView(
         rsx! {}
     };
 
+    // Payload for the canvas renderer that draws the PNG export. The image
+    // shows the whole graph (not just the scrolled viewport), including the
+    // current theme and critical-path highlighting.
+    let now = js_sys::Date::new_0();
+    let has_export_nodes = !node_views.is_empty();
+    let export_payload: Option<String> = if node_views.is_empty() {
+        None
+    } else {
+        let export_nodes: Vec<serde_json::Value> = node_views
+            .iter()
+            .map(|node| {
+                serde_json::json!({
+                    "x": node.x,
+                    "y": node.y,
+                    "title": node.title,
+                    "list": node.list_name,
+                    "listColor": node.list_color,
+                    "due": node.due_label,
+                    "status": node.status,
+                    "state": if node.completed {
+                        "completed"
+                    } else if node.blocked {
+                        "blocked"
+                    } else {
+                        "ready"
+                    },
+                    "external": node.external,
+                    "atRisk": node.at_risk,
+                    "critical": node.critical,
+                    "dimmed": node.critical_dimmed,
+                })
+            })
+            .collect();
+        let export_edges: Vec<serde_json::Value> = edges
+            .iter()
+            .map(|edge| {
+                serde_json::json!({
+                    "path": edge.path,
+                    "arrow": edge.arrow_path,
+                    "done": edge.done,
+                    "risk": edge.risk,
+                    "critical": edge.critical,
+                    "dimmed": edge.critical_dimmed,
+                })
+            })
+            .collect();
+        Some(
+            serde_json::json!({
+                "title": format!("依赖图谱 · {project_name}"),
+                "subtitle": format!(
+                    "{project_name} · {} 个任务 · {} 条依赖 · 导出于 {:04}-{:02}-{:02} {:02}:{:02}",
+                    scoped_todos.len(),
+                    visible_deps.len(),
+                    now.get_full_year(),
+                    now.get_month() + 1,
+                    now.get_date(),
+                    now.get_hours(),
+                    now.get_minutes(),
+                ),
+                "nodes": export_nodes,
+                "edges": export_edges,
+            })
+            .to_string(),
+        )
+    };
+    let export_file_name = format!(
+        "super-todo-graph-{project_name}-{:04}{:02}{:02}-{:02}{:02}.png",
+        now.get_full_year(),
+        now.get_month() + 1,
+        now.get_date(),
+        now.get_hours(),
+        now.get_minutes(),
+    );
+    let export_click = move |_| {
+        if exporting() {
+            return;
+        }
+        let Some(payload) = export_payload.clone() else {
+            on_export_image.call(Err("图谱中还没有可导出的任务".to_string()));
+            return;
+        };
+        let data = graph_png(&payload);
+        if data.is_empty() {
+            on_export_image.call(Err("生成图片失败".to_string()));
+            return;
+        }
+        exporting.set(true);
+        let file_name = export_file_name.clone();
+        let on_export_image = on_export_image;
+        spawn(async move {
+            let result = api::export_graph_image(data, file_name).await;
+            exporting.set(false);
+            on_export_image.call(result);
+        });
+    };
+
+    let mut switch_mode = move |next: GraphMode| {
+        if graph_mode() == next {
+            return;
+        }
+        graph_mode.set(next);
+        save_graph_layout(next.as_str());
+        // Hand-placed nodes belong to the previous arrangement.
+        manual_positions.set(HashMap::new());
+        drag_state.set(None);
+        drag_bounds.set((0.0, 0.0, 0.0, 0.0));
+        save_graph_positions(project_id, "");
+        match next {
+            GraphMode::Horizontal | GraphMode::Star => center_canvas.set(true),
+            GraphMode::Vertical | GraphMode::Tree => scroll_home.set(true),
+        }
+    };
+
     rsx! {
         if has_graph {
+            div { class: "graph-layouts",
+                span { class: "layouts-label", "排列方式" }
+                div { class: "layout-switch", role: "group", aria_label: "排列方式",
+                    for option in GraphMode::ALL {
+                        button {
+                            key: "layout-{option.as_str()}",
+                            r#type: "button",
+                            class: if option == mode { "layout-option active" } else { "layout-option" },
+                            aria_pressed: if option == mode { "true" } else { "false" },
+                            title: "按{option.label()}排列任务",
+                            onclick: move |_| switch_mode(option),
+                            "{option.label()}"
+                        }
+                    }
+                }
+            }
             div { class: "graph-legend",
                 span { class: "legend-title", "依赖流向" }
                 span { class: "legend-item",
@@ -1013,6 +1243,16 @@ pub fn GraphView(
                         onclick: move |_| critical_mode.set(!critical_mode()),
                         Icon { name: "sparkle", size: 13 }
                         "关键路径"
+                    }
+                    button {
+                        class: "graph-export",
+                        r#type: "button",
+                        title: "把整张图谱导出为 PNG 图片",
+                        aria_label: "导出图片",
+                        disabled: exporting() || !has_export_nodes,
+                        onclick: export_click,
+                        Icon { name: "download", size: 13 }
+                        if exporting() { "导出中…" } else { "导出图片" }
                     }
                 }
             }

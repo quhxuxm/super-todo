@@ -1262,12 +1262,14 @@ mod tests {
                 depends_on_ids: None,
             })
             .unwrap();
-        assert!(!updated
-            .todos
-            .iter()
-            .find(|todo| todo.id == created.id)
-            .unwrap()
-            .external);
+        assert!(
+            !updated
+                .todos
+                .iter()
+                .find(|todo| todo.id == created.id)
+                .unwrap()
+                .external
+        );
 
         // A database from before the flag existed gains the column with false.
         let dir = tempfile::tempdir().unwrap();

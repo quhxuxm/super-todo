@@ -87,6 +87,10 @@ pub fn Icon(name: &'static str, size: u32) -> Element {
                     path { d: "M8.1 6.6l7 4.6M8.1 17.4l7-4.6M6 8.2v7.6" }
                 },
                 "arrow-right" => rsx! { path { d: "M4.5 12h15M13.5 6l6 6-6 6" } },
+                "download" => rsx! {
+                    path { d: "M12 4v10.5M7.6 10.4L12 14.8l4.4-4.4" }
+                    path { d: "M5 19.2h14" }
+                },
                 "external" => rsx! {
                     path { d: "M13.5 5H19v5.5" }
                     path { d: "M19 5l-8 8" }

@@ -184,6 +184,116 @@ fn delete_list(state: State<'_, AppState>, id: i64) -> Result<AppSnapshot, Strin
     Ok(snapshot)
 }
 
+// -------------------------------------------------------- graph image export
+
+fn sanitize_export_name(file_name: &str) -> String {
+    let trimmed = file_name.trim();
+    let trimmed = trimmed
+        .strip_suffix(".png")
+        .or_else(|| trimmed.strip_suffix(".PNG"))
+        .unwrap_or(trimmed);
+    let mut cleaned = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_alphanumeric() || matches!(ch, '-' | '_') {
+            cleaned.push(ch);
+        } else if !cleaned.is_empty() && !cleaned.ends_with('-') {
+            cleaned.push('-');
+        }
+    }
+    let cleaned: String = cleaned
+        .trim_matches(|ch: char| matches!(ch, '-' | ' ' | '.'))
+        .chars()
+        .take(80)
+        .collect();
+    let base = if cleaned.is_empty() {
+        "super-todo-graph".to_string()
+    } else {
+        cleaned
+    };
+    format!("{base}.png")
+}
+
+fn unique_export_path(dir: &std::path::Path, file_name: &str) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = file_name.strip_suffix(".png").unwrap_or(file_name);
+    for index in 2..10_000 {
+        let next = dir.join(format!("{stem}-{index}.png"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{stem}-{}.png", now_ms()))
+}
+
+/// Writes the PNG into the first usable directory and returns the saved path.
+fn write_png_to_dirs(
+    candidates: &[PathBuf],
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let mut last_error = "没有可用的导出目录".to_string();
+    for dir in candidates {
+        if std::fs::create_dir_all(dir).is_err() {
+            continue;
+        }
+        let target = unique_export_path(dir, file_name);
+        match std::fs::write(&target, bytes) {
+            Ok(()) => return Ok(target.to_string_lossy().to_string()),
+            Err(error) => last_error = format!("无法写入导出文件：{error}"),
+        }
+    }
+    Err(last_error)
+}
+
+/// Writes the PNG next to the user's pictures (falling back to downloads,
+/// home and finally the app data directory).
+fn write_export_png(app: &AppHandle, file_name: &str, bytes: &[u8]) -> Result<String, String> {
+    let path_api = app.path();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(desktop)]
+    {
+        for dir in [
+            path_api.picture_dir().ok(),
+            path_api.download_dir().ok(),
+            path_api.home_dir().ok(),
+        ] {
+            if let Some(dir) = dir {
+                candidates.push(dir);
+            }
+        }
+    }
+    if let Ok(data_dir) = path_api.app_data_dir() {
+        candidates.push(data_dir.join("exports"));
+    }
+    write_png_to_dirs(&candidates, file_name, bytes)
+}
+
+/// Saves a base64 PNG produced by the frontend graph renderer.
+#[tauri::command]
+fn export_graph_image(app: AppHandle, data: String, file_name: String) -> Result<String, String> {
+    use base64::Engine as _;
+    const MAX_BYTES: usize = 24 * 1024 * 1024;
+    let encoded = data
+        .strip_prefix("data:image/png;base64,")
+        .unwrap_or(data.as_str());
+    if encoded.len() > MAX_BYTES * 2 {
+        return Err("导出的图片过大".to_string());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|_| "图片数据无法解析".to_string())?;
+    if bytes.len() > MAX_BYTES {
+        return Err("导出的图片过大".to_string());
+    }
+    if !bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Err("导出的内容不是有效的 PNG 图片".to_string());
+    }
+    write_export_png(&app, &sanitize_export_name(&file_name), &bytes)
+}
+
 // ------------------------------------------------------------ GitHub backup
 
 #[tauri::command]
@@ -341,8 +451,50 @@ pub fn run() {
             delete_list,
             github_sync_get_settings,
             github_sync_save_settings,
-            github_sync_now
+            github_sync_now,
+            export_graph_image
         ])
         .run(tauri::generate_context!())
         .expect("error while running Super Todo");
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::{sanitize_export_name, unique_export_path, write_png_to_dirs};
+
+    #[test]
+    fn export_names_are_sanitized_and_never_overwrite() {
+        assert_eq!(
+            sanitize_export_name("依赖图谱/默认项目: 2026?.png"),
+            "依赖图谱-默认项目-2026.png"
+        );
+        assert_eq!(sanitize_export_name("   "), "super-todo-graph.png");
+        assert_eq!(sanitize_export_name(".PNG"), "super-todo-graph.png");
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = unique_export_path(dir.path(), "graph.png");
+        assert_eq!(first.file_name().unwrap(), "graph.png");
+        std::fs::write(&first, b"x").unwrap();
+        let second = unique_export_path(dir.path(), "graph.png");
+        assert_eq!(second.file_name().unwrap(), "graph-2.png");
+        std::fs::write(&second, b"x").unwrap();
+        let third = unique_export_path(dir.path(), "graph.png");
+        assert_eq!(third.file_name().unwrap(), "graph-3.png");
+    }
+
+    #[test]
+    fn export_writes_into_the_first_usable_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        // A plain file cannot become a directory, so the first candidate fails.
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"x").unwrap();
+        let unusable = blocked.join("pictures");
+        let fallback = dir.path().join("fallback");
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let saved = write_png_to_dirs(&[unusable, fallback.clone()], "graph.png", &png).unwrap();
+        assert!(std::fs::read(&saved).unwrap() == png);
+        assert!(saved.starts_with(fallback.to_string_lossy().as_ref()));
+        let again = write_png_to_dirs(&[fallback.clone()], "graph.png", &png).unwrap();
+        assert!(again.ends_with("graph-2.png"));
+    }
 }

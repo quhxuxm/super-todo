@@ -6,6 +6,7 @@
   const THEME_KEY = "__super_todo_theme_v1";
   const SIDEBAR_KEY = "__super_todo_sidebar_collapsed";
   const GRAPH_POSITIONS_KEY = "__super_todo_graph_positions_v1";
+  const GRAPH_LAYOUT_KEY = "__super_todo_graph_layout_v1";
   const THEMES = {
     paper: "light",
     "github-light": "light",
@@ -46,6 +47,20 @@
   window.__superTodoSetSidebarCollapsed = function (collapsed) {
     try {
       localStorage.setItem(SIDEBAR_KEY, String(collapsed));
+    } catch (_) {}
+  };
+
+  window.__superTodoGraphLayout = function () {
+    try {
+      return localStorage.getItem(GRAPH_LAYOUT_KEY) || "horizontal";
+    } catch (_) {
+      return "horizontal";
+    }
+  };
+
+  window.__superTodoSetGraphLayout = function (mode) {
+    try {
+      localStorage.setItem(GRAPH_LAYOUT_KEY, String(mode || "horizontal"));
     } catch (_) {}
   };
 
@@ -467,6 +482,10 @@
         saveSync(state);
         return syncView(state);
       }
+      if (cmd === "export_graph_image") {
+        if (!args.data || !args.fileName) throw "缺少图片数据";
+        return "~/Pictures/" + args.fileName;
+      }
       if (cmd === "github_sync_now") {
         const state = loadSync();
         if (!state.enabled) throw "请先在同步设置中启用 GitHub 同步";
@@ -766,6 +785,386 @@
 
     return { handle };
   })();
+
+  // ------------------------------------------------------------ graph export
+  // Draws the dependency graph on a canvas (same states, colours and badges as
+  // the on-screen view) and returns the PNG as base64 for the backend to save.
+  const GRAPH_FONT = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", sans-serif';
+  const GRAPH_NODE_W = 208;
+  const GRAPH_NODE_H = 112;
+  const GRAPH_EXPORT_LIGHT_PALETTE = {
+    card: "#fffdf9", text: "#28241f", muted: "#867c6e", border: "#e3d8ca",
+    completedBg: "#f3faf6", completedBorder: "#a9d2bc", completedChip: "#e0f1e8", completedText: "#33735a",
+    blockedBg: "#fff9f0", blockedBorder: "#e8c994", blockedChip: "#f8ead2", blockedText: "#8f6118",
+    readyChip: "#eff3f9", readyText: "#586e9a", dueBg: "#f2ece3",
+    done: "#5f9f80", blocking: "#d4874f", risk: "#d3543b", critical: "#7b6bd6",
+    criticalRing: "rgba(123, 107, 214, 0.2)",
+    ext: "#0b6bcb", extBg: "#e4f1fd", extBadge: "#0b6bcb", extText: "#ffffff",
+    flagBg: "#fbe1d9", flagText: "#bf482b", riskBg: "#fff8f5",
+  };
+  const GRAPH_EXPORT_DARK_PALETTE = {
+    card: "#161b22", text: "#e6edf3", muted: "#8b949e", border: "#30363d",
+    completedBg: "#12251c", completedBorder: "#3fb950", completedChip: "rgba(63, 185, 80, 0.2)", completedText: "#56d364",
+    blockedBg: "#241c0f", blockedBorder: "#d29922", blockedChip: "rgba(210, 153, 34, 0.22)", blockedText: "#e3b341",
+    readyChip: "rgba(88, 110, 154, 0.28)", readyText: "#a5b8d8", dueBg: "#21262d",
+    done: "#3fb950", blocking: "#d29922", risk: "#f85149", critical: "#a78bfa",
+    criticalRing: "rgba(167, 139, 250, 0.28)",
+    ext: "#6bb6f5", extBg: "#13263a", extBadge: "#1976d2", extText: "#ffffff",
+    flagBg: "rgba(248, 81, 73, 0.28)", flagText: "#ff7b72", riskBg: "#2a1717",
+  };
+  const GRAPH_EXPORT_BG = {
+    paper: "#f8f4ed",
+    "github-light": "#ffffff",
+    "vscode-light": "#ffffff",
+    "github-dark": "#0d1117",
+    "vscode-dark": "#1e1e1e",
+  };
+  const GRAPH_EXPORT_DARK = {
+    paper: false,
+    "github-light": false,
+    "vscode-light": false,
+    "github-dark": true,
+    "vscode-dark": true,
+  };
+
+  window.__superTodoGraphPng = function (payloadJson) {
+    try {
+      const data = JSON.parse(payloadJson);
+      const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+      const edges = Array.isArray(data.edges) ? data.edges : [];
+      const domTheme = (document.documentElement.dataset.theme || "").trim();
+      const themeId = Object.prototype.hasOwnProperty.call(GRAPH_EXPORT_BG, domTheme) ? domTheme : "paper";
+      const base = GRAPH_EXPORT_DARK[themeId] ? GRAPH_EXPORT_DARK_PALETTE : GRAPH_EXPORT_LIGHT_PALETTE;
+      const pal = Object.assign({ bg: GRAPH_EXPORT_BG[themeId] }, base);
+      const PAD = 36, HEAD = 92, LEGEND = 46, R = 16;
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const node of nodes) {
+        minX = Math.min(minX, node.x);
+        minY = Math.min(minY, node.y);
+        maxX = Math.max(maxX, node.x + GRAPH_NODE_W);
+        maxY = Math.max(maxY, node.y + GRAPH_NODE_H);
+      }
+      if (!isFinite(minX)) {
+        minX = 0; minY = 0; maxX = GRAPH_NODE_W; maxY = GRAPH_NODE_H;
+      }
+      const graphW = maxX - minX, graphH = maxY - minY;
+      const width = Math.max(760, Math.ceil(graphW + PAD * 2));
+      const height = Math.ceil(HEAD + PAD + graphH + PAD + LEGEND);
+      const scale = 2;
+      const canvas = document.createElement("canvas");
+      canvas.width = width * scale;
+      canvas.height = height * scale;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return "";
+      ctx.scale(scale, scale);
+      ctx.fillStyle = pal.bg;
+      ctx.fillRect(0, 0, width, height);
+
+      const roundRect = (x, y, w, h, r) => {
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.arcTo(x + w, y, x + w, y + h, r);
+        ctx.arcTo(x + w, y + h, x, y + h, r);
+        ctx.arcTo(x, y + h, x, y, r);
+        ctx.arcTo(x, y, x + w, y, r);
+        ctx.closePath();
+      };
+      const fitText = (text, maxWidth) => {
+        if (ctx.measureText(text).width <= maxWidth) return text;
+        const chars = Array.from(text);
+        while (chars.length && ctx.measureText(chars.join("") + "…").width > maxWidth) chars.pop();
+        return chars.join("") + "…";
+      };
+      const wrapTitle = (text, maxWidth) => {
+        const chars = Array.from(text || "");
+        const lines = [];
+        let line = "";
+        let index = 0;
+        while (index < chars.length && lines.length < 2) {
+          const next = line + chars[index];
+          if (line === "" || ctx.measureText(next).width <= maxWidth) {
+            line = next;
+            index += 1;
+          } else {
+            lines.push(line);
+            line = "";
+          }
+        }
+        if (lines.length < 2 && line) lines.push(line);
+        if (lines.length === 2 && index < chars.length) {
+          let last = lines[1];
+          while (last && ctx.measureText(last + "…").width > maxWidth) last = Array.from(last).slice(0, -1).join("");
+          lines[1] = last + "…";
+        }
+        return lines;
+      };
+
+      // header
+      ctx.textAlign = "left";
+      ctx.textBaseline = "alphabetic";
+      ctx.fillStyle = pal.text;
+      ctx.font = "700 22px " + GRAPH_FONT;
+      ctx.fillText(data.title || "依赖图谱", PAD, 42);
+      ctx.fillStyle = pal.muted;
+      ctx.font = "500 12.5px " + GRAPH_FONT;
+      ctx.fillText(data.subtitle || "", PAD, 66);
+
+      const ox = Math.max(PAD, (width - graphW) / 2) - minX;
+      const oy = HEAD + PAD - minY;
+      ctx.save();
+      ctx.translate(ox, oy);
+
+      // edges first, mirroring the graph's style precedence
+      for (const edge of edges) {
+        let color = edge.done ? pal.done : pal.blocking;
+        let lineWidth = 2;
+        let dash = edge.done ? [] : [5, 5];
+        let alpha = 0.78;
+        if (edge.critical) { color = pal.critical; lineWidth = 3; dash = []; alpha = 1; }
+        if (edge.risk) { color = pal.risk; lineWidth = 3; dash = [7, 4]; alpha = 1; }
+        if (edge.dimmed) alpha = 0.12;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = lineWidth;
+        ctx.lineCap = "round";
+        ctx.setLineDash(dash);
+        if (edge.path) ctx.stroke(new Path2D(edge.path));
+        ctx.setLineDash([]);
+        if (edge.arrow) ctx.fill(new Path2D(edge.arrow));
+        ctx.restore();
+      }
+
+      for (const node of nodes) {
+        const x = node.x, y = node.y, w = GRAPH_NODE_W, h = GRAPH_NODE_H;
+        ctx.save();
+        ctx.globalAlpha = node.dimmed ? 0.24 : 1;
+        if (node.critical) {
+          roundRect(x - 4, y - 4, w + 8, h + 8, R + 4);
+          ctx.fillStyle = pal.criticalRing;
+          ctx.fill();
+        }
+        let border = pal.border, fill = pal.card, borderWidth = 1.5;
+        if (node.state === "completed") { border = pal.completedBorder; fill = pal.completedBg; }
+        else if (node.state === "blocked") { border = pal.blockedBorder; fill = pal.blockedBg; }
+        if (node.external) { border = pal.ext; fill = pal.extBg; borderWidth = 2; }
+        if (node.atRisk) { border = pal.risk; fill = pal.riskBg; borderWidth = 1.5; }
+        if (node.critical) { border = pal.critical; }
+        ctx.save();
+        ctx.shadowColor = "rgba(30, 22, 12, 0.10)";
+        ctx.shadowBlur = 14;
+        ctx.shadowOffsetY = 4;
+        roundRect(x, y, w, h, R);
+        ctx.fillStyle = fill;
+        ctx.fill();
+        ctx.restore();
+        roundRect(x, y, w, h, R);
+        ctx.strokeStyle = border;
+        ctx.lineWidth = borderWidth;
+        ctx.stroke();
+
+        ctx.save();
+        roundRect(x, y, w, h, R);
+        ctx.clip();
+
+        // state glyph
+        const stateX = x + 13, stateY = y + 12;
+        if (node.state === "completed" || node.state === "blocked") {
+          ctx.beginPath();
+          ctx.arc(stateX + 10, stateY + 10, 9.5, 0, Math.PI * 2);
+          ctx.fillStyle = node.state === "completed" ? pal.completedChip : pal.blockedChip;
+          ctx.fill();
+          ctx.strokeStyle = node.state === "completed" ? pal.completedText : pal.blockedText;
+          ctx.lineWidth = 1.6;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          if (node.state === "completed") {
+            ctx.beginPath();
+            ctx.moveTo(stateX + 5.6, stateY + 10.6);
+            ctx.lineTo(stateX + 8.8, stateY + 13.8);
+            ctx.lineTo(stateX + 14.6, stateY + 7.6);
+            ctx.stroke();
+          } else {
+            roundRect(stateX + 6, stateY + 9.2, 8, 7, 1.4);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(stateX + 10, stateY + 9.4, 3, Math.PI, 0);
+            ctx.stroke();
+          }
+        }
+
+        // badges on the top-right corner
+        let reservedRight = 0;
+        if (node.external) {
+          ctx.font = "700 10.5px " + GRAPH_FONT;
+          const label = "外部";
+          const tw = ctx.measureText(label).width;
+          const badgeW = 10 + 7 + tw + 8, badgeH = 18;
+          const bx = x + w - 9 - badgeW, by = y + 9;
+          roundRect(bx, by, badgeW, badgeH, 9);
+          ctx.fillStyle = pal.extBadge;
+          ctx.fill();
+          ctx.strokeStyle = pal.extText;
+          ctx.lineWidth = 1.4;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          const gx = bx + 8, gy = by + 5;
+          ctx.beginPath();
+          ctx.moveTo(gx + 3.2, gy);
+          ctx.lineTo(gx + 7.5, gy);
+          ctx.lineTo(gx + 7.5, gy + 4.3);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(gx + 7.2, gy + 0.3);
+          ctx.lineTo(gx + 2.6, gy + 4.9);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(gx + 4.2, gy + 2.6);
+          ctx.lineTo(gx + 1.6, gy + 2.6);
+          ctx.lineTo(gx + 1.6, gy + 7.4);
+          ctx.lineTo(gx + 6.4, gy + 7.4);
+          ctx.lineTo(gx + 6.4, gy + 4.8);
+          ctx.stroke();
+          ctx.fillStyle = pal.extText;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillText(label, bx + 10 + 7, by + badgeH / 2 + 0.6);
+          reservedRight += badgeW + 5;
+        }
+        if (node.atRisk) {
+          const fw = 20;
+          const fx = x + w - 9 - fw - reservedRight, fy = y + 9;
+          roundRect(fx, fy, fw, fw, 7);
+          ctx.fillStyle = pal.flagBg;
+          ctx.fill();
+          ctx.strokeStyle = pal.flagText;
+          ctx.fillStyle = pal.flagText;
+          ctx.lineWidth = 1.6;
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          ctx.arc(fx + fw / 2, fy + fw / 2, 5.6, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(fx + fw / 2, fy + 7.2);
+          ctx.lineTo(fx + fw / 2, fy + 10.6);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(fx + fw / 2, fy + 13.4, 0.95, 0, Math.PI * 2);
+          ctx.fill();
+          reservedRight += fw + 4;
+        }
+
+        // title (two lines max)
+        const titleX = x + 13 + 20 + 8;
+        const titleMax = Math.max(48, x + w - 13 - titleX - reservedRight);
+        ctx.font = "600 13px " + GRAPH_FONT;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillStyle = node.state === "completed" ? pal.muted : pal.text;
+        const titleLines = wrapTitle(node.title || "", titleMax);
+        titleLines.forEach((line, i) => {
+          const ty = y + 13 + i * 18.5;
+          ctx.fillText(line, titleX, ty);
+          if (node.state === "completed") {
+            const tw = ctx.measureText(line).width;
+            ctx.strokeStyle = pal.muted;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(titleX, ty + 8.6);
+            ctx.lineTo(titleX + tw, ty + 8.6);
+            ctx.stroke();
+          }
+        });
+
+        // meta pinned to the bottom
+        const chipY = y + h - 13 - 17;
+        ctx.textBaseline = "middle";
+        ctx.textAlign = "left";
+        const listY = chipY - 11;
+        ctx.beginPath();
+        ctx.arc(x + 13 + 3, listY, 3, 0, Math.PI * 2);
+        ctx.fillStyle = node.listColor || pal.muted;
+        ctx.fill();
+        ctx.font = "500 11px " + GRAPH_FONT;
+        ctx.fillStyle = pal.muted;
+        ctx.fillText(fitText(node.list || "", w - 26 - 10), x + 13 + 10, listY + 0.5);
+
+        let cursor = x + 13;
+        if (node.due) {
+          ctx.font = "600 10.5px " + GRAPH_FONT;
+          const text = fitText(node.due, w - 26 - 60);
+          const pw = ctx.measureText(text).width + 14;
+          roundRect(cursor, chipY, pw, 17, 8.5);
+          ctx.fillStyle = pal.dueBg;
+          ctx.fill();
+          ctx.fillStyle = pal.muted;
+          ctx.fillText(text, cursor + 7, chipY + 9);
+          cursor += pw + 6;
+        }
+        if (node.status) {
+          ctx.font = "700 10.5px " + GRAPH_FONT;
+          const text = fitText(node.status, w - 26 - 60);
+          const pw = ctx.measureText(text).width + 14;
+          let chipBg = pal.readyChip, chipText = pal.readyText;
+          if (node.state === "completed") { chipBg = pal.completedChip; chipText = pal.completedText; }
+          else if (node.state === "blocked") { chipBg = pal.blockedChip; chipText = pal.blockedText; }
+          else if (node.external) { chipBg = pal.extBadge; chipText = pal.extText; }
+          roundRect(cursor, chipY, pw, 17, 8.5);
+          ctx.fillStyle = chipBg;
+          ctx.fill();
+          ctx.fillStyle = chipText;
+          ctx.fillText(text, cursor + 7, chipY + 9);
+        }
+        ctx.restore();
+        ctx.restore();
+      }
+      ctx.restore();
+
+      // legend
+      const legendY = HEAD + PAD + graphH + PAD + 14;
+      ctx.save();
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+      ctx.font = "500 11.5px " + GRAPH_FONT;
+      let lx = PAD;
+      const legendLine = (color, dash, label) => {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.lineCap = "round";
+        ctx.setLineDash(dash || []);
+        ctx.beginPath();
+        ctx.moveTo(lx, legendY + 1);
+        ctx.lineTo(lx + 22, legendY + 1);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = pal.muted;
+        ctx.fillText(label, lx + 28, legendY + 1.5);
+        lx += 28 + ctx.measureText(label).width + 18;
+      };
+      legendLine(pal.done, [], "前置已完成");
+      legendLine(pal.blocking, [5, 5], "前置未完成");
+      legendLine(pal.risk, [7, 4], "风险关联");
+      legendLine(pal.critical, [], "关键路径");
+      ctx.font = "700 10.5px " + GRAPH_FONT;
+      const extLabel = "外部";
+      const extW = ctx.measureText(extLabel).width + 17;
+      roundRect(lx, legendY - 8, extW, 18, 9);
+      ctx.fillStyle = pal.extBadge;
+      ctx.fill();
+      ctx.fillStyle = pal.extText;
+      ctx.fillText(extLabel, lx + 10, legendY + 1.5);
+      lx += extW + 8;
+      ctx.font = "500 11.5px " + GRAPH_FONT;
+      ctx.fillStyle = pal.muted;
+      ctx.fillText("等待其他人或外部条件", lx, legendY + 1.5);
+      ctx.restore();
+
+      return (canvas.toDataURL("image/png").split(",")[1] || "");
+    } catch (_) {
+      return "";
+    }
+  };
 
   window.__superTodoInvoke = async function (cmd, argsJson) {
     try {
