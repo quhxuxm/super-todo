@@ -87,6 +87,11 @@ pub fn Icon(name: &'static str, size: u32) -> Element {
                     path { d: "M8.1 6.6l7 4.6M8.1 17.4l7-4.6M6 8.2v7.6" }
                 },
                 "arrow-right" => rsx! { path { d: "M4.5 12h15M13.5 6l6 6-6 6" } },
+                "language" => rsx! {
+                    circle { cx: "12", cy: "12", r: "8.5" }
+                    path { d: "M3.5 12h17" }
+                    path { d: "M12 3.5c2.6 2.3 4 5.2 4 8.5s-1.4 6.2-4 8.5c-2.6-2.3-4-5.2-4-8.5s1.4-6.2 4-8.5z" }
+                },
                 "settings" => rsx! {
                     path { d: "M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1" }
                     circle { cx: "15", cy: "7", r: "2" }

@@ -3,6 +3,7 @@ use super_todo_core::TodoList;
 
 use crate::components::icons::Icon;
 use crate::focus_selector;
+use crate::i18n::{tf, tr};
 
 #[component]
 pub fn ProjectMenu(
@@ -23,7 +24,7 @@ pub fn ProjectMenu(
             onmounted: move |_| focus_selector(&focus),
             if include_all {
                 ProjectOption {
-                    name: "整体进度".to_string(),
+                    name: tr("整体进度", "Overall progress").to_string(),
                     selected: selected.is_none(),
                     on_select: move |_| on_select.call(None),
                 }
@@ -86,19 +87,24 @@ pub fn ProjectField(
     let is_open = open();
     let menu_id = format!("{id}-menu");
     let current = lists.iter().find(|list| list.id == selected);
-    let name = current.map_or("选择项目", |list| list.name.as_str());
+    let name = current.map_or(tr("选择项目", "Choose project"), |list| {
+        list.name.as_str()
+    });
     let focus = format!("#{id}");
 
     rsx! {
         div { class: if compact { "project-field project-field-compact" } else { "field project-field" },
             if !compact {
-                label { class: "field-label", r#for: "{id}", "所属项目" }
+                label { class: "field-label", r#for: "{id}", {tr("所属项目", "Project")} }
             }
             button {
                 id: "{id}",
                 class: if compact { "option-field project-field-trigger" } else { "select-input project-field-trigger" },
                 r#type: "button",
-                aria_label: "所属项目，当前：{name}",
+                aria_label: tf(
+                    format!("所属项目，当前：{name}"),
+                    format!("Project, current: {name}"),
+                ),
                 aria_haspopup: "menu",
                 aria_expanded: is_open,
                 aria_controls: "{menu_id}",
@@ -116,7 +122,7 @@ pub fn ProjectField(
             if is_open {
                 ProjectMenu {
                     id: menu_id.clone(),
-                    label: "所属项目".to_string(),
+                    label: tr("所属项目", "Project").to_string(),
                     lists: lists.clone(),
                     selected: Some(selected),
                     include_all: false,

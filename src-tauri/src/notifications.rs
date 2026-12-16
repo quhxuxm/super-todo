@@ -45,8 +45,8 @@ impl ReminderKind {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Due => "截止",
-            Self::Risk => "风险",
+            Self::Due => super_todo_core::tr("截止", "Due"),
+            Self::Risk => super_todo_core::tr("风险", "Risk"),
         }
     }
 }
@@ -110,8 +110,14 @@ pub fn compute_plans(snapshot: &AppSnapshot, now: time::OffsetDateTime) -> Vec<N
             }
             plans.push(NotificationPlan {
                 id,
-                title: format!("任务{}提醒", kind.label()),
-                body: format!("「{}」已到{}时间", todo.title, kind.label()),
+                title: super_todo_core::tf(
+                    format!("任务{}提醒", kind.label()),
+                    format!("Task {} reminder", kind.label()),
+                ),
+                body: super_todo_core::tf(
+                    format!("「{}」已到{}时间", todo.title, kind.label()),
+                    format!("\"{}\" has reached its {} time", todo.title, kind.label()),
+                ),
                 at,
             });
         }
@@ -255,8 +261,14 @@ pub fn setup_android_channel(app: &AppHandle) {
     let Some(notification) = app.try_state::<Notification<Wry>>() else {
         return;
     };
-    let channel = Channel::builder(REMINDER_CHANNEL_ID, "任务提醒")
-        .description("截止日期与风险阈值的到点提醒")
+    let channel = Channel::builder(
+        REMINDER_CHANNEL_ID,
+        super_todo_core::tr("任务提醒", "Task reminders"),
+    )
+        .description(super_todo_core::tr(
+            "截止日期与风险阈值的到点提醒",
+            "Reminders for due dates and risk thresholds",
+        ))
         .importance(Importance::High)
         .vibration(true)
         .build();

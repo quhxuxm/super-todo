@@ -1,27 +1,30 @@
 mod api;
 mod components;
 mod date;
+mod i18n;
 
 use std::collections::BTreeMap;
 
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
 use super_todo_core::{
-    clean_todo_fields, direct_dependencies, direct_dependents, filter_todos, graph_stats,
-    list_open_count, project_graph_scope, view_counts, AppSnapshot, CreateListInput,
-    CreateTodoInput, GithubSyncConfigView, GithubSyncSettingsInput, Priority, RestoreTodoInput,
-    SyncDirection, Todo, TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, View,
-    ViewCounts, INBOX_LIST_ID,
+    clean_todo_fields, direct_dependencies, direct_dependents, external_project_links,
+    filter_todos, graph_stats, involved_task_ids, list_open_count, project_graph_scope,
+    view_counts, AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView,
+    GithubSyncSettingsInput, Priority, RestoreTodoInput, SyncDirection, Todo, TodoDependency,
+    TodoList, UpdateListInput, UpdateTodoInput, View, ViewCounts, INBOX_LIST_ID,
 };
 
 use components::composer::Composer;
 use components::graph::GraphView;
 use components::icons::Icon;
+use components::language_modal::LanguageModal;
 use components::modals::{ListFormValues, ModalHost, ModalState, Toast, ToastTone, ToastView};
 use components::sidebar::Sidebar;
 use components::sync_modal::SyncSettingsModal;
 use components::task_row::TaskRow;
 use components::theme_modal::{Theme, ThemeModal};
+use i18n::{current_lang, tf, tr};
 
 static MAIN_CSS: Asset = asset!("/assets/main.css");
 
@@ -106,10 +109,19 @@ fn App() -> Element {
     let mut sync_modal_open = use_signal(|| false);
     let mut theme = use_signal(|| Theme::Paper);
     let mut theme_modal_open = use_signal(|| false);
+    let mut language_modal_open = use_signal(|| false);
     let mut sync_modal_error = use_signal(|| None::<String>);
     let mut sync_saving = use_signal(|| false);
     let sync_running = use_signal(|| false);
     let mut sync_dirty = use_signal(|| false);
+
+    // Keep backend messages (errors, sync feedback) in the chosen language.
+    use_effect(move || {
+        let lang = current_lang();
+        spawn(async move {
+            let _ = api::set_ui_language(lang.id().to_string()).await;
+        });
+    });
 
     use_future(move || async move {
         match api::bootstrap().await {
@@ -191,7 +203,13 @@ fn App() -> Element {
             return;
         }
         if sync_running() {
-            sync_modal_error.set(Some("正在同步中，请稍候再保存".to_string()));
+            sync_modal_error.set(Some(
+                tr(
+                    "正在同步中，请稍候再保存",
+                    "A sync is running, please save again shortly",
+                )
+                .to_string(),
+            ));
             return;
         }
         sync_saving.set(true);
@@ -344,12 +362,26 @@ fn App() -> Element {
                     let notice = data.todos.iter().find(|todo| todo.id == id).map(|todo| {
                         let title = shorten(&todo.title, 16);
                         if todo.completed {
-                            (format!("已完成：{title}"), ToastTone::Success)
+                            (
+                                tf(format!("已完成：{title}"), format!("Done: {title}")),
+                                ToastTone::Success,
+                            )
                         } else {
                             let message = if reopened == 0 {
-                                format!("已恢复为待办：{title}")
+                                tf(
+                                    format!("已恢复为待办：{title}"),
+                                    format!("Reopened: {title}"),
+                                )
                             } else {
-                                format!("已恢复为待办：{title}，另有 {reopened} 项后续任务一并恢复")
+                                tf(
+                                    format!(
+                                        "已恢复为待办：{title}，另有 {reopened} 项后续任务一并恢复"
+                                    ),
+                                    format!(
+                                        "Reopened: {title}, plus {reopened} following task{}",
+                                        if reopened == 1 { "" } else { "s" }
+                                    ),
+                                )
                             };
                             (message, ToastTone::Info)
                         }
@@ -394,16 +426,17 @@ fn App() -> Element {
         let title = undo_input
             .as_ref()
             .map(|input| shorten(&input.todo.title, 18))
-            .unwrap_or_else(|| "任务".to_string());
+            .unwrap_or_else(|| tr("任务", "Task").to_string());
         spawn(async move {
             match api::delete_todo(id).await {
                 Ok(data) => {
                     snapshot.set(Some(data));
                     modal.set(None);
+                    let deleted = tf(format!("已删除「{title}」"), format!("Deleted \"{title}\""));
                     if let Some(input) = undo_input {
-                        toast_with_undo(toast, format!("已删除「{title}」"), input);
+                        toast_with_undo(toast, deleted, input);
                     } else {
-                        toast_now(toast, format!("已删除「{title}」"), ToastTone::Info);
+                        toast_now(toast, deleted, ToastTone::Info);
                     }
                     auto_sync();
                 }
@@ -417,7 +450,7 @@ fn App() -> Element {
             match api::restore_todo(input).await {
                 Ok(data) => {
                     snapshot.set(Some(data));
-                    toast_now(toast, "任务已恢复", ToastTone::Success);
+                    toast_now(toast, tr("任务已恢复", "Task restored"), ToastTone::Success);
                     auto_sync();
                 }
                 Err(message) => toast_now(toast, message, ToastTone::Error),
@@ -438,7 +471,7 @@ fn App() -> Element {
                     snapshot.set(Some(data));
                     modal.set(None);
                     modal_error.set(None);
-                    toast_now(toast, "任务已更新", ToastTone::Success);
+                    toast_now(toast, tr("任务已更新", "Task updated"), ToastTone::Success);
                     auto_sync();
                 }
                 Err(message) => modal_error.set(Some(message)),
@@ -494,11 +527,18 @@ fn App() -> Element {
                         focus_id("quick-add-input");
                     }
                     if editing.is_some() {
-                        toast_now(toast, "项目已更新", ToastTone::Success);
+                        toast_now(
+                            toast,
+                            tr("项目已更新", "Project updated"),
+                            ToastTone::Success,
+                        );
                     } else {
                         toast_now(
                             toast,
-                            format!("已创建项目「{display_name}」"),
+                            tf(
+                                format!("已创建项目「{display_name}」"),
+                                format!("Created project \"{display_name}\""),
+                            ),
                             ToastTone::Success,
                         );
                     }
@@ -537,7 +577,10 @@ fn App() -> Element {
                     }
                     toast_now(
                         toast,
-                        format!("已删除项目「{list_name}」，其中的任务已移入默认项目"),
+                        tf(
+                            format!("已删除项目「{list_name}」，其中的任务已移入默认项目"),
+                            format!("Deleted project \"{list_name}\"; its tasks moved to the default project"),
+                        ),
                         ToastTone::Info,
                     );
                     auto_sync();
@@ -563,7 +606,10 @@ fn App() -> Element {
                     modal.set(None);
                     toast_now(
                         toast,
-                        format!("已把项目「{list_name}」中的任务全部标记为完成"),
+                        tf(
+                            format!("已把项目「{list_name}」中的任务全部标记为完成"),
+                            format!("All tasks in \"{list_name}\" were marked as done"),
+                        ),
                         ToastTone::Success,
                     );
                     auto_sync();
@@ -590,7 +636,13 @@ fn App() -> Element {
                 if count > 0 {
                     toast_now(
                         toast,
-                        format!("已清除 {count} 项已完成任务"),
+                        tf(
+                            format!("已清除 {count} 项已完成任务"),
+                            format!(
+                                "Cleared {count} completed task{}",
+                                if count == 1 { "" } else { "s" }
+                            ),
+                        ),
                         ToastTone::Info,
                     );
                 }
@@ -611,6 +663,7 @@ fn App() -> Element {
     let toast_value = toast();
     let sync_modal_open_value = sync_modal_open();
     let theme_modal_open_value = theme_modal_open();
+    let language_modal_open_value = language_modal_open();
 
     let lists = snapshot_value
         .as_ref()
@@ -655,12 +708,15 @@ fn App() -> Element {
     );
     let show_composer = !matches!(normalized_view, View::Completed | View::Graph);
     let edit_modal_open = matches!(&modal_value, Some(ModalState::EditTodo(_)));
-    let hide_toast = edit_modal_open || sync_modal_open_value || theme_modal_open_value;
+    let hide_toast = edit_modal_open
+        || sync_modal_open_value
+        || theme_modal_open_value
+        || language_modal_open_value;
     let show_list_in_rows = !matches!(normalized_view, View::List(_));
     let placeholder = match &normalized_view {
-        View::Today => "为今天添加一件小事…",
-        View::Upcoming => "安排一件未来的事…",
-        _ => "添加一件新任务…",
+        View::Today => tr("为今天添加一件小事…", "Add something for today…"),
+        View::Upcoming => tr("安排一件未来的事…", "Plan something ahead…"),
+        _ => tr("添加一件新任务…", "Add a new task…"),
     };
     let empty_list_name = match &normalized_view {
         View::List(id) => lists
@@ -691,11 +747,11 @@ fn App() -> Element {
                 div { class: "startup-card",
                     div { class: "startup-mark error", Icon { name: "alert", size: 30 } }
                     div { class: "modal-eyebrow", "SOMETHING WENT WRONG" }
-                    h1 { class: "startup-title", "无法打开 Super Todo" }
+                    h1 { class: "startup-title", {tr("无法打开 Super Todo", "Could not open Super Todo")} }
                     p { class: "startup-message", "{message}" }
                     button { class: "btn-primary", onclick: retry_load,
                         Icon { name: "restore", size: 15 }
-                        "重试"
+                        {tr("重试", "Retry")}
                     }
                 }
             }
@@ -718,7 +774,7 @@ fn App() -> Element {
                         }
                     }
                     div { class: "startup-title", "Super Todo" }
-                    div { class: "startup-sub", "正在整理你的任务…" }
+                    div { class: "startup-sub", {tr("正在整理你的任务…", "Getting your tasks ready…")} }
                     div { class: "startup-dots", aria_hidden: "true",
                         span {} span {} span {}
                     }
@@ -746,6 +802,7 @@ fn App() -> Element {
                         sync_modal_open.set(true);
                     },
                     on_open_theme: move |_| theme_modal_open.set(true),
+                    on_open_language: move |_| language_modal_open.set(true),
                 }
 
                 main { class: "main",
@@ -765,10 +822,10 @@ fn App() -> Element {
                                             button {
                                                 r#type: "button",
                                                 class: "btn-secondary btn-small project-complete-btn",
-                                                title: "完成项目",
+                                                title: tr("完成项目", "Finish project"),
                                                 onclick: move |_| open_modal(ModalState::CompleteList(list.clone())),
                                                 Icon { name: "check", size: 14 }
-                                                "完成项目"
+                                                {tr("完成项目", "Finish project")}
                                             }
                                         }
                                     }
@@ -778,7 +835,7 @@ fn App() -> Element {
                                             id: "search-input",
                                             class: "search-input",
                                             r#type: "text",
-                                            placeholder: "搜索任务…",
+                                            placeholder: tr("搜索任务…", "Search tasks…"),
                                             autocomplete: "off",
                                             value: "{search_value}",
                                             oninput: move |event| search.set(event.value()),
@@ -786,8 +843,8 @@ fn App() -> Element {
                                         if search_active {
                                             button {
                                                 class: "search-clear",
-                                                title: "清空搜索",
-                                                aria_label: "清空搜索",
+                                                title: tr("清空搜索", "Clear search"),
+                                                aria_label: tr("清空搜索", "Clear search"),
                                                 onclick: move |_| {
                                                     search.set(String::new());
                                                     focus_id("search-input");
@@ -802,7 +859,7 @@ fn App() -> Element {
                             }
 
                             if normalized_view == View::Graph {
-                                div { class: "graph-projects", role: "tablist", aria_label: "选择要查看的依赖图谱项目",
+                                div { class: "graph-projects", role: "tablist", aria_label: tr("选择要查看的依赖图谱项目", "Choose the project whose graph to view"),
                                     for list in lists.clone() {
                                         {
                                             let chip_id = list.id;
@@ -820,6 +877,7 @@ fn App() -> Element {
                                                     class: "{chip_class}",
                                                     role: "tab",
                                                     aria_selected: "{chip_selected}",
+                                                    title: "{chip_name}",
                                                     onclick: move |_| graph_project.set(chip_id),
                                                     span { class: "project-chip-dot", style: "background: {chip_color};" }
                                                     span { class: "project-chip-name", "{chip_name}" }
@@ -848,7 +906,14 @@ fn App() -> Element {
                             if search_active && !visible.is_empty() {
                                 div { class: "result-note",
                                     Icon { name: "search", size: 13 }
-                                    "搜索「{search_value}」找到 {visible.len()} 项任务"
+                                    {tf(
+                                        format!("搜索「{search_value}」找到 {} 项任务", visible.len()),
+                                        format!(
+                                            "{} task{} found for \"{search_value}\"",
+                                            visible.len(),
+                                            if visible.len() == 1 { "" } else { "s" }
+                                        ),
+                                    )}
                                 }
                             }
 
@@ -876,9 +941,18 @@ fn App() -> Element {
                                         on_edit: move |todo| open_modal(ModalState::EditTodo(todo)),
                                         on_toggle: move |id| toggle_todo(id),
                                         on_open_all: move |_| select_view(View::List(graph_project_value)),
+                                        on_open_project: move |id| graph_project.set(id),
                                         on_export_image: move |result: Result<String, String>| match result {
-                                            Ok(path) => toast_now(toast, format!("已导出图片：{path}"), ToastTone::Success),
-                                            Err(message) => toast_now(toast, format!("导出图片失败：{message}"), ToastTone::Error),
+                                            Ok(path) => toast_now(
+                                                toast,
+                                                tf(format!("已导出图片：{path}"), format!("Image exported: {path}")),
+                                                ToastTone::Success,
+                                            ),
+                                            Err(message) => toast_now(
+                                                toast,
+                                                tf(format!("导出图片失败：{message}"), format!("Image export failed: {message}")),
+                                                ToastTone::Error,
+                                            ),
                                         },
                                     }
                                 }
@@ -914,7 +988,7 @@ fn App() -> Element {
                                                             class: "group-action",
                                                             onclick: move |_| open_modal(ModalState::ClearCompleted(counts.completed)),
                                                             Icon { name: "trash", size: 13 }
-                                                            "清除已完成"
+                                                            {tr("清除已完成", "Clear completed")}
                                                         }
                                                     }
                                                 }
@@ -1018,6 +1092,13 @@ fn App() -> Element {
                         theme: theme(),
                         on_select: move |next| apply_theme(next),
                         on_close: move |_| theme_modal_open.set(false),
+                    }
+                }
+
+                if language_modal_open_value {
+                    LanguageModal {
+                        lang: current_lang(),
+                        on_close: move |_| language_modal_open.set(false),
                     }
                 }
 
@@ -1149,9 +1230,18 @@ fn run_sync_worker(
                     view.last_sync_error = None;
                     sync_config.set(view);
                     let message = match result.direction {
-                        SyncDirection::Pulled => "已获取 GitHub 最新数据并更新本机",
-                        SyncDirection::Uploaded => "本机数据较新，已更新到 GitHub",
-                        SyncDirection::Unchanged => "本机与 GitHub 数据一致，无需更新",
+                        SyncDirection::Pulled => tr(
+                            "已获取 GitHub 最新数据并更新本机",
+                            "Fetched the latest GitHub data and updated this device",
+                        ),
+                        SyncDirection::Uploaded => tr(
+                            "本机数据较新，已更新到 GitHub",
+                            "Local data was newer and has been pushed to GitHub",
+                        ),
+                        SyncDirection::Unchanged => tr(
+                            "本机与 GitHub 数据一致，无需更新",
+                            "Local and GitHub data already match; nothing to update",
+                        ),
                     };
                     if let Some(restored) = result.restored_snapshot {
                         snapshot.set(Some(restored));
@@ -1167,7 +1257,10 @@ fn run_sync_worker(
                     if report_toast {
                         toast_now(
                             toast,
-                            format!("GitHub 同步失败：{message}"),
+                            tf(
+                                format!("GitHub 同步失败：{message}"),
+                                format!("GitHub sync failed: {message}"),
+                            ),
                             ToastTone::Error,
                         );
                     }
@@ -1213,14 +1306,27 @@ fn view_header(
     match view {
         View::All => (
             "OVERVIEW",
-            "全部任务".to_string(),
+            tr("全部任务", "All tasks").to_string(),
             if counts.all == 0 {
-                "还没有任务，写下第一件想完成的事吧。".to_string()
+                tr(
+                    "还没有任务，写下第一件想完成的事吧。",
+                    "No tasks yet. Write down the first thing you want to get done.",
+                )
+                .to_string()
             } else {
-                format!(
-                    "{} 件待办正等着你，分布在 {} 个项目中。",
-                    counts.all,
-                    lists.len()
+                tf(
+                    format!(
+                        "{} 件待办正等着你，分布在 {} 个项目中。",
+                        counts.all,
+                        lists.len()
+                    ),
+                    format!(
+                        "{} open task{} across {} project{}.",
+                        counts.all,
+                        if counts.all == 1 { "" } else { "s" },
+                        lists.len(),
+                        if lists.len() == 1 { "" } else { "s" }
+                    ),
                 )
             },
         ),
@@ -1233,64 +1339,148 @@ fn view_header(
                 .count();
             let due_today = counts.today.saturating_sub(overdue);
             let subtitle = if counts.today == 0 {
-                "今天没有待办，享受从容的一天。".to_string()
+                tr(
+                    "今天没有待办，享受从容的一天。",
+                    "Nothing due today. Enjoy a calm day.",
+                )
+                .to_string()
             } else if overdue > 0 && due_today > 0 {
-                format!("今天到期 {due_today} 件，另有 {overdue} 件已经逾期，先处理最要紧的。")
+                tf(
+                    format!("今天到期 {due_today} 件，另有 {overdue} 件已经逾期，先处理最要紧的。"),
+                    format!(
+                        "{due_today} due today and {overdue} overdue. Tackle the most important one first."
+                    ),
+                )
             } else if overdue > 0 {
-                format!("今天没有新到期的任务，先把 {overdue} 件逾期的补上吧。")
+                tf(
+                    format!("今天没有新到期的任务，先把 {overdue} 件逾期的补上吧。"),
+                    format!(
+                        "Nothing new is due today; catch up on the {overdue} overdue task{} first.",
+                        if overdue == 1 { "" } else { "s" }
+                    ),
+                )
             } else {
-                format!("今天有 {due_today} 件事要做，一件一件来。")
+                tf(
+                    format!("今天有 {due_today} 件事要做，一件一件来。"),
+                    format!(
+                        "{due_today} task{} to do today. One at a time.",
+                        if due_today == 1 { "" } else { "s" }
+                    ),
+                )
             };
-            ("TODAY", "今天".to_string(), subtitle)
+            ("TODAY", tr("今天", "Today").to_string(), subtitle)
         }
         View::Upcoming => (
             "UPCOMING",
-            "即将到来".to_string(),
+            tr("即将到来", "Upcoming").to_string(),
             if counts.upcoming == 0 {
-                "接下来没有排期，留给未来一点空白。".to_string()
+                tr(
+                    "接下来没有排期，留给未来一点空白。",
+                    "Nothing scheduled ahead. Leave some room for the future.",
+                )
+                .to_string()
             } else {
-                format!("未来有 {} 件事在等你，提前安排会更从容。", counts.upcoming)
+                tf(
+                    format!("未来有 {} 件事在等你，提前安排会更从容。", counts.upcoming),
+                    format!(
+                        "{} task{} coming up. Planning ahead keeps things calm.",
+                        counts.upcoming,
+                        if counts.upcoming == 1 { "" } else { "s" }
+                    ),
+                )
             },
         ),
         View::Completed => (
             "ARCHIVE",
-            "已完成".to_string(),
+            tr("已完成", "Completed").to_string(),
             if counts.completed == 0 {
-                "完成的每一件小事，都会留在这里。".to_string()
+                tr(
+                    "完成的每一件小事，都会留在这里。",
+                    "Every small thing you finish stays here.",
+                )
+                .to_string()
             } else {
-                format!("已经完成 {} 件事，回头看看走过的路。", counts.completed)
+                tf(
+                    format!("已经完成 {} 件事，回头看看走过的路。", counts.completed),
+                    format!(
+                        "{} task{} completed. Take a look back at how far you've come.",
+                        counts.completed,
+                        if counts.completed == 1 { "" } else { "s" }
+                    ),
+                )
             },
         ),
         View::Graph => {
             let (scope_todos, scope_dependencies) =
                 project_graph_scope(todos, dependencies, graph_project);
-            let stats = graph_stats(&scope_todos, &scope_dependencies);
+            let mut stats = graph_stats(&scope_todos, &scope_dependencies);
+            let external_links =
+                external_project_links(&scope_todos, todos, dependencies, graph_project);
+            if !external_links.is_empty() {
+                let mut involved = involved_task_ids(&scope_dependencies);
+                for link in &external_links {
+                    involved.extend(link.waiting.iter().copied());
+                    stats.edge_count += link.links.len();
+                }
+                stats.involved_tasks = involved.len();
+            }
             let title = lists
                 .iter()
                 .find(|list| list.id == graph_project)
-                .map(|list| format!("依赖图谱 · {}", list.name))
-                .unwrap_or_else(|| "依赖图谱".to_string());
+                .map(|list| {
+                    tf(
+                        format!("依赖图谱 · {}", list.name),
+                        format!("Dependency graph · {}", list.name),
+                    )
+                })
+                .unwrap_or_else(|| tr("依赖图谱", "Dependency graph").to_string());
             let scope_name = lists
                 .iter()
                 .find(|list| list.id == graph_project)
                 .map(|list| list.name.clone());
             let subtitle = if stats.edge_count == 0 {
                 match &scope_name {
-                    Some(name) => format!(
-                        "「{name}」中还没有依赖关系。编辑项目里的任务并添加前置依赖，关系图会自动生成。"
+                    Some(name) => tf(
+                        format!(
+                            "「{name}」中还没有依赖关系。编辑项目里的任务并添加前置依赖，关系图会自动生成。"
+                        ),
+                        format!(
+                            "\"{name}\" has no dependencies yet. Edit a task in this project and add prerequisites to build the graph."
+                        ),
                     ),
-                    None => "还没有依赖关系。编辑任务并添加前置依赖，就能在这里看到项目关系。"
-                        .to_string(),
+                    None => tr(
+                        "还没有依赖关系。编辑任务并添加前置依赖，就能在这里看到项目关系。",
+                        "No dependencies yet. Edit a task and add prerequisites to see the project graph here.",
+                    )
+                    .to_string(),
                 }
             } else {
                 match &scope_name {
-                    Some(name) => format!(
-                        "「{name}」：{} 个任务 · {} 条依赖；箭头由前置任务指向后续任务。",
-                        stats.involved_tasks, stats.edge_count
+                    Some(name) => tf(
+                        format!(
+                            "「{name}」：{} 个任务 · {} 条依赖；箭头由前置任务指向后续任务。",
+                            stats.involved_tasks, stats.edge_count
+                        ),
+                        format!(
+                            "\"{name}\": {} task{} · {} link{}; arrows point from a prerequisite to its dependents.",
+                            stats.involved_tasks,
+                            if stats.involved_tasks == 1 { "" } else { "s" },
+                            stats.edge_count,
+                            if stats.edge_count == 1 { "" } else { "s" }
+                        ),
                     ),
-                    None => format!(
-                        "{} 个任务 · {} 条依赖；箭头由前置任务指向后续任务。",
-                        stats.involved_tasks, stats.edge_count
+                    None => tf(
+                        format!(
+                            "{} 个任务 · {} 条依赖；箭头由前置任务指向后续任务。",
+                            stats.involved_tasks, stats.edge_count
+                        ),
+                        format!(
+                            "{} task{} · {} link{}; arrows point from a prerequisite to its dependents.",
+                            stats.involved_tasks,
+                            if stats.involved_tasks == 1 { "" } else { "s" },
+                            stats.edge_count,
+                            if stats.edge_count == 1 { "" } else { "s" }
+                        ),
                     ),
                 }
             };
@@ -1301,16 +1491,23 @@ fn view_header(
                 .iter()
                 .find(|list| list.id == *id)
                 .map(|list| list.name.clone())
-                .unwrap_or_else(|| "项目".to_string());
+                .unwrap_or_else(|| tr("项目", "Project").to_string());
             let open = list_open_count(todos, *id);
             let done = todos
                 .iter()
                 .filter(|todo| todo.completed && todo.list_id == *id)
                 .count();
             let subtitle = if open == 0 && done == 0 {
-                "这个项目还是空的，添加第一件任务吧。".to_string()
+                tr(
+                    "这个项目还是空的，添加第一件任务吧。",
+                    "This project is empty. Add the first task.",
+                )
+                .to_string()
             } else {
-                format!("{open} 件待办 · {done} 件已完成")
+                tf(
+                    format!("{open} 件待办 · {done} 件已完成"),
+                    format!("{open} open · {done} done"),
+                )
             };
             ("PROJECT", name, subtitle)
         }
@@ -1345,7 +1542,7 @@ fn build_groups(view: &View, visible: &[Todo], today: &str, search_active: bool)
             if !overdue.is_empty() {
                 groups.push(TaskGroup {
                     key: "overdue".to_string(),
-                    label: "已逾期".to_string(),
+                    label: tr("已逾期", "Overdue").to_string(),
                     tone: "overdue",
                     todos: overdue,
                     show_clear: false,
@@ -1355,9 +1552,9 @@ fn build_groups(view: &View, visible: &[Todo], today: &str, search_active: bool)
                 groups.push(TaskGroup {
                     key: "today".to_string(),
                     label: if search_active {
-                        "今天 · 搜索结果".to_string()
+                        tr("今天 · 搜索结果", "Today · results").to_string()
                     } else {
-                        "今天".to_string()
+                        tr("今天", "Today").to_string()
                     },
                     tone: "default",
                     todos: due_today,
@@ -1387,9 +1584,9 @@ fn build_groups(view: &View, visible: &[Todo], today: &str, search_active: bool)
                 groups.push(TaskGroup {
                     key: "completed".to_string(),
                     label: if search_active {
-                        "已完成 · 搜索结果".to_string()
+                        tr("已完成 · 搜索结果", "Completed · results").to_string()
                     } else {
-                        "已完成".to_string()
+                        tr("已完成", "Completed").to_string()
                     },
                     tone: "done",
                     todos: visible.to_vec(),
@@ -1412,9 +1609,9 @@ fn build_groups(view: &View, visible: &[Todo], today: &str, search_active: bool)
                 groups.push(TaskGroup {
                     key: "open".to_string(),
                     label: if search_active {
-                        "待完成 · 搜索结果".to_string()
+                        tr("待完成 · 搜索结果", "Open · results").to_string()
                     } else {
-                        "待完成".to_string()
+                        tr("待完成", "Open").to_string()
                     },
                     tone: "default",
                     todos: open,
@@ -1425,9 +1622,9 @@ fn build_groups(view: &View, visible: &[Todo], today: &str, search_active: bool)
                 groups.push(TaskGroup {
                     key: "done".to_string(),
                     label: if search_active {
-                        "已完成 · 搜索结果".to_string()
+                        tr("已完成 · 搜索结果", "Completed · results").to_string()
                     } else {
-                        "已完成".to_string()
+                        tr("已完成", "Completed").to_string()
                     },
                     tone: "done",
                     todos: done,
@@ -1467,43 +1664,71 @@ fn EmptyState(
         View::List(_) => "list",
     };
     let (title, body) = if searching {
+        let term = shorten(&query, 18);
         (
-            "没有找到相关任务".to_string(),
-            format!(
-                "没有与「{}」匹配的任务，换个关键词试试，或清空搜索查看全部内容。",
-                shorten(&query, 18)
+            tr("没有找到相关任务", "No matching tasks").to_string(),
+            tf(
+                format!("没有与「{term}」匹配的任务，换个关键词试试，或清空搜索查看全部内容。"),
+                format!("Nothing matches \"{term}\". Try another keyword or clear the search to see everything."),
             ),
         )
     } else {
         match &view {
             View::All => (
-                "还没有任务".to_string(),
-                "把脑海里的第一件事写下来，一切从这里开始。".to_string(),
+                tr("还没有任务", "No tasks yet").to_string(),
+                tr(
+                    "把脑海里的第一件事写下来，一切从这里开始。",
+                    "Write down the first thing on your mind; everything starts here.",
+                )
+                .to_string(),
             ),
             View::Today => (
-                "今天没有待办".to_string(),
-                "享受片刻从容，或者为今天安排一件想完成的小事。".to_string(),
+                tr("今天没有待办", "Nothing due today").to_string(),
+                tr(
+                    "享受片刻从容，或者为今天安排一件想完成的小事。",
+                    "Enjoy the calm, or plan one small thing for today.",
+                )
+                .to_string(),
             ),
             View::Upcoming => (
-                "接下来一片空白".to_string(),
-                "给未来的自己安排一件事，它会带着日期出现在这里。".to_string(),
+                tr("接下来一片空白", "Nothing coming up").to_string(),
+                tr(
+                    "给未来的自己安排一件事，它会带着日期出现在这里。",
+                    "Plan something for your future self; it will show up here with its date.",
+                )
+                .to_string(),
             ),
             View::Completed => (
-                "还没有完成的任务".to_string(),
-                "完成一件小事后，它会带着时间出现在这里，等你回头看看。".to_string(),
+                tr("还没有完成的任务", "No completed tasks yet").to_string(),
+                tr(
+                    "完成一件小事后，它会带着时间出现在这里，等你回头看看。",
+                    "Once you finish something, it will appear here with its time.",
+                )
+                .to_string(),
             ),
             View::Graph => (
-                "还没有依赖关系".to_string(),
-                "编辑任意任务并添加前置依赖，项目依赖关系图会自动生成。".to_string(),
+                tr("还没有依赖关系", "No dependencies yet").to_string(),
+                tr(
+                    "编辑任意任务并添加前置依赖，项目依赖关系图会自动生成。",
+                    "Edit any task and add prerequisites; the project graph is built automatically.",
+                )
+                .to_string(),
             ),
             View::List(_) => {
                 let list_title = match &list_name {
-                    Some(name) => format!("「{}」里还没有任务", shorten(name, 12)),
-                    None => "这个项目还是空的".to_string(),
+                    Some(name) => tf(
+                        format!("「{}」里还没有任务", shorten(name, 12)),
+                        format!("No tasks in \"{}\" yet", shorten(name, 12)),
+                    ),
+                    None => tr("这个项目还是空的", "This project is empty").to_string(),
                 };
                 (
                     list_title,
-                    "在上方写下第一件要完成的事，它会自动归入这个项目。".to_string(),
+                    tr(
+                        "在上方写下第一件要完成的事，它会自动归入这个项目。",
+                        "Write the first task above; it will be added to this project automatically.",
+                    )
+                    .to_string(),
                 )
             }
         }
@@ -1523,12 +1748,12 @@ fn EmptyState(
             if searching {
                 button { class: "btn-secondary", onclick: move |_| on_clear_search.call(()),
                     Icon { name: "close", size: 15 }
-                    "清空搜索"
+                    {tr("清空搜索", "Clear search")}
                 }
             } else if can_add {
                 button { class: "btn-soft", onclick: move |_| on_add.call(()),
                     Icon { name: "plus", size: 15 }
-                    "添加第一个任务"
+                    {tr("添加第一个任务", "Add the first task")}
                 }
             }
         }

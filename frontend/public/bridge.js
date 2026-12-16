@@ -4,6 +4,7 @@
   const PREVIEW_DB_KEY = "__super_todo_preview_db_v1";
   const PREVIEW_SYNC_KEY = "__super_todo_preview_sync_v1";
   const THEME_KEY = "__super_todo_theme_v1";
+  const LANG_KEY = "__super_todo_lang_v1";
   const SIDEBAR_KEY = "__super_todo_sidebar_collapsed";
   const GRAPH_POSITIONS_KEY = "__super_todo_graph_positions_v1";
   const GRAPH_LAYOUT_KEY = "__super_todo_graph_layout_v1";
@@ -35,6 +36,27 @@
     } catch (_) {}
     return id;
   };
+
+  window.__superTodoLang = function () {
+    try {
+      return localStorage.getItem(LANG_KEY) === "en" ? "en" : "zh";
+    } catch (_) {
+      return "zh";
+    }
+  };
+
+  window.__superTodoSetLang = function (value) {
+    const id = value === "en" ? "en" : "zh";
+    try {
+      localStorage.setItem(LANG_KEY, id);
+    } catch (_) {}
+    document.documentElement.lang = id === "en" ? "en" : "zh-CN";
+    return id;
+  };
+
+  try {
+    document.documentElement.lang = window.__superTodoLang() === "en" ? "en" : "zh-CN";
+  } catch (_) {}
 
   window.__superTodoSidebarCollapsed = function () {
     try {
@@ -93,6 +115,94 @@
       localStorage.setItem(GRAPH_POSITIONS_KEY, JSON.stringify(parsed));
     } catch (_) {}
   };
+
+  // WebKit (Safari and Tauri's WKWebView on macOS) reports a trackpad pinch
+  // as gesturestart/gesturechange/gestureend instead of the ctrl-modified
+  // wheel Chromium and Firefox use. Turn each gesture step into a ctrl-wheel
+  // so the graph has a single zoom path, and keep WebKit from magnifying the
+  // whole page instead.
+  (function installGraphPinchZoom() {
+    const graphScrollUnder = (x, y) => {
+      const hit = document.elementFromPoint(x, y);
+      return hit && hit.closest ? hit.closest(".graph-scroll") : null;
+    };
+
+    let gestureActive = false;
+    let gestureTarget = null;
+    let lastScale = 1;
+    let lastAt = 0;
+
+    const prevent = (event) => {
+      if (event.cancelable) event.preventDefault();
+    };
+
+    window.addEventListener(
+      "gesturestart",
+      (event) => {
+        const target = graphScrollUnder(event.clientX, event.clientY);
+        if (!target) return;
+        prevent(event);
+        gestureActive = true;
+        gestureTarget = target;
+        lastScale = event.scale || 1;
+        lastAt = Date.now();
+      },
+      { passive: false, capture: true },
+    );
+
+    window.addEventListener(
+      "gesturechange",
+      (event) => {
+        if (!gestureActive) return;
+        prevent(event);
+        lastAt = Date.now();
+        const scale = event.scale || 1;
+        const ratio = scale / (lastScale || 1);
+        lastScale = scale;
+        if (!(ratio > 0) || ratio === 1) return;
+        const target =
+          graphScrollUnder(event.clientX, event.clientY) || gestureTarget;
+        if (!target) return;
+        const wheel = new WheelEvent("wheel", {
+          bubbles: true,
+          cancelable: true,
+          ctrlKey: true,
+          deltaMode: 0,
+          deltaY: (1 - ratio) * 200,
+          clientX: event.clientX,
+          clientY: event.clientY,
+        });
+        wheel.__superTodoPinch = true;
+        target.dispatchEvent(wheel);
+      },
+      { passive: false, capture: true },
+    );
+
+    window.addEventListener(
+      "gestureend",
+      (event) => {
+        if (!gestureActive) return;
+        prevent(event);
+        gestureActive = false;
+        gestureTarget = null;
+      },
+      { passive: false, capture: true },
+    );
+
+    // Some WebKit builds also emit a ctrl-wheel during a pinch. Swallow that
+    // duplicate so one pinch is not applied twice.
+    window.addEventListener(
+      "wheel",
+      (event) => {
+        if (!event.ctrlKey || event.__superTodoPinch) return;
+        if (!graphScrollUnder(event.clientX, event.clientY)) return;
+        if (!gestureActive && Date.now() - lastAt > 400) return;
+        prevent(event);
+        event.stopPropagation();
+      },
+      { passive: false, capture: true },
+    );
+  })();
 
   const projectMenuTrigger = "[data-project-menu-trigger]";
   const openProjectMenuTrigger = projectMenuTrigger + '[aria-expanded="true"]';
@@ -273,7 +383,7 @@
     function cleanList(input, excludingId) {
       const name = String(input.name || "").trim();
       if (!name) throw "项目名称不能为空";
-      if ([...name].length > 24) throw "项目名称不能超过 24 个字符";
+      if ([...name].length > 48) throw "项目名称不能超过 48 个字符";
       const color = String(input.color || "").trim().toUpperCase();
       if (!/^#[0-9A-F]{6}$/.test(color)) throw "项目颜色应为 #RRGGBB 格式";
       if (dbHasName(name, excludingId)) {
@@ -481,6 +591,9 @@
         if (!state.enabled) state.lastSyncError = null;
         saveSync(state);
         return syncView(state);
+      }
+      if (cmd === "set_ui_language") {
+        return args.lang === "en" ? "en" : "zh";
       }
       if (cmd === "export_graph_image") {
         if (!args.data || !args.fileName) throw "缺少图片数据";
@@ -790,7 +903,7 @@
   // Draws the dependency graph on a canvas (same states, colours and badges as
   // the on-screen view) and returns the PNG as base64 for the backend to save.
   const GRAPH_FONT = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", sans-serif';
-  const GRAPH_NODE_W = 208;
+  const GRAPH_NODE_W = 236;
   const GRAPH_NODE_H = 112;
   const GRAPH_EXPORT_LIGHT_PALETTE = {
     card: "#fffdf9", text: "#28241f", muted: "#867c6e", border: "#e3d8ca",
@@ -799,6 +912,7 @@
     readyChip: "#eff3f9", readyText: "#586e9a", dueBg: "#f2ece3",
     done: "#5f9f80", blocking: "#d4874f", risk: "#d3543b", critical: "#7b6bd6",
     criticalRing: "rgba(123, 107, 214, 0.2)",
+    project: "#7b6bd6", projectDone: "#9aa6b4", projectBg: "#f0eafc", projectText: "#6a4fa3",
     ext: "#0b6bcb", extBg: "#e4f1fd", extBadge: "#0b6bcb", extText: "#ffffff",
     flagBg: "#fbe1d9", flagText: "#bf482b", riskBg: "#fff8f5",
   };
@@ -809,6 +923,7 @@
     readyChip: "rgba(88, 110, 154, 0.28)", readyText: "#a5b8d8", dueBg: "#21262d",
     done: "#3fb950", blocking: "#d29922", risk: "#f85149", critical: "#a78bfa",
     criticalRing: "rgba(167, 139, 250, 0.28)",
+    project: "#a78bfa", projectDone: "#8b949e", projectBg: "rgba(167, 139, 250, 0.18)", projectText: "#d2c4ff",
     ext: "#6bb6f5", extBg: "#13263a", extBadge: "#1976d2", extText: "#ffffff",
     flagBg: "rgba(248, 81, 73, 0.28)", flagText: "#ff7b72", riskBg: "#2a1717",
   };
@@ -832,6 +947,7 @@
       const data = JSON.parse(payloadJson);
       const nodes = Array.isArray(data.nodes) ? data.nodes : [];
       const edges = Array.isArray(data.edges) ? data.edges : [];
+      const english = document.documentElement.lang === "en";
       const domTheme = (document.documentElement.dataset.theme || "").trim();
       const themeId = Object.prototype.hasOwnProperty.call(GRAPH_EXPORT_BG, domTheme) ? domTheme : "paper";
       const base = GRAPH_EXPORT_DARK[themeId] ? GRAPH_EXPORT_DARK_PALETTE : GRAPH_EXPORT_LIGHT_PALETTE;
@@ -920,6 +1036,12 @@
         let lineWidth = 2;
         let dash = edge.done ? [] : [5, 5];
         let alpha = 0.78;
+        if (edge.project) {
+          color = edge.done ? pal.projectDone : pal.project;
+          lineWidth = 2;
+          dash = [2, 5];
+          alpha = 0.9;
+        }
         if (edge.critical) { color = pal.critical; lineWidth = 3; dash = []; alpha = 1; }
         if (edge.risk) { color = pal.risk; lineWidth = 3; dash = [7, 4]; alpha = 1; }
         if (edge.dimmed) alpha = 0.12;
@@ -940,6 +1062,83 @@
         const x = node.x, y = node.y, w = GRAPH_NODE_W, h = GRAPH_NODE_H;
         ctx.save();
         ctx.globalAlpha = node.dimmed ? 0.24 : 1;
+        if (node.project) {
+          ctx.save();
+          ctx.shadowColor = "rgba(30, 22, 12, 0.10)";
+          ctx.shadowBlur = 14;
+          ctx.shadowOffsetY = 4;
+          roundRect(x, y, w, h, R);
+          ctx.fillStyle = pal.card;
+          ctx.fill();
+          ctx.restore();
+          roundRect(x, y, w, h, R);
+          ctx.strokeStyle = node.color || pal.project;
+          ctx.lineWidth = 2;
+          ctx.setLineDash([6, 4]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // project glyph
+          roundRect(x + 13, y + 12, 20, 20, 6);
+          ctx.fillStyle = pal.projectBg;
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(x + 23, y + 22, 4.6, 0, Math.PI * 2);
+          ctx.fillStyle = node.color || pal.project;
+          ctx.fill();
+
+          // badge
+          let reservedRight = 0;
+          const label = english ? "Other project" : "外部项目";
+          ctx.font = "700 10.5px " + GRAPH_FONT;
+          const badgeW = ctx.measureText(label).width + 16;
+          const bx = x + w - 9 - badgeW, by = y + 9;
+          roundRect(bx, by, badgeW, 18, 9);
+          ctx.fillStyle = pal.projectBg;
+          ctx.fill();
+          ctx.fillStyle = pal.projectText;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillText(label, bx + 8, by + 9.6);
+          reservedRight += badgeW + 5;
+
+          // title
+          const titleX = x + 13 + 20 + 8;
+          const titleMax = Math.max(48, x + w - 13 - titleX - reservedRight);
+          ctx.font = "700 13px " + GRAPH_FONT;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "top";
+          ctx.fillStyle = pal.text;
+          wrapTitle(node.title || "", titleMax).forEach((line, i) => {
+            ctx.fillText(line, titleX, y + 13 + i * 18.5);
+          });
+
+          // bottom chips
+          const chipY = y + h - 13 - 17;
+          ctx.textBaseline = "middle";
+          let cursor = x + 13;
+          const waitingText = english
+            ? (node.waiting === 1 ? "1 task waiting" : (node.waiting || 0) + " tasks waiting")
+            : node.waiting + " 个任务等待";
+          ctx.font = "700 10.5px " + GRAPH_FONT;
+          let pw = ctx.measureText(waitingText).width + 14;
+          roundRect(cursor, chipY, pw, 17, 8.5);
+          ctx.fillStyle = pal.projectBg;
+          ctx.fill();
+          ctx.fillStyle = pal.projectText;
+          ctx.fillText(waitingText, cursor + 7, chipY + 9);
+          cursor += pw + 6;
+          if (node.prerequisites) {
+            const preText = english
+              ? node.prerequisites + (node.prerequisites === 1 ? " prerequisite" : " prerequisites")
+              : node.prerequisites + " 个前置任务";
+            ctx.font = "500 10.5px " + GRAPH_FONT;
+            ctx.fillStyle = pal.muted;
+            ctx.fillText(fitText(preText, x + w - 13 - cursor), cursor + 2, chipY + 9);
+          }
+          ctx.restore();
+          continue;
+        }
         if (node.critical) {
           roundRect(x - 4, y - 4, w + 8, h + 8, R + 4);
           ctx.fillStyle = pal.criticalRing;
@@ -1142,10 +1341,13 @@
         ctx.fillText(label, lx + 28, legendY + 1.5);
         lx += 28 + ctx.measureText(label).width + 18;
       };
-      legendLine(pal.done, [], "已完成");
-      legendLine(pal.blocking, [5, 5], "未完成");
-      legendLine(pal.risk, [7, 4], "风险");
-      legendLine(pal.critical, [], "关键");
+      legendLine(pal.done, [], english ? "Done" : "已完成");
+      legendLine(pal.blocking, [5, 5], english ? "Open" : "未完成");
+      legendLine(pal.risk, [7, 4], english ? "Risk" : "风险");
+      legendLine(pal.critical, [], english ? "Key" : "关键");
+      if (edges.some((edge) => edge.project)) {
+        legendLine(pal.project, [2, 5], english ? "Project" : "跨项目");
+      }
       ctx.restore();
 
       return (canvas.toDataURL("image/png").split(",")[1] || "");

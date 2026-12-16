@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 use super_todo_core::{GithubSyncConfigView, GithubSyncSettingsInput};
 
 use crate::components::icons::Icon;
+use crate::i18n::{tf, tr};
 use crate::{date, focus_selector_if_desktop};
 
 /// Settings dialog for optional GitHub repository backups. The token field is
@@ -47,52 +48,83 @@ pub fn SyncSettingsModal(
         (
             "running",
             "cloud",
-            "正在同步数据库…".to_string(),
-            "正在比较本机与 GitHub 的版本，请保持应用开启。".to_string(),
+            tr("正在同步数据库…", "Syncing database…").to_string(),
+            tr(
+                "正在比较本机与 GitHub 的版本，请保持应用开启。",
+                "Comparing the local and GitHub versions. Keep the app open.",
+            )
+            .to_string(),
         )
     } else if let Some(message) = last_sync_error.clone() {
-        ("error", "alert", "上次同步失败".to_string(), message)
+        (
+            "error",
+            "alert",
+            tr("上次同步失败", "Last sync failed").to_string(),
+            message,
+        )
     } else if saved_enabled && last_sync_at.is_some() {
         let when = date::format_sync_time(last_sync_at.unwrap_or_default());
         (
             "ok",
             "check",
-            format!("上次同步：{when}"),
-            format!("同步文件位于 {}/{}。", saved_repository, saved_path),
+            tf(format!("上次同步：{when}"), format!("Last synced: {when}")),
+            tf(
+                format!("同步文件位于 {}/{}。", saved_repository, saved_path),
+                format!("The backup lives at {}/{}.", saved_repository, saved_path),
+            ),
         )
     } else if saved_enabled {
         (
             "idle",
             "cloud",
-            "已启用，尚未同步".to_string(),
-            "点击「同步」比较版本：GitHub 较新时获取最新数据，本机较新时更新到 GitHub。"
-                .to_string(),
+            tr("已启用，尚未同步", "Enabled, not synced yet").to_string(),
+            tr(
+                "点击「同步」比较版本：GitHub 较新时获取最新数据，本机较新时更新到 GitHub。",
+                "Click \"Sync\" to compare versions: newer GitHub data is pulled, newer local data is pushed.",
+            )
+            .to_string(),
         )
     } else {
         (
             "idle",
             "shield",
-            "当前仅保存在本机".to_string(),
-            "开启后，应用启动和本地数据变更时都会自动比较版本。".to_string(),
+            tr("当前仅保存在本机", "Stored on this device only").to_string(),
+            tr(
+                "开启后，应用启动和本地数据变更时都会自动比较版本。",
+                "When enabled, versions are compared at launch and after local changes.",
+            )
+            .to_string(),
         )
     };
 
     let submit_label = if busy {
-        "同步中…"
+        tr("同步中…", "Syncing…")
     } else if current_enabled {
-        "同步"
+        tr("同步", "Sync")
     } else {
-        "保存设置"
+        tr("保存设置", "Save settings")
     };
     let token_placeholder = if token_configured {
-        "已保存在本机，留空表示不修改"
+        tr(
+            "已保存在本机，留空表示不修改",
+            "Saved on this device; leave empty to keep it",
+        )
     } else {
-        "ghp_…（需 repo 或 Contents 读写权限）"
+        tr(
+            "ghp_…（需 repo 或 Contents 读写权限）",
+            "ghp_… (needs repo or Contents read/write access)",
+        )
     };
     let toggle_desc = if current_enabled {
-        "本机与 GitHub 仓库自动保持同步，以较新的一方为准"
+        tr(
+            "本机与 GitHub 仓库自动保持同步，以较新的一方为准",
+            "Keeps this device and the GitHub repo in sync, newer side wins",
+        )
     } else {
-        "仅使用本地 SQLite，不上传任何数据"
+        tr(
+            "仅使用本地 SQLite，不上传任何数据",
+            "Uses local SQLite only; nothing is uploaded",
+        )
     };
     let aria_checked = if current_enabled { "true" } else { "false" };
 
@@ -101,16 +133,16 @@ pub fn SyncSettingsModal(
             class: "modal-overlay",
             div { class: "modal-backdrop", onclick: move |_| { if !busy { on_close.call(()); } } }
 
-            div { class: "modal-card sync-modal", role: "dialog", aria_label: "GitHub 仓库同步",
+            div { class: "modal-card sync-modal", role: "dialog", aria_label: tr("GitHub 仓库同步", "GitHub repository sync"),
                 div { class: "modal-head",
                     div {
                         div { class: "modal-eyebrow", "GITHUB SYNC" }
-                        h2 { class: "modal-title", "GitHub 仓库同步" }
+                        h2 { class: "modal-title", {tr("GitHub 仓库同步", "GitHub repository sync")} }
                     }
                     button {
                         class: "icon-btn modal-close",
-                        title: "关闭",
-                        aria_label: "关闭",
+                        title: tr("关闭", "Close"),
+                        aria_label: tr("关闭", "Close"),
                         onclick: move |_| { if !busy { on_close.call(()); } },
                         Icon { name: "close", size: 18 }
                     }
@@ -125,7 +157,13 @@ pub fn SyncSettingsModal(
                         }
                         let want_enabled = enabled();
                         if want_enabled && !(token_configured || !token().trim().is_empty()) {
-                            local_error.set(Some("启用 GitHub 同步前，请先填写访问令牌".to_string()));
+                            local_error.set(Some(
+                                tr(
+                                    "启用 GitHub 同步前，请先填写访问令牌",
+                                    "Enter an access token before enabling GitHub sync",
+                                )
+                                .to_string(),
+                            ));
                             return;
                         }
 
@@ -154,18 +192,28 @@ pub fn SyncSettingsModal(
                                 || parts[0].chars().any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
                                 || parts[1].chars().any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
                             {
-                                local_error.set(Some("请填写仓库，例如 owner/repo".to_string()));
+                                local_error.set(Some(
+                                    tr(
+                                        "请填写仓库，例如 owner/repo",
+                                        "Enter a repository such as owner/repo",
+                                    )
+                                    .to_string(),
+                                ));
                                 return;
                             }
                         }
                         let current_branch = branch().trim().to_string();
                         if current_branch.contains("..") || current_branch.contains("//") {
-                            local_error.set(Some("分支名称格式不正确".to_string()));
+                            local_error.set(Some(
+                                tr("分支名称格式不正确", "Invalid branch name").to_string(),
+                            ));
                             return;
                         }
                         let current_path = path().trim().trim_matches('/').to_string();
                         if current_path.contains("..") {
-                            local_error.set(Some("文件路径格式不正确".to_string()));
+                            local_error.set(Some(
+                                tr("文件路径格式不正确", "Invalid file path").to_string(),
+                            ));
                             return;
                         }
                         local_error.set(None);
@@ -180,7 +228,7 @@ pub fn SyncSettingsModal(
 
                     div { class: "sync-toggle-row",
                         div { class: "sync-toggle-copy",
-                            div { class: "sync-toggle-title", "使用 GitHub 仓库同步" }
+                            div { class: "sync-toggle-title", {tr("使用 GitHub 仓库同步", "Sync with a GitHub repository")} }
                             div { class: "sync-toggle-desc", "{toggle_desc}" }
                         }
                         button {
@@ -188,7 +236,7 @@ pub fn SyncSettingsModal(
                             class: if current_enabled { "sync-switch on" } else { "sync-switch" },
                             role: "switch",
                             aria_checked: "{aria_checked}",
-                            aria_label: "使用 GitHub 仓库同步",
+                            aria_label: tr("使用 GitHub 仓库同步", "Sync with a GitHub repository"),
                             disabled: locked,
                             onclick: move |_| {
                                 enabled.toggle();
@@ -198,7 +246,7 @@ pub fn SyncSettingsModal(
                     }
 
                     div { class: "field",
-                        label { class: "field-label", r#for: "sync-token", "GitHub 访问令牌" }
+                        label { class: "field-label", r#for: "sync-token", {tr("GitHub 访问令牌", "GitHub access token")} }
                         input {
                             id: "sync-token",
                             class: "text-input",
@@ -215,13 +263,16 @@ pub fn SyncSettingsModal(
                         div { class: "field-note",
                             Icon { name: "shield", size: 13 }
                             span {
-                                "令牌需要该仓库的 Contents 读写权限（classic token 勾选 repo）。令牌只保存在本机，不会写入 SQLite，也不会随备份上传。"
+                                {tr(
+                                    "令牌需要该仓库的 Contents 读写权限（classic token 勾选 repo）。令牌只保存在本机，不会写入 SQLite，也不会随备份上传。",
+                                    "The token needs Contents read/write access to the repo (tick repo on a classic token). It stays on this device and is never written to SQLite or uploaded."
+                                )}
                             }
                         }
                     }
 
                     div { class: "field",
-                        label { class: "field-label", r#for: "sync-repository", "仓库" }
+                        label { class: "field-label", r#for: "sync-repository", {tr("仓库", "Repository")} }
                         input {
                             id: "sync-repository",
                             class: "text-input",
@@ -236,13 +287,16 @@ pub fn SyncSettingsModal(
                             },
                         }
                         div { class: "field-note",
-                            span { "支持私有仓库；可粘贴 https://github.com/owner/repo 地址。" }
+                            span { {tr(
+                                "支持私有仓库；可粘贴 https://github.com/owner/repo 地址。",
+                                "Private repositories work too; you can paste https://github.com/owner/repo."
+                            )} }
                         }
                     }
 
                     div { class: "sync-repo-grid",
                         div { class: "field",
-                            label { class: "field-label", r#for: "sync-branch", "分支" }
+                            label { class: "field-label", r#for: "sync-branch", {tr("分支", "Branch")} }
                             input {
                                 id: "sync-branch",
                                 class: "text-input",
@@ -258,7 +312,7 @@ pub fn SyncSettingsModal(
                             }
                         }
                         div { class: "field",
-                            label { class: "field-label", r#for: "sync-path", "文件路径" }
+                            label { class: "field-label", r#for: "sync-path", {tr("文件路径", "File path")} }
                             input {
                                 id: "sync-path",
                                 class: "text-input",
@@ -294,14 +348,14 @@ pub fn SyncSettingsModal(
                     }
 
                     div { class: "modal-foot",
-                        span { class: "modal-foot-hint", "同步前会先保存以上设置" }
+                        span { class: "modal-foot-hint", {tr("同步前会先保存以上设置", "Settings are saved before syncing")} }
                         div { class: "modal-foot-right",
                             button {
                                 r#type: "button",
                                 class: "btn-secondary",
                                 disabled: busy,
                                 onclick: move |_| { if !busy { on_close.call(()); } },
-                                "取消"
+                                {tr("取消", "Cancel")}
                             }
                             button {
                                 r#type: "submit",

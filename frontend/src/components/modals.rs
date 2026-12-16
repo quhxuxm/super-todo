@@ -2,13 +2,14 @@ use dioxus::prelude::*;
 use super_todo_core::{
     clean_color, clean_list_name, clean_todo_fields, direct_dependents, would_create_cycle,
     AppSnapshot, CreateTodoInput, Priority, RestoreTodoInput, Todo, TodoDependency, TodoList,
-    UpdateTodoInput, NOTES_MAX_CHARS, TITLE_MAX_CHARS,
+    UpdateTodoInput, LIST_NAME_MAX_CHARS, NOTES_MAX_CHARS, TITLE_MAX_CHARS,
 };
 
 use crate::api;
 use crate::components::date_field::DateField;
 use crate::components::icons::Icon;
 use crate::components::project_menu::ProjectField;
+use crate::i18n::{priority_label, tf, tr};
 use crate::{date, focus_selector, focus_selector_if_desktop, shorten};
 
 const PALETTE: [&str; 7] = [
@@ -74,12 +75,12 @@ pub fn ToastView(
                 button {
                     class: "toast-undo",
                     onclick: move |_| on_undo.call(input.clone()),
-                    "撤销"
+                    {tr("撤销", "Undo")}
                 }
             }
             button {
                 class: "toast-close",
-                aria_label: "关闭提示",
+                aria_label: tr("关闭提示", "Dismiss notification"),
                 onclick: move |_| on_dismiss.call(()),
                 Icon { name: "close", size: 14 }
             }
@@ -286,9 +287,9 @@ fn EditTodoModal(
             let violates_completion = todo_completed && !item.completed;
             let allowed = !cycle && !violates_completion;
             let reason = if cycle {
-                "会形成循环"
+                tr("会形成循环", "Creates a cycle")
             } else if violates_completion {
-                "任务未完成"
+                tr("任务未完成", "Task is not done")
             } else {
                 ""
             };
@@ -299,27 +300,35 @@ fn EditTodoModal(
     let selected_count = selected_todos.len();
     let dependents_count = dependent_todos.len();
     let dep_cand_empty_text = if dep_query.is_empty() {
-        "没有更多可添加的任务"
+        tr("没有更多可添加的任务", "No more tasks to add")
     } else {
-        "没有匹配的任务"
+        tr("没有匹配的任务", "No matching tasks")
     };
 
     // Clicking this card opens the full task editor for a new prerequisite;
     // saving it adds the new task to the selected prerequisites automatically.
     let create_card_title = if todo_completed {
-        "新建前置任务"
+        tr("新建前置任务", "New prerequisite")
     } else {
-        "创建依赖任务"
+        tr("创建依赖任务", "Create prerequisite task")
     };
     let create_card_sub = if todo_completed {
-        "已完成任务不能新增未完成前置".to_string()
+        tr(
+            "已完成任务不能新增未完成前置",
+            "A completed task cannot add an unfinished prerequisite",
+        )
+        .to_string()
     } else {
-        "打开任务编辑框，保存后自动选为前置依赖".to_string()
+        tr(
+            "打开任务编辑框，保存后自动选为前置依赖",
+            "Opens the task editor; saving adds it as a prerequisite",
+        )
+        .to_string()
     };
     let create_card_action = if todo_completed {
-        "任务已完成"
+        tr("任务已完成", "Task is done")
     } else {
-        "新建"
+        tr("新建", "New")
     };
     let create_card_class = if todo_completed {
         "dep-candidate dep-create disabled"
@@ -332,16 +341,16 @@ fn EditTodoModal(
             class: "modal-overlay",
             div { class: "modal-backdrop", onclick: move |_| { if !busy { on_close.call(()); } } }
 
-            div { class: "modal-card edit-modal", role: "dialog", aria_label: "编辑任务",
+            div { class: "modal-card edit-modal", role: "dialog", aria_label: tr("编辑任务", "Edit task"),
                 div { class: "modal-head",
                     div {
                         div { class: "modal-eyebrow", "EDIT TASK" }
-                        h2 { class: "modal-title", "编辑任务" }
+                        h2 { class: "modal-title", {tr("编辑任务", "Edit task")} }
                     }
                     button {
                         class: "icon-btn modal-close",
-                        title: "关闭",
-                        aria_label: "关闭",
+                        title: tr("关闭", "Close"),
+                        aria_label: tr("关闭", "Close"),
                         onclick: move |_| { if !busy { on_close.call(()); } },
                         Icon { name: "close", size: 18 }
                     }
@@ -375,7 +384,7 @@ fn EditTodoModal(
                     },
 
                     div { class: "field",
-                        label { class: "field-label", r#for: "edit-title", "任务标题" }
+                        label { class: "field-label", r#for: "edit-title", {tr("任务标题", "Title")} }
                         div { class: "title-input-wrap",
                             input {
                                 id: "edit-title",
@@ -384,7 +393,7 @@ fn EditTodoModal(
                                 maxlength: "{TITLE_MAX_CHARS}",
                                 autocomplete: "off",
                             autofocus: true,
-                                placeholder: "想完成什么？",
+                                placeholder: tr("想完成什么？", "What needs to be done?"),
                                 value: "{current_title}",
                                 oninput: move |event| {
                                     title.set(event.value());
@@ -396,23 +405,26 @@ fn EditTodoModal(
                                 class: if current_external { "external-toggle active" } else { "external-toggle" },
                                 role: "switch",
                                 aria_checked: if current_external { "true" } else { "false" },
-                                aria_label: "外部任务",
-                                title: "外部任务：依赖其他人或外部条件，自己无法直接推进",
+                                aria_label: tr("外部任务", "External task"),
+                                title: tr(
+                                    "外部任务：依赖其他人或外部条件，自己无法直接推进",
+                                    "External task: waits on other people or outside conditions and cannot be pushed directly",
+                                ),
                                 onclick: move |_| external.toggle(),
                                 Icon { name: "external", size: 12 }
-                                span { class: "external-toggle-tag", "外部" }
+                                span { class: "external-toggle-tag", {tr("外部", "External")} }
                             }
                         }
                     }
 
                     div { class: "field",
-                        label { class: "field-label", r#for: "edit-notes", "备注" }
+                        label { class: "field-label", r#for: "edit-notes", {tr("备注", "Notes")} }
                         textarea {
                             id: "edit-notes",
                             class: "text-input notes-input",
                             rows: "2",
                             maxlength: "{NOTES_MAX_CHARS}",
-                            placeholder: "补充细节、链接或下一步行动…",
+                            placeholder: tr("补充细节、链接或下一步行动…", "Add details, links or next steps…"),
                             value: "{current_notes}",
                             oninput: move |event| notes.set(event.value()),
                         }
@@ -427,10 +439,10 @@ fn EditTodoModal(
                         }
 
                         div { class: "field",
-                            label { class: "field-label", r#for: "edit-due", "截止日期" }
+                            label { class: "field-label", r#for: "edit-due", {tr("截止日期", "Due date")} }
                             DateField {
                                 id: "edit-due".to_string(),
-                                label: "截止日期".to_string(),
+                                label: tr("截止日期", "Due date").to_string(),
                                 value: current_due.clone(),
                                 today: today.clone(),
                                 compact: false,
@@ -458,7 +470,7 @@ fn EditTodoModal(
                                             }
                                         }
                                     },
-                                    "今天"
+                                    {tr("今天", "Today")}
                                 }
                                 button {
                                     r#type: "button",
@@ -474,7 +486,7 @@ fn EditTodoModal(
                                             }
                                         }
                                     },
-                                    "明天"
+                                    {tr("明天", "Tomorrow")}
                                 }
                                 if !current_due.is_empty() {
                                     button {
@@ -488,29 +500,29 @@ fn EditTodoModal(
                                                 risk_date.set(String::new());
                                             }
                                         },
-                                        "清除"
+                                        {tr("清除", "Clear")}
                                     }
                                 }
                             }
                         }
 
                         div { class: "field",
-                            label { class: "field-label", r#for: "edit-risk", "风险阈值日期" }
+                            label { class: "field-label", r#for: "edit-risk", {tr("风险阈值日期", "Risk threshold date")} }
                             DateField {
                                 id: "edit-risk".to_string(),
-                                label: "风险阈值".to_string(),
+                                label: tr("风险阈值", "Risk threshold").to_string(),
                                 value: current_risk.clone(),
                                 today: today.clone(),
                                 compact: false,
                                 on_change: move |value| risk_date.set(value),
                             }
-                            div { class: "field-note", "默认同截止日期，超期未完成标风险" }
+                            div { class: "field-note", {tr("默认同截止日期，超期未完成标风险", "Defaults to the due date; unfinished tasks past it are marked at risk")} }
                         }
                     }
 
                     div { class: "field",
-                        span { class: "field-label", "优先级" }
-                        div { class: "priority-picker", role: "group", aria_label: "优先级",
+                        span { class: "field-label", {tr("优先级", "Priority")} }
+                        div { class: "priority-picker", role: "group", aria_label: tr("优先级", "Priority"),
                             for level in Priority::ALL {
                                 button {
                                     key: "{level.as_str()}",
@@ -522,7 +534,10 @@ fn EditTodoModal(
                                     },
                                     onclick: move |_| priority.set(level),
                                     Icon { name: "flag", size: 14 }
-                                    span { "{level.label()}优先级" }
+                                    span { {tf(
+                                        format!("{}优先级", priority_label(level)),
+                                        format!("{} priority", priority_label(level)),
+                                    )} }
                                 }
                             }
                         }
@@ -531,18 +546,21 @@ fn EditTodoModal(
                     div { class: "field deps-field",
                         div { class: "field-label-row",
                             span { class: "field-label",
-                                if selected_count > 0 {
-                                    "前置依赖 · {selected_count}"
+                                {if selected_count > 0 {
+                                    tf(
+                                        format!("前置依赖 · {selected_count}"),
+                                        format!("Prerequisites · {selected_count}"),
+                                    )
                                 } else {
-                                    "前置依赖"
-                                }
+                                    tr("前置依赖", "Prerequisites").to_string()
+                                }}
                             }
-                            span { class: "field-hint", "必须先完成这些任务，当前任务才能完成" }
+                            span { class: "field-hint", {tr("必须先完成这些任务，当前任务才能完成", "These must be finished before this task can be completed")} }
                         }
 
                         div { class: "dep-selected",
                             if selected_todos.is_empty() {
-                                div { class: "dep-empty", "还没有前置依赖，这个任务可以直接完成。" }
+                                div { class: "dep-empty", {tr("还没有前置依赖，这个任务可以直接完成。", "No prerequisites yet; this task can be completed right away.")} }
                             }
                             for dep in selected_todos {
                                 {
@@ -563,8 +581,8 @@ fn EditTodoModal(
                                             button {
                                                 r#type: "button",
                                                 class: "dep-chip-remove",
-                                                title: "移除依赖",
-                                                aria_label: "移除依赖",
+                                                title: tr("移除依赖", "Remove prerequisite"),
+                                                aria_label: tr("移除依赖", "Remove prerequisite"),
                                                 onclick: move |_| {
                                                     let next: Vec<i64> = depends_on()
                                                         .into_iter()
@@ -587,7 +605,7 @@ fn EditTodoModal(
                                     id: "dep-search",
                                     r#type: "text",
                                     autocomplete: "off",
-                                    placeholder: "搜索要添加的任务…",
+                                    placeholder: tr("搜索要添加的任务…", "Search tasks to add…"),
                                     value: "{current_dep_search}",
                                     oninput: move |event| dep_search.set(event.value()),
                                     onkeydown: move |event| {
@@ -602,7 +620,11 @@ fn EditTodoModal(
                                     r#type: "button",
                                     class: "{create_card_class}",
                                     disabled: todo_completed,
-                                    title: if todo_completed { "已完成任务不能新增前置依赖" } else { "打开任务编辑框创建依赖任务" },
+                                    title: if todo_completed {
+                                        tr("已完成任务不能新增前置依赖", "A completed task cannot add prerequisites")
+                                    } else {
+                                        tr("打开任务编辑框创建依赖任务", "Open the task editor to create a prerequisite")
+                                    },
                                     onclick: move |_| {
                                         if !todo_completed {
                                             creating_task.set(true);
@@ -658,7 +680,13 @@ fn EditTodoModal(
                         if dependents_count > 0 {
                             div { class: "dependents-note",
                                 Icon { name: "graph", size: 13 }
-                                span { "被 {dependents_count} 个任务依赖：{dependents_text}" }
+                                span { {tf(
+                                    format!("被 {dependents_count} 个任务依赖：{dependents_text}"),
+                                    format!(
+                                        "Required by {dependents_count} task{}: {dependents_text}",
+                                        if dependents_count == 1 { "" } else { "s" }
+                                    ),
+                                )} }
                             }
                         }
                     }
@@ -683,7 +711,7 @@ fn EditTodoModal(
                                 }
                             },
                             Icon { name: "trash", size: 15 }
-                            if delete_armed { "再次点击确认删除" } else { "删除任务" }
+                            if delete_armed { {tr("再次点击确认删除", "Click again to confirm")} } else { {tr("删除任务", "Delete task")} }
                         }
                         div { class: "modal-foot-right",
                             button {
@@ -691,13 +719,13 @@ fn EditTodoModal(
                                 class: "btn-secondary",
                                 disabled: busy,
                                 onclick: move |_| { if !busy { on_close.call(()); } },
-                                "取消"
+                                {tr("取消", "Cancel")}
                             }
                             button {
                                 r#type: "submit",
                                 class: "btn-primary",
                                 disabled: busy,
-                                if busy { "保存中…" } else { "保存修改" }
+                                if busy { {tr("保存中…", "Saving…")} } else { {tr("保存修改", "Save changes")} }
                             }
                         }
                     }
@@ -766,16 +794,16 @@ fn CreateTaskModal(
 
             div { class: "modal-backdrop", onclick: move |_| { if !creating() { on_cancel.call(()); } } }
 
-            div { class: "modal-card create-modal", role: "dialog", aria_label: "创建依赖任务",
+            div { class: "modal-card create-modal", role: "dialog", aria_label: tr("创建依赖任务", "Create prerequisite task"),
                 div { class: "modal-head",
                     div {
                         div { class: "modal-eyebrow", "NEW PREREQUISITE" }
-                        h2 { class: "modal-title", "创建依赖任务" }
+                        h2 { class: "modal-title", {tr("创建依赖任务", "Create prerequisite task")} }
                     }
                     button {
                         class: "icon-btn modal-close",
-                        title: "关闭",
-                        aria_label: "关闭",
+                        title: tr("关闭", "Close"),
+                        aria_label: tr("关闭", "Close"),
                         onclick: move |_| { if !creating() { on_cancel.call(()); } },
                         Icon { name: "close", size: 18 }
                     }
@@ -830,12 +858,15 @@ fn CreateTaskModal(
                     div { class: "sync-intro",
                         span { class: "sync-intro-icon", Icon { name: "graph", size: 20 } }
                         p {
-                            "保存后会立即创建任务并自动选为当前任务的前置依赖；回到原任务编辑框后点击「保存修改」即可让依赖生效。"
+                            {tr(
+                                "保存后会立即创建任务并自动选为当前任务的前置依赖；回到原任务编辑框后点击「保存修改」即可让依赖生效。",
+                                "Saving creates the task and selects it as a prerequisite; click \"Save changes\" in the original editor to apply it."
+                            )}
                         }
                     }
 
                     div { class: "field",
-                        label { class: "field-label", r#for: "create-title", "任务标题" }
+                        label { class: "field-label", r#for: "create-title", {tr("任务标题", "Title")} }
                         div { class: "title-input-wrap",
                             input {
                                 id: "create-title",
@@ -843,7 +874,7 @@ fn CreateTaskModal(
                                 r#type: "text",
                                 maxlength: "{TITLE_MAX_CHARS}",
                                 autocomplete: "off",
-                                placeholder: "想完成什么？",
+                                placeholder: tr("想完成什么？", "What needs to be done?"),
                                 value: "{current_title}",
                                 oninput: move |event| {
                                     title.set(event.value());
@@ -855,23 +886,26 @@ fn CreateTaskModal(
                                 class: if current_external { "external-toggle active" } else { "external-toggle" },
                                 role: "switch",
                                 aria_checked: if current_external { "true" } else { "false" },
-                                aria_label: "外部任务",
-                                title: "外部任务：依赖其他人或外部条件，自己无法直接推进",
+                                aria_label: tr("外部任务", "External task"),
+                                title: tr(
+                                    "外部任务：依赖其他人或外部条件，自己无法直接推进",
+                                    "External task: waits on other people or outside conditions and cannot be pushed directly",
+                                ),
                                 onclick: move |_| external.toggle(),
                                 Icon { name: "external", size: 12 }
-                                span { class: "external-toggle-tag", "外部" }
+                                span { class: "external-toggle-tag", {tr("外部", "External")} }
                             }
                         }
                     }
 
                     div { class: "field",
-                        label { class: "field-label", r#for: "create-notes", "备注" }
+                        label { class: "field-label", r#for: "create-notes", {tr("备注", "Notes")} }
                         textarea {
                             id: "create-notes",
                             class: "text-input notes-input",
                             rows: "2",
                             maxlength: "{NOTES_MAX_CHARS}",
-                            placeholder: "补充细节、链接或下一步行动…",
+                            placeholder: tr("补充细节、链接或下一步行动…", "Add details, links or next steps…"),
                             value: "{current_notes}",
                             oninput: move |event| notes.set(event.value()),
                         }
@@ -886,10 +920,10 @@ fn CreateTaskModal(
                         }
 
                         div { class: "field",
-                            label { class: "field-label", r#for: "create-due", "截止日期" }
+                            label { class: "field-label", r#for: "create-due", {tr("截止日期", "Due date")} }
                             DateField {
                                 id: "create-due".to_string(),
-                                label: "截止日期".to_string(),
+                                label: tr("截止日期", "Due date").to_string(),
                                 value: current_due.clone(),
                                 today: today.clone(),
                                 compact: false,
@@ -917,7 +951,7 @@ fn CreateTaskModal(
                                             }
                                         }
                                     },
-                                    "今天"
+                                    {tr("今天", "Today")}
                                 }
                                 button {
                                     r#type: "button",
@@ -933,7 +967,7 @@ fn CreateTaskModal(
                                             }
                                         }
                                     },
-                                    "明天"
+                                    {tr("明天", "Tomorrow")}
                                 }
                                 if !current_due.is_empty() {
                                     button {
@@ -947,7 +981,7 @@ fn CreateTaskModal(
                                                 risk_date.set(String::new());
                                             }
                                         },
-                                        "清除"
+                                        {tr("清除", "Clear")}
                                     }
                                 }
                             }
@@ -956,12 +990,12 @@ fn CreateTaskModal(
 
                     div { class: "field",
                         div { class: "field-label-row",
-                            label { class: "field-label", r#for: "create-risk", "风险阈值日期" }
-                            span { class: "field-hint", "默认与截止日期一致；超过该日期仍未完成会标记为风险" }
+                            label { class: "field-label", r#for: "create-risk", {tr("风险阈值日期", "Risk threshold date")} }
+                            span { class: "field-hint", {tr("默认与截止日期一致；超过该日期仍未完成会标记为风险", "Defaults to the due date; unfinished tasks past it are marked at risk")} }
                         }
                         DateField {
                             id: "create-risk".to_string(),
-                            label: "风险阈值".to_string(),
+                            label: tr("风险阈值", "Risk threshold").to_string(),
                             value: current_risk.clone(),
                             today: today.clone(),
                             compact: false,
@@ -970,8 +1004,8 @@ fn CreateTaskModal(
                     }
 
                     div { class: "field",
-                        span { class: "field-label", "优先级" }
-                        div { class: "priority-picker", role: "group", aria_label: "优先级",
+                        span { class: "field-label", {tr("优先级", "Priority")} }
+                        div { class: "priority-picker", role: "group", aria_label: tr("优先级", "Priority"),
                             for level in Priority::ALL {
                                 button {
                                     key: "{level.as_str()}",
@@ -983,7 +1017,10 @@ fn CreateTaskModal(
                                     },
                                     onclick: move |_| priority.set(level),
                                     Icon { name: "flag", size: 14 }
-                                    span { "{level.label()}优先级" }
+                                    span { {tf(
+                                        format!("{}优先级", priority_label(level)),
+                                        format!("{} priority", priority_label(level)),
+                                    )} }
                                 }
                             }
                         }
@@ -997,20 +1034,20 @@ fn CreateTaskModal(
                     }
 
                     div { class: "modal-foot",
-                        span { class: "modal-foot-hint", "保存后自动选为前置依赖" }
+                        span { class: "modal-foot-hint", {tr("保存后自动选为前置依赖", "Saved as a prerequisite automatically")} }
                         div { class: "modal-foot-right",
                             button {
                                 r#type: "button",
                                 class: "btn-secondary",
                                 disabled: busy,
                                 onclick: move |_| { if !busy { on_cancel.call(()); } },
-                                "取消"
+                                {tr("取消", "Cancel")}
                             }
                             button {
                                 r#type: "submit",
                                 class: "btn-primary",
                                 disabled: busy,
-                                if busy { "创建中…" } else { "保存并设为前置" }
+                                if busy { {tr("创建中…", "Creating…")} } else { {tr("保存并设为前置", "Save as prerequisite")} }
                             }
                         }
                     }
@@ -1049,15 +1086,15 @@ fn ListFormModal(
     let preview_name = {
         let trimmed = current_name.trim();
         if trimmed.is_empty() {
-            "新项目".to_string()
+            tr("新项目", "New project").to_string()
         } else {
             trimmed.to_string()
         }
     };
     let heading = if is_edit {
-        "编辑项目"
+        tr("编辑项目", "Edit project")
     } else {
-        "新建项目"
+        tr("新建项目", "New project")
     };
     let eyebrow = if is_edit {
         "EDIT PROJECT"
@@ -1078,8 +1115,8 @@ fn ListFormModal(
                     }
                     button {
                         class: "icon-btn modal-close",
-                        title: "关闭",
-                        aria_label: "关闭",
+                        title: tr("关闭", "Close"),
+                        aria_label: tr("关闭", "Close"),
                         onclick: move |_| { if !busy { on_close.call(()); } },
                         Icon { name: "close", size: 18 }
                     }
@@ -1104,15 +1141,15 @@ fn ListFormModal(
                     },
 
                     div { class: "field",
-                        label { class: "field-label", r#for: "list-name", "项目名称" }
+                        label { class: "field-label", r#for: "list-name", {tr("项目名称", "Project name")} }
                         input {
                             id: "list-name",
                             class: "text-input title-input",
                             r#type: "text",
-                            maxlength: "24",
+                            maxlength: "{LIST_NAME_MAX_CHARS}",
                             autocomplete: "off",
                             autofocus: true,
-                            placeholder: "例如：阅读、健身、灵感",
+                            placeholder: tr("例如：阅读、健身、灵感", "e.g. Reading, Fitness, Ideas"),
                             value: "{current_name}",
                             oninput: move |event| {
                                 name.set(event.value());
@@ -1122,8 +1159,8 @@ fn ListFormModal(
                     }
 
                     div { class: "field",
-                        span { class: "field-label", "标识颜色" }
-                        div { class: "swatch-row", role: "group", aria_label: "项目颜色",
+                        span { class: "field-label", {tr("标识颜色", "Colour")} }
+                        div { class: "swatch-row", role: "group", aria_label: tr("项目颜色", "Project colour"),
                             for hex in PALETTE {
                                 button {
                                     key: "{hex}",
@@ -1131,7 +1168,7 @@ fn ListFormModal(
                                     class: if current_color == hex { "swatch active" } else { "swatch" },
                                     style: "background: {hex};",
                                     title: "{hex}",
-                                    aria_label: "选择颜色 {hex}",
+                                    aria_label: tf(format!("选择颜色 {hex}"), format!("Choose colour {hex}")),
                                     aria_pressed: current_color == hex,
                                     onclick: move |_| color.set(hex.to_string()),
                                     if current_color == hex {
@@ -1145,7 +1182,7 @@ fn ListFormModal(
                     div { class: "list-preview",
                         span { class: "list-dot", style: "background: {current_color};" }
                         span { class: "list-preview-name", "{preview_name}" }
-                        span { class: "list-preview-tag", "预览" }
+                        span { class: "list-preview-tag", {tr("预览", "Preview")} }
                     }
 
                     if let Some(message) = current_error {
@@ -1156,25 +1193,25 @@ fn ListFormModal(
                     }
 
                     div { class: "modal-foot",
-                        span { class: "modal-foot-hint", "项目只影响任务的分组，不会改变任务内容。" }
+                        span { class: "modal-foot-hint", {tr("项目只影响任务的分组，不会改变任务内容。", "Projects only group tasks; task content is not changed.")} }
                         div { class: "modal-foot-right",
                             button {
                                 r#type: "button",
                                 class: "btn-secondary",
                                 disabled: busy,
                                 onclick: move |_| { if !busy { on_close.call(()); } },
-                                "取消"
+                                {tr("取消", "Cancel")}
                             }
                             button {
                                 r#type: "submit",
                                 class: "btn-primary",
                                 disabled: busy,
                                 if busy {
-                                    "保存中…"
+                                    {tr("保存中…", "Saving…")}
                                 } else if is_edit {
-                                    "保存修改"
+                                    {tr("保存修改", "Save changes")}
                                 } else {
-                                    "创建项目"
+                                    {tr("创建项目", "Create project")}
                                 }
                             }
                         }
@@ -1195,9 +1232,19 @@ fn ConfirmDeleteListModal(
 ) -> Element {
     let list_name = list.name.clone();
     let detail = if task_count > 0 {
-        format!("其中的 {task_count} 个任务会被移动到「默认项目」，不会丢失。")
+        tf(
+            format!("其中的 {task_count} 个任务会被移动到「默认项目」，不会丢失。"),
+            format!(
+                "Its {task_count} task{} will be moved to \"Default project\" and nothing is lost.",
+                if task_count == 1 { "" } else { "s" }
+            ),
+        )
     } else {
-        "这个项目目前是空的，删除后无法恢复。".to_string()
+        tr(
+            "这个项目目前是空的，删除后无法恢复。",
+            "This project is empty. Deleting it cannot be undone.",
+        )
+        .to_string()
     };
 
     use_effect(move || focus_selector(".confirm-actions .btn-secondary"));
@@ -1207,10 +1254,10 @@ fn ConfirmDeleteListModal(
             class: "modal-overlay",
             div { class: "modal-backdrop", onclick: move |_| { if !busy { on_close.call(()); } } }
 
-            div { class: "modal-card confirm-modal", role: "dialog", aria_label: "删除项目",
+            div { class: "modal-card confirm-modal", role: "dialog", aria_label: tr("删除项目", "Delete project"),
                 div { class: "confirm-art warn", Icon { name: "trash", size: 26 } }
                 div { class: "modal-eyebrow", "DELETE PROJECT" }
-                h2 { class: "confirm-title", "删除项目「{list_name}」？" }
+                h2 { class: "confirm-title", {tf(format!("删除项目「{list_name}」？"), format!("Delete project \"{list_name}\""))} }
                 p { class: "confirm-body", "{detail}" }
                 div { class: "confirm-actions",
                     button {
@@ -1218,14 +1265,14 @@ fn ConfirmDeleteListModal(
                         class: "btn-secondary",
                         disabled: busy,
                         onclick: move |_| { if !busy { on_close.call(()); } },
-                        "取消"
+                        {tr("取消", "Cancel")}
                     }
                     button {
                         r#type: "button",
                         class: "btn-danger",
                         disabled: busy,
                         onclick: move |_| on_confirm.call(()),
-                        if busy { "删除中…" } else { "删除项目" }
+                        if busy { {tr("删除中…", "Deleting…")} } else { {tr("删除项目", "Delete project")} }
                     }
                 }
             }
@@ -1243,11 +1290,19 @@ fn ConfirmCompleteListModal(
 ) -> Element {
     let list_name = list.name.clone();
     let detail = if open_count > 0 {
-        format!(
-            "项目中的 {open_count} 个未完成任务会立即标记为已完成，包括仍有未完成前置依赖的任务。"
+        tf(
+            format!("项目中的 {open_count} 个未完成任务会立即标记为已完成，包括仍有未完成前置依赖的任务。"),
+            format!(
+                "The {open_count} unfinished task{} in this project will be marked as done immediately, including tasks still waiting on prerequisites.",
+                if open_count == 1 { "" } else { "s" }
+            ),
         )
     } else {
-        "这个项目目前没有未完成的任务。".to_string()
+        tr(
+            "这个项目目前没有未完成的任务。",
+            "This project has no unfinished tasks.",
+        )
+        .to_string()
     };
 
     use_effect(move || focus_selector(".confirm-actions .btn-secondary"));
@@ -1257,10 +1312,10 @@ fn ConfirmCompleteListModal(
             class: "modal-overlay",
             div { class: "modal-backdrop", onclick: move |_| { if !busy { on_close.call(()); } } }
 
-            div { class: "modal-card confirm-modal", role: "dialog", aria_label: "完成项目",
+            div { class: "modal-card confirm-modal", role: "dialog", aria_label: tr("完成项目", "Finish project"),
                 div { class: "confirm-art success", Icon { name: "check", size: 26 } }
                 div { class: "modal-eyebrow", "FINISH PROJECT" }
-                h2 { class: "confirm-title", "完成项目「{list_name}」？" }
+                h2 { class: "confirm-title", {tf(format!("完成项目「{list_name}」？"), format!("Finish project \"{list_name}\""))} }
                 p { class: "confirm-body", "{detail}" }
                 div { class: "confirm-actions",
                     button {
@@ -1268,14 +1323,14 @@ fn ConfirmCompleteListModal(
                         class: "btn-secondary",
                         disabled: busy,
                         onclick: move |_| { if !busy { on_close.call(()); } },
-                        "取消"
+                        {tr("取消", "Cancel")}
                     }
                     button {
                         r#type: "button",
                         class: "btn-primary",
                         disabled: busy,
                         onclick: move |_| on_confirm.call(()),
-                        if busy { "完成中…" } else { "完成项目" }
+                        if busy { {tr("完成中…", "Finishing…")} } else { {tr("完成项目", "Finish project")} }
                     }
                 }
             }
@@ -1297,25 +1352,25 @@ fn ConfirmClearCompletedModal(
             class: "modal-overlay",
             div { class: "modal-backdrop", onclick: move |_| { if !busy { on_close.call(()); } } }
 
-            div { class: "modal-card confirm-modal", role: "dialog", aria_label: "清除已完成任务",
+            div { class: "modal-card confirm-modal", role: "dialog", aria_label: tr("清除已完成任务", "Clear completed tasks"),
                 div { class: "confirm-art warn", Icon { name: "trash", size: 26 } }
                 div { class: "modal-eyebrow", "CLEAR COMPLETED" }
-                h2 { class: "confirm-title", "清除 {count} 项已完成任务？" }
-                p { class: "confirm-body", "这些记录会被永久删除，未完成的任务不会受到影响。此操作无法撤销。" }
+                h2 { class: "confirm-title", {tf(format!("清除 {count} 项已完成任务？"), format!("Clear {count} completed task{}?", if count == 1 { "" } else { "s" }))} }
+                p { class: "confirm-body", {tr("这些记录会被永久删除，未完成的任务不会受到影响。此操作无法撤销。", "These records will be deleted permanently. Unfinished tasks are not affected. This cannot be undone.")} }
                 div { class: "confirm-actions",
                     button {
                         r#type: "button",
                         class: "btn-secondary",
                         disabled: busy,
                         onclick: move |_| { if !busy { on_close.call(()); } },
-                        "取消"
+                        {tr("取消", "Cancel")}
                     }
                     button {
                         r#type: "button",
                         class: "btn-danger",
                         disabled: busy,
                         onclick: move |_| on_confirm.call(()),
-                        if busy { "清理中…" } else { "全部清除" }
+                        if busy { {tr("清理中…", "Clearing…")} } else { {tr("全部清除", "Clear all")} }
                     }
                 }
             }

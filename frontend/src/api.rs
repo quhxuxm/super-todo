@@ -1,5 +1,6 @@
 //! Typed wrappers around the JavaScript IPC bridge (`public/bridge.js`).
 
+use crate::i18n::{tf, tr};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use super_todo_core::{
@@ -25,22 +26,37 @@ struct BridgeResponse<T> {
 
 async fn call<T: DeserializeOwned>(cmd: &str, args: serde_json::Value) -> Result<T, String> {
     let args_json = args.to_string();
-    let raw = raw_invoke(cmd, &args_json).map_err(|error| js_error("无法调用桌面桥接", &error))?;
+    let raw = raw_invoke(cmd, &args_json).map_err(|error| {
+        js_error(
+            tr("无法调用桌面桥接", "Cannot reach the desktop bridge"),
+            &error,
+        )
+    })?;
     let promise: js_sys::Promise = raw.unchecked_into();
     let value = JsFuture::from(promise)
         .await
-        .map_err(|error| js_error("桥接调用失败", &error))?;
-    let payload = value
-        .as_string()
-        .ok_or_else(|| "桌面桥接返回了无法识别的内容".to_string())?;
-    let response: BridgeResponse<T> =
-        serde_json::from_str(&payload).map_err(|error| format!("无法解析后端响应：{error}"))?;
+        .map_err(|error| js_error(tr("桥接调用失败", "Bridge call failed"), &error))?;
+    let payload = value.as_string().ok_or_else(|| {
+        tr(
+            "桌面桥接返回了无法识别的内容",
+            "The desktop bridge returned unrecognized data",
+        )
+        .to_string()
+    })?;
+    let response: BridgeResponse<T> = serde_json::from_str(&payload).map_err(|error| {
+        tf(
+            format!("无法解析后端响应：{error}"),
+            format!("Could not parse the backend response: {error}"),
+        )
+    })?;
     if response.ok {
-        response.data.ok_or_else(|| "后端没有返回数据".to_string())
+        response
+            .data
+            .ok_or_else(|| tr("后端没有返回数据", "The backend returned no data").to_string())
     } else {
         Err(response
             .error
-            .unwrap_or_else(|| "发生了未知错误".to_string()))
+            .unwrap_or_else(|| tr("发生了未知错误", "An unknown error occurred").to_string()))
     }
 }
 
@@ -112,6 +128,11 @@ pub async fn github_sync_save_settings(
 
 pub async fn github_sync_now() -> Result<GithubSyncResult, String> {
     call("github_sync_now", json!({})).await
+}
+
+/// Tells the backend which language to use for its messages.
+pub async fn set_ui_language(lang: String) -> Result<String, String> {
+    call("set_ui_language", json!({ "lang": lang })).await
 }
 
 /// Saves a base64 PNG of the dependency graph and returns the file path.

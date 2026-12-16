@@ -13,7 +13,7 @@ use base64::Engine as _;
 use reqwest::header::ACCEPT;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use super_todo_core::{GithubSyncConfigView, GithubSyncSettingsInput};
+use super_todo_core::{tf, tr, GithubSyncConfigView, GithubSyncSettingsInput};
 
 pub const BACKUP_FILE_NAME: &str = "super-todo.db.b64";
 pub const DEFAULT_BRANCH: &str = "main";
@@ -73,9 +73,19 @@ impl GithubSyncStore {
 
     pub fn load(path: PathBuf) -> Result<Self, String> {
         let raw =
-            fs::read_to_string(&path).map_err(|error| format!("无法读取同步配置：{error}"))?;
+            fs::read_to_string(&path).map_err(|error| {
+        tf(
+            format!("无法读取同步配置：{error}"),
+            format!("Could not read the sync settings: {error}"),
+        )
+    })?;
         let mut config: StoredConfig =
-            serde_json::from_str(&raw).map_err(|error| format!("同步配置格式无效：{error}"))?;
+            serde_json::from_str(&raw).map_err(|error| {
+        tf(
+            format!("同步配置格式无效：{error}"),
+            format!("Invalid sync settings format: {error}"),
+        )
+    })?;
         // Configs from the removed Gist mode have no repository; keep them from
         // launching automatic uploads that can never succeed.
         if config.enabled && config.repository.is_none() {
@@ -125,14 +135,22 @@ impl GithubSyncStore {
             .as_ref()
             .is_some_and(|stored| !stored.trim().is_empty());
         if input.enabled && !has_token {
-            return Err("启用 GitHub 同步前，请先填写访问令牌".to_string());
+            return Err(tr(
+                "启用 GitHub 同步前，请先填写访问令牌",
+                "Enter an access token before enabling GitHub sync",
+            )
+            .to_string());
         }
 
         let repository = normalize_repository(&input.repository)?;
         let branch = normalize_branch(&input.branch)?;
         let path = normalize_path(&input.path)?;
         if input.enabled && repository.is_none() {
-            return Err("启用仓库同步前，请填写仓库，例如 owner/repo".to_string());
+            return Err(tr(
+                "启用仓库同步前，请填写仓库，例如 owner/repo",
+                "Enter a repository such as owner/repo before enabling sync",
+            )
+            .to_string());
         }
 
         let changed = repository != self.config.repository
@@ -160,7 +178,11 @@ impl GithubSyncStore {
     /// reason why syncing is not available right now.
     pub fn sync_target(&self) -> Result<SyncTarget, String> {
         if !self.config.enabled {
-            return Err("请先在同步设置中启用 GitHub 同步".to_string());
+            return Err(tr(
+                "请先在同步设置中启用 GitHub 同步",
+                "Enable GitHub sync in the sync settings first",
+            )
+            .to_string());
         }
         let Some(token) = self
             .config
@@ -169,10 +191,14 @@ impl GithubSyncStore {
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
         else {
-            return Err("尚未配置 GitHub 访问令牌".to_string());
+            return Err(tr("尚未配置 GitHub 访问令牌", "No GitHub access token is configured").to_string());
         };
         let Some(repository) = self.config.repository.clone() else {
-            return Err("尚未配置同步仓库，请填写 owner/repo".to_string());
+            return Err(tr(
+                "尚未配置同步仓库，请填写 owner/repo",
+                "No sync repository is configured; enter owner/repo",
+            )
+            .to_string());
         };
         Ok(SyncTarget {
             token: token.to_string(),
@@ -210,18 +236,38 @@ impl GithubSyncStore {
 
     fn persist(&self) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|error| format!("无法创建同步配置目录：{error}"))?;
+            fs::create_dir_all(parent).map_err(|error| {
+            tf(
+                format!("无法创建同步配置目录：{error}"),
+                format!("Could not create the sync settings directory: {error}"),
+            )
+        })?;
         }
         let payload = serde_json::to_vec_pretty(&self.config)
-            .map_err(|error| format!("无法序列化同步配置：{error}"))?;
+            .map_err(|error| {
+                tf(
+                    format!("无法序列化同步配置：{error}"),
+                    format!("Could not serialize the sync settings: {error}"),
+                )
+            })?;
         let temp_path = self.path.with_extension("json.tmp");
-        fs::write(&temp_path, payload).map_err(|error| format!("无法写入同步配置：{error}"))?;
+        fs::write(&temp_path, payload).map_err(|error| {
+            tf(
+                format!("无法写入同步配置：{error}"),
+                format!("Could not write the sync settings: {error}"),
+            )
+        })?;
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))
-                .map_err(|error| format!("无法设置同步配置权限：{error}"))?;
+                .map_err(|error| {
+                tf(
+                    format!("无法设置同步配置权限：{error}"),
+                    format!("Could not set sync settings permissions: {error}"),
+                )
+            })?;
         }
 
         match fs::rename(&temp_path, &self.path) {
@@ -232,10 +278,18 @@ impl GithubSyncStore {
                 if cfg!(windows) && self.path.exists() {
                     let _ = fs::remove_file(&self.path);
                     fs::rename(&temp_path, &self.path)
-                        .map_err(|error| format!("无法保存同步配置：{error}"))
+                        .map_err(|error| {
+                tf(
+                    format!("无法保存同步配置：{error}"),
+                    format!("Could not save the sync settings: {error}"),
+                )
+            })
                 } else {
                     let _ = fs::remove_file(&temp_path);
-                    Err(format!("无法保存同步配置：{error}"))
+                    Err(tf(
+                format!("无法保存同步配置：{error}"),
+                format!("Could not save the sync settings: {error}"),
+            ))
                 }
             }
         }
@@ -269,7 +323,7 @@ fn normalize_repository(raw: &str) -> Result<Option<String>, String> {
         || !is_github_name(owner)
         || !is_github_name(repo)
     {
-        return Err("仓库格式不正确，应为 owner/repo".to_string());
+        return Err(tr("仓库格式不正确，应为 owner/repo", "Invalid repository format; use owner/repo").to_string());
     }
     Ok(Some(format!("{owner}/{repo}")))
 }
@@ -294,7 +348,7 @@ fn normalize_branch(raw: &str) -> Result<Option<String>, String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '@'));
     if !valid {
-        return Err("分支名称格式不正确".to_string());
+        return Err(tr("分支名称格式不正确", "Invalid branch name").to_string());
     }
     Ok(Some(value.to_string()))
 }
@@ -314,7 +368,7 @@ fn normalize_path(raw: &str) -> Result<Option<String>, String> {
                 })
         });
     if !valid {
-        return Err("仓库文件路径格式不正确".to_string());
+        return Err(tr("仓库文件路径格式不正确", "Invalid repository file path").to_string());
     }
     Ok(Some(value.to_string()))
 }
@@ -378,7 +432,12 @@ pub fn client() -> Result<reqwest::Client, String> {
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(45))
         .build()
-        .map_err(|error| format!("无法初始化网络客户端：{error}"))
+        .map_err(|error| {
+            tf(
+                format!("无法初始化网络客户端：{error}"),
+                format!("Could not initialize the network client: {error}"),
+            )
+        })
 }
 
 impl SyncTarget {
@@ -418,7 +477,12 @@ pub async fn remote_sha(
     let body = existing
         .text()
         .await
-        .map_err(|error| format!("读取 GitHub 响应失败：{error}"))?;
+        .map_err(|error| {
+            tf(
+                format!("读取 GitHub 响应失败：{error}"),
+                format!("Could not read the GitHub response: {error}"),
+            )
+        })?;
     if status == StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -426,12 +490,17 @@ pub async fn remote_sha(
         return Err(describe_github_error(status, &body));
     }
     let parsed: RepositoryContentResponse =
-        serde_json::from_str(&body).map_err(|error| format!("无法解析仓库文件信息：{error}"))?;
+        serde_json::from_str(&body).map_err(|error| {
+        tf(
+            format!("无法解析仓库文件信息：{error}"),
+            format!("Could not parse the repository file info: {error}"),
+        )
+    })?;
     if parsed.kind != "file"
         || parsed.sha.len() != 40
         || !parsed.sha.bytes().all(|c| c.is_ascii_hexdigit())
     {
-        return Err("GitHub 备份路径必须指向文件".to_string());
+        return Err(tr("GitHub 备份路径必须指向文件", "The GitHub backup path must point to a file").to_string());
     }
     Ok(Some(parsed.sha))
 }
@@ -478,7 +547,7 @@ fn decode_backup(body: &[u8]) -> Result<Vec<u8>, String> {
         .collect();
     base64::engine::general_purpose::STANDARD
         .decode(encoded)
-        .map_err(|_| "GitHub 备份的 Base64 格式无效".to_string())
+        .map_err(|_| tr("GitHub 备份的 Base64 格式无效", "The GitHub backup is not valid Base64").to_string())
 }
 
 pub async fn upload_snapshot(
@@ -502,7 +571,12 @@ pub async fn upload_snapshot(
     let body = response
         .text()
         .await
-        .map_err(|error| format!("读取 GitHub 响应失败：{error}"))?;
+        .map_err(|error| {
+            tf(
+                format!("读取 GitHub 响应失败：{error}"),
+                format!("Could not read the GitHub response: {error}"),
+            )
+        })?;
     if !status.is_success() {
         return Err(describe_github_error(status, &body));
     }
@@ -510,7 +584,7 @@ pub async fn upload_snapshot(
     let content = serde_json::from_str::<RepositoryWriteResponse>(&body)
         .ok()
         .and_then(|value| value.content)
-        .ok_or_else(|| "GitHub 未返回上传后的文件信息".to_string())?;
+        .ok_or_else(|| tr("GitHub 未返回上传后的文件信息", "GitHub did not return file info after upload").to_string())?;
     let mut outcome = target.outcome();
     if !content.html_url.trim().is_empty() {
         outcome.url = content.html_url;
@@ -520,11 +594,11 @@ pub async fn upload_snapshot(
 
 fn network_error(error: &reqwest::Error) -> String {
     if error.is_timeout() {
-        "连接 GitHub 超时，请检查网络后重试".to_string()
+        tr("连接 GitHub 超时，请检查网络后重试", "Connecting to GitHub timed out; check your network and retry").to_string()
     } else if error.is_connect() {
-        "无法连接 GitHub，请检查网络后重试".to_string()
+        tr("无法连接 GitHub，请检查网络后重试", "Could not reach GitHub; check your network and retry").to_string()
     } else {
-        format!("请求 GitHub 失败：{error}")
+        tf(format!("请求 GitHub 失败：{error}"), format!("GitHub request failed: {error}"))
     }
 }
 
@@ -535,27 +609,44 @@ fn describe_github_error(status: StatusCode, body: &str) -> String {
     let detail = if message.trim().is_empty() {
         String::new()
     } else {
-        format!("：{}", message.trim())
+        tf(format!("：{}", message.trim()), format!(": {}", message.trim()))
     };
     match status.as_u16() {
-        401 => "GitHub 令牌无效或已过期（HTTP 401），请重新生成并更新访问令牌".to_string(),
+        401 => tr(
+            "GitHub 令牌无效或已过期（HTTP 401），请重新生成并更新访问令牌",
+            "The GitHub token is invalid or expired (HTTP 401); generate a new one and update it",
+        )
+        .to_string(),
         403 => {
             if message.to_ascii_lowercase().contains("rate limit") {
-                "GitHub API 请求过于频繁，请稍后再试".to_string()
+                tr("GitHub API 请求过于频繁，请稍后再试", "GitHub API rate limit reached; try again later").to_string()
             } else {
-                format!(
-                    "GitHub 拒绝访问（HTTP 403），请确认令牌具有该仓库的 Contents 读写权限{detail}"
+                tf(
+                    format!("GitHub 拒绝访问（HTTP 403），请确认令牌具有该仓库的 Contents 读写权限{detail}"),
+                    format!("GitHub denied access (HTTP 403); make sure the token has Contents read/write access to this repository{detail}"),
                 )
             }
         }
         404 => {
-            format!("找不到仓库、分支或文件（HTTP 404），请检查 owner/repo、分支和文件路径{detail}")
+            tf(
+                format!("找不到仓库、分支或文件（HTTP 404），请检查 owner/repo、分支和文件路径{detail}"),
+                format!("Repository, branch or file not found (HTTP 404); check owner/repo, branch and file path{detail}"),
+            )
         }
-        409 => format!("GitHub 仓库当前为空或发生冲突（HTTP 409）{detail}"),
+        409 => tf(
+            format!("GitHub 仓库当前为空或发生冲突（HTTP 409）{detail}"),
+            format!("The GitHub repository is empty or conflicted (HTTP 409){detail}"),
+        ),
         422 => {
-            format!("GitHub 拒绝了仓库同步请求（HTTP 422），请确认分支已存在且文件路径有效{detail}")
+            tf(
+                format!("GitHub 拒绝了仓库同步请求（HTTP 422），请确认分支已存在且文件路径有效{detail}"),
+                format!("GitHub rejected the sync request (HTTP 422); make sure the branch exists and the file path is valid{detail}"),
+            )
         }
-        _ => format!("GitHub 同步失败（HTTP {}）{detail}", status.as_u16()),
+        _ => tf(
+            format!("GitHub 同步失败（HTTP {}）{detail}", status.as_u16()),
+            format!("GitHub sync failed (HTTP {}){detail}", status.as_u16()),
+        ),
     }
 }
 

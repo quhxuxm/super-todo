@@ -3,6 +3,7 @@ use super_todo_core::{is_at_risk, Priority, Todo, TodoList};
 
 use crate::components::icons::Icon;
 use crate::date;
+use crate::i18n::{tf, tr};
 
 #[component]
 pub fn TaskRow(
@@ -32,23 +33,29 @@ pub fn TaskRow(
 
     let is_blocked = !completed && !blocked_names.is_empty();
     let blocked_tip = if is_blocked {
-        format!("先完成前置任务：{}", blocked_names.join("、"))
+        tf(
+            format!("先完成前置任务：{}", blocked_names.join("、")),
+            format!(
+                "Finish the prerequisites first: {}",
+                blocked_names.join(", ")
+            ),
+        )
     } else {
         String::new()
     };
     let check_title = if completed {
-        "标记为未完成".to_string()
+        tr("标记为未完成", "Mark as not done").to_string()
     } else if is_blocked {
         blocked_tip.clone()
     } else {
-        "标记为已完成".to_string()
+        tr("标记为已完成", "Mark as done").to_string()
     };
     let check_label = if completed {
-        "标记为未完成"
+        tr("标记为未完成", "Mark as not done")
     } else if is_blocked {
-        "被前置任务阻塞"
+        tr("被前置任务阻塞", "Blocked by prerequisites")
     } else {
-        "标记为已完成"
+        tr("标记为已完成", "Mark as done")
     };
 
     let (due_label, due_state) = match todo.due_date.as_deref() {
@@ -129,9 +136,14 @@ pub fn TaskRow(
                 if show_meta {
                     div { class: "task-meta",
                         if todo.external {
-                            span { class: "pill pill-external", title: "外部任务：依赖其他人或外部条件",
+                            span {
+                                class: "pill pill-external",
+                                title: tr(
+                                    "外部任务：依赖其他人或外部条件",
+                                    "External task: waits on other people or outside conditions",
+                                ),
                                 Icon { name: "external", size: 11 }
-                                "外部"
+                                {tr("外部", "External")}
                             }
                         }
                         if completed {
@@ -142,22 +154,38 @@ pub fn TaskRow(
                         if is_blocked {
                             span { class: "pill dep-blocked", title: "{blocked_tip}",
                                 Icon { name: "lock", size: 11 }
-                                "等待 {blocked_names.len()} 项前置"
+                                {tf(
+                                    format!("等待 {} 项前置", blocked_names.len()),
+                                    format!(
+                                        "Waiting on {} prerequisite{}",
+                                        blocked_names.len(),
+                                        if blocked_names.len() == 1 { "" } else { "s" }
+                                    ),
+                                )}
                             }
                         } else if !completed && prerequisite_count > 0 {
                             span { class: "pill dep-ready",
                                 Icon { name: "check", size: 11 }
-                                "前置已就绪"
+                                {tr("前置已就绪", "Prerequisites ready")}
                             }
                         }
                         if dependent_count > 0 {
                             span { class: "pill dep-dependent",
                                 Icon { name: "graph", size: 11 }
-                                "被 {dependent_count} 项依赖"
+                                {tf(
+                                    format!("被 {dependent_count} 项依赖"),
+                                    format!(
+                                        "{} dependent{}",
+                                        dependent_count,
+                                        if dependent_count == 1 { "" } else { "s" }
+                                    ),
+                                )}
                             }
                         }
                         if let (Some(label), Some(risk)) = (risk_label, risk_date) {
-                            span { class: "pill risk-pill", title: "风险阈值：{risk}",
+                            span {
+                                class: "pill risk-pill",
+                                title: tf(format!("风险阈值：{risk}"), format!("Risk threshold: {risk}")),
                                 Icon { name: "alert", size: 11 }
                                 "{label}"
                             }
@@ -174,10 +202,10 @@ pub fn TaskRow(
                             span { class: "pill due-{state}", Icon { name: "calendar", size: 11 } "{label}" }
                         }
                         if priority == Priority::High {
-                            span { class: "pill prio-high", Icon { name: "flag", size: 11 } "高优先" }
+                            span { class: "pill prio-high", Icon { name: "flag", size: 11 } {tr("高优先", "High")} }
                         }
                         if priority == Priority::Low && !completed {
-                            span { class: "pill prio-low", Icon { name: "flag", size: 11 } "低优先" }
+                            span { class: "pill prio-low", Icon { name: "flag", size: 11 } {tr("低优先", "Low")} }
                         }
                     }
                 }
@@ -186,15 +214,15 @@ pub fn TaskRow(
             div { class: "task-actions",
                 button {
                     class: "icon-btn task-action",
-                    title: "编辑任务",
-                    aria_label: "编辑任务",
+                    title: tr("编辑任务", "Edit task"),
+                    aria_label: tr("编辑任务", "Edit task"),
                     onclick: move |_| on_edit.call(todo.clone()),
                     Icon { name: "edit", size: 15 }
                 }
                 button {
                     class: "icon-btn task-action danger",
-                    title: "删除任务",
-                    aria_label: "删除任务",
+                    title: tr("删除任务", "Delete task"),
+                    aria_label: tr("删除任务", "Delete task"),
                     onclick: move |_| on_delete.call(id),
                     Icon { name: "trash", size: 15 }
                 }

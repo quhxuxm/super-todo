@@ -8,6 +8,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use crate::components::icons::Icon;
 use crate::components::project_menu::ProjectMenu;
 use crate::components::theme_modal::Theme;
+use crate::i18n::{current_lang, tf, tr};
 
 #[wasm_bindgen]
 extern "C" {
@@ -36,15 +37,16 @@ pub fn Sidebar(
     on_delete_list: EventHandler<TodoList>,
     on_open_sync: EventHandler<()>,
     on_open_theme: EventHandler<()>,
+    on_open_language: EventHandler<()>,
 ) -> Element {
     let mut collapsed = use_signal(|| sidebar_collapsed());
     let mut config_menu = use_signal(|| false);
     let mut project_filter = use_signal(String::new);
     let is_collapsed = collapsed();
     let toggle_label = if is_collapsed {
-        "展开侧栏"
+        tr("展开侧栏", "Expand sidebar")
     } else {
-        "收起侧栏"
+        tr("收起侧栏", "Collapse sidebar")
     };
     let toggle_icon = if is_collapsed {
         "chevron-right"
@@ -83,17 +85,25 @@ pub fn Sidebar(
     let (sync_class, sync_label, sync_title) = if !sync_config.enabled {
         (
             "sync-idle",
-            "仅保存在本机 · 同步设置".to_string(),
-            "打开 GitHub 同步设置".to_string(),
+            tr("仅保存在本机 · 同步设置", "Local only · sync settings").to_string(),
+            tr("打开 GitHub 同步设置", "Open GitHub sync settings").to_string(),
         )
     } else if sync_running {
         (
             "sync-running",
-            "正在与 GitHub 同步…".to_string(),
-            "正在上传本地 SQLite 备份".to_string(),
+            tr("正在与 GitHub 同步…", "Syncing with GitHub…").to_string(),
+            tr(
+                "正在上传本地 SQLite 备份",
+                "Uploading the local SQLite backup",
+            )
+            .to_string(),
         )
     } else if let Some(message) = sync_config.last_sync_error.clone() {
-        ("sync-error", "GitHub 同步失败 · 查看".to_string(), message)
+        (
+            "sync-error",
+            tr("GitHub 同步失败 · 查看", "GitHub sync failed · view").to_string(),
+            message,
+        )
     } else if sync_config.last_sync_at.is_some() {
         let when = sync_config
             .last_sync_at
@@ -101,22 +111,41 @@ pub fn Sidebar(
             .unwrap_or_default();
         (
             "sync-ok",
-            "Git 仓库已同步".to_string(),
-            format!("上次同步：{when}"),
+            tr("Git 仓库已同步", "Git repo synced").to_string(),
+            tf(format!("上次同步：{when}"), format!("Last synced: {when}")),
         )
     } else {
         (
             "sync-idle",
-            "GitHub 同步已开启 · 待同步".to_string(),
-            "打开同步设置并开始同步".to_string(),
+            tr("GitHub 同步已开启 · 待同步", "GitHub sync on · pending").to_string(),
+            tr(
+                "打开同步设置并开始同步",
+                "Open sync settings and start syncing",
+            )
+            .to_string(),
         )
     };
     let nav = [
-        (View::All, "all", "全部任务", counts.all),
-        (View::Today, "today", "今天", counts.today),
-        (View::Upcoming, "upcoming", "即将到来", counts.upcoming),
-        (View::Graph, "graph", "依赖图谱", graph.involved_tasks),
-        (View::Completed, "completed", "已完成", counts.completed),
+        (View::All, "all", tr("全部任务", "All tasks"), counts.all),
+        (View::Today, "today", tr("今天", "Today"), counts.today),
+        (
+            View::Upcoming,
+            "upcoming",
+            tr("即将到来", "Upcoming"),
+            counts.upcoming,
+        ),
+        (
+            View::Graph,
+            "graph",
+            tr("依赖图谱", "Dependency graph"),
+            graph.involved_tasks,
+        ),
+        (
+            View::Completed,
+            "completed",
+            tr("已完成", "Completed"),
+            counts.completed,
+        ),
     ];
 
     let menu_open = config_menu();
@@ -161,8 +190,8 @@ pub fn Sidebar(
             }
 
             div { class: "sidebar-scroll",
-                nav { class: "sidebar-section", aria_label: "智能视图",
-                    div { class: "section-caption", "智能视图" }
+                nav { class: "sidebar-section", aria_label: tr("智能视图", "Smart views"),
+                    div { class: "section-caption", {tr("智能视图", "Smart views")} }
                     for item in nav {
                         {
                             let (view, icon, label, count) = item;
@@ -190,15 +219,26 @@ pub fn Sidebar(
                 div { class: "sidebar-section lists-section",
                     div { class: "section-heading",
                         span { class: "section-title",
-                            span { class: "section-caption", "我的项目" }
+                            span { class: "section-caption", {tr("我的项目", "My projects")} }
                             if many_projects {
-                                span { class: "section-count", title: "共 {lists.len()} 个项目", "{lists.len()}" }
+                                span {
+                                    class: "section-count",
+                                    title: tf(
+                                        format!("共 {} 个项目", lists.len()),
+                                        format!(
+                                            "{} project{} in total",
+                                            lists.len(),
+                                            if lists.len() == 1 { "" } else { "s" }
+                                        ),
+                                    ),
+                                    "{lists.len()}"
+                                }
                             }
                         }
                         button {
                             class: "icon-btn sidebar-add",
-                            title: "新建项目",
-                            aria_label: "新建项目",
+                            title: tr("新建项目", "New project"),
+                            aria_label: tr("新建项目", "New project"),
                             onclick: move |_| {
                                 project_filter.set(String::new());
                                 on_new_list.call(());
@@ -212,8 +252,8 @@ pub fn Sidebar(
                             Icon { name: "search", size: 13 }
                             input {
                                 r#type: "text",
-                                placeholder: "筛选项目",
-                                aria_label: "筛选项目",
+                                placeholder: tr("筛选项目", "Filter projects"),
+                                aria_label: tr("筛选项目", "Filter projects"),
                                 autocomplete: "off",
                                 spellcheck: "false",
                                 value: "{project_filter}",
@@ -257,16 +297,16 @@ pub fn Sidebar(
                                     div { class: "list-actions",
                                         button {
                                             class: "icon-btn list-action",
-                                            title: "编辑项目",
-                                            aria_label: "编辑项目",
+                                            title: tr("编辑项目", "Edit project"),
+                                            aria_label: tr("编辑项目", "Edit project"),
                                             onclick: move |_| on_edit_list.call(edit_value.clone()),
                                             Icon { name: "edit", size: 13 }
                                         }
                                         if can_delete {
                                             button {
                                                 class: "icon-btn list-action danger",
-                                                title: "删除项目",
-                                                aria_label: "删除项目",
+                                                title: tr("删除项目", "Delete project"),
+                                                aria_label: tr("删除项目", "Delete project"),
                                                 onclick: move |_| on_delete_list.call(delete_value.clone()),
                                                 Icon { name: "trash", size: 13 }
                                             }
@@ -277,7 +317,7 @@ pub fn Sidebar(
                         }
                     }
                     if visible_lists.is_empty() {
-                        div { class: "project-empty", "没有匹配的项目" }
+                        div { class: "project-empty", {tr("没有匹配的项目", "No matching projects")} }
                     }
                     }
                 }
@@ -296,36 +336,54 @@ pub fn Sidebar(
                     button {
                         class: if menu_open { "config-foot open" } else { "config-foot" },
                         r#type: "button",
-                        title: "打开设置",
-                        aria_label: "打开设置",
+                        title: tr("打开设置", "Open settings"),
+                        aria_label: tr("打开设置", "Open settings"),
                         aria_haspopup: "menu",
                         aria_expanded: if menu_open { "true" } else { "false" },
                         aria_controls: "config-menu",
                         onclick: move |_| config_menu.set(!menu_open),
                         span { class: "config-foot-icon", aria_hidden: "true", Icon { name: "settings", size: 15 } }
-                        span { class: "config-foot-label", "设置" }
+                        span { class: "config-foot-label", {tr("设置", "Settings")} }
                         span { class: "config-foot-chevron", aria_hidden: "true",
                             Icon { name: "chevron-up", size: 13 }
                         }
                     }
                     if menu_open {
-                        div { class: "config-menu", id: "config-menu", role: "menu", aria_label: "设置",
+                        div { class: "config-menu", id: "config-menu", role: "menu", aria_label: tr("设置", "Settings"),
                             button {
                                 class: "config-item",
                                 r#type: "button",
                                 role: "menuitem",
-                                title: "选择 GitHub 或 VS Code 风格",
+                                title: tr("选择 GitHub 或 VS Code 风格", "Choose a GitHub or VS Code theme"),
                                 onclick: move |_| {
                                     config_menu.set(false);
                                     on_open_theme.call(());
                                 },
                                 span { class: "status-dot theme-dot" }
                                 span { class: "config-item-copy",
-                                    span { class: "config-item-title", "界面风格" }
+                                    span { class: "config-item-title", {tr("界面风格", "Appearance")} }
                                     span { class: "config-item-value", "{theme.label()}" }
                                 }
                                 span { class: "config-item-icon", aria_hidden: "true",
                                     Icon { name: "palette", size: 15 }
+                                }
+                            }
+                            button {
+                                class: "config-item",
+                                r#type: "button",
+                                role: "menuitem",
+                                title: tr("选择界面语言", "Choose interface language"),
+                                onclick: move |_| {
+                                    config_menu.set(false);
+                                    on_open_language.call(());
+                                },
+                                span { class: "status-dot lang-dot" }
+                                span { class: "config-item-copy",
+                                    span { class: "config-item-title", {tr("界面语言", "Language")} }
+                                    span { class: "config-item-value", "{current_lang().label()}" }
+                                }
+                                span { class: "config-item-icon", aria_hidden: "true",
+                                    Icon { name: "language", size: 15 }
                                 }
                             }
                             button {
@@ -339,7 +397,7 @@ pub fn Sidebar(
                                 },
                                 span { class: "status-dot" }
                                 span { class: "config-item-copy",
-                                    span { class: "config-item-title", "GitHub 同步" }
+                                    span { class: "config-item-title", {tr("GitHub 同步", "GitHub sync")} }
                                     span { class: "config-item-value", "{sync_label}" }
                                 }
                                 span { class: "config-item-icon", aria_hidden: "true",
@@ -375,14 +433,22 @@ fn ProgressCard(lists: Vec<TodoList>, todos: Vec<Todo>, default_project: Option<
     let scope_name = lists
         .iter()
         .find(|list| Some(list.id) == project)
-        .map_or("整体进度", |list| list.name.as_str());
+        .map_or(tr("整体进度", "Overall progress"), |list| {
+            list.name.as_str()
+        });
     let is_open = menu_open();
     let mut choose = move |id| {
         selected_project.set(id);
         menu_open.set(false);
         crate::focus_selector("#progress-scope-trigger");
     };
-    let note = format!("已完成 {done} / {total} 项任务");
+    let note = tf(
+        format!("已完成 {done} / {total} 项任务"),
+        format!(
+            "{done} of {total} task{} done",
+            if total == 1 { "" } else { "s" }
+        ),
+    );
 
     rsx! {
         div { class: if is_open { "progress-card menu-open" } else { "progress-card" },
@@ -391,7 +457,10 @@ fn ProgressCard(lists: Vec<TodoList>, todos: Vec<Todo>, default_project: Option<
                     id: "progress-scope-trigger",
                     class: "progress-label",
                     r#type: "button",
-                    aria_label: "选择进度范围，当前：{scope_name}",
+                    aria_label: tf(
+                        format!("选择进度范围，当前：{scope_name}"),
+                        format!("Choose progress scope, current: {scope_name}"),
+                    ),
                     aria_haspopup: "menu",
                     aria_expanded: if is_open { "true" } else { "false" },
                     aria_controls: "progress-scope-menu",
@@ -407,7 +476,7 @@ fn ProgressCard(lists: Vec<TodoList>, todos: Vec<Todo>, default_project: Option<
             if is_open {
                 ProjectMenu {
                     id: "progress-scope-menu".to_string(),
-                    label: "进度范围".to_string(),
+                    label: tr("进度范围", "Progress scope").to_string(),
                     lists: lists.clone(),
                     selected: project,
                     include_all: true,
@@ -417,7 +486,7 @@ fn ProgressCard(lists: Vec<TodoList>, todos: Vec<Todo>, default_project: Option<
             div {
                 class: "progress-track",
                 role: "progressbar",
-                aria_label: "任务完成进度",
+                aria_label: tr("任务完成进度", "Task completion progress"),
                 aria_valuenow: "{percent}",
                 aria_valuetext: "{note}",
                 div { class: "progress-fill", style: "width: {percent}%;" }

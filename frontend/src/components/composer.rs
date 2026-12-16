@@ -4,6 +4,7 @@ use super_todo_core::{Priority, TodoList};
 use crate::components::date_field::DateField;
 use crate::components::icons::Icon;
 use crate::components::project_menu::ProjectField;
+use crate::i18n::{priority_label, tf, tr};
 
 #[component]
 pub fn Composer(
@@ -52,7 +53,7 @@ pub fn Composer(
                     class: "btn-primary add-btn",
                     r#type: "submit",
                     disabled: submitting,
-                    if submitting { "添加中…" } else { "添加任务" }
+                    if submitting { {tr("添加中…", "Adding…")} } else { {tr("添加任务", "Add task")} }
                 }
             }
 
@@ -65,7 +66,7 @@ pub fn Composer(
                     on_change: move |id| list_id.set(id),
                 }
 
-                div { class: "priority-segmented", role: "group", aria_label: "优先级",
+                div { class: "priority-segmented", role: "group", aria_label: tr("优先级", "Priority"),
                     for level in Priority::ALL {
                         button {
                             key: "{level.as_str()}",
@@ -75,24 +76,27 @@ pub fn Composer(
                             } else {
                                 format!("prio-btn {}", level.as_str())
                             },
-                            title: "优先级：{level.label()}",
+                            title: tf(
+                                format!("优先级：{}", priority_label(level)),
+                                format!("Priority: {}", priority_label(level)),
+                            ),
                             onclick: move |_| priority.set(level),
                             Icon { name: "flag", size: 12 }
-                            span { "{level.label()}" }
+                            span { "{priority_label(level)}" }
                         }
                     }
                 }
 
                 DateField {
                     id: "quick-due".to_string(),
-                    label: "截止日期".to_string(),
+                    label: tr("截止日期", "Due date").to_string(),
                     value: current_due.clone(),
                     today: today.clone(),
                     compact: true,
                     on_change: move |value| due_date.set(value),
                 }
 
-                span { class: "composer-hint", "Enter 快速添加" }
+                span { class: "composer-hint", {tr("Enter 快速添加", "Enter to add")} }
             }
 
             if let Some(message) = error {

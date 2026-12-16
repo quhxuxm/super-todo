@@ -11,8 +11,20 @@ const TRAY_ID: &str = "main-tray";
 /// Adds the system tray icon with its show/quit menu and watches the main
 /// window so minimizing it moves it to the tray instead of the taskbar.
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "tray-show", "显示主窗口", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "tray-quit", "退出 Super Todo", true, None::<&str>)?;
+    let show = MenuItem::with_id(
+        app,
+        "tray-show",
+        super_todo_core::tr("显示主窗口", "Show Super Todo"),
+        true,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(
+        app,
+        "tray-quit",
+        super_todo_core::tr("退出 Super Todo", "Quit Super Todo"),
+        true,
+        None::<&str>,
+    )?;
     let menu = Menu::with_items(app, &[&show, &quit])?;
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(Image::from_bytes(include_bytes!("../icons/32x32.png"))?)

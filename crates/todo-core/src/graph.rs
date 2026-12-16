@@ -5,7 +5,7 @@
 //! must form a DAG (no self loops, no cycles) and completed tasks may only
 //! depend on completed tasks.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +46,70 @@ pub fn project_graph_scope(
         .cloned()
         .collect();
     (scoped, edges)
+}
+
+/// Prerequisites that live in other projects, grouped per project so the graph
+/// can draw each of those projects as a single node labelled with its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalProjectLink {
+    pub project_id: i64,
+    /// Tasks in the current project that wait on this project, sorted.
+    pub waiting: Vec<i64>,
+    /// Prerequisite tasks in this project that are depended on, sorted.
+    pub prerequisites: Vec<i64>,
+    /// Per waiting task, its prerequisite ids in this project, sorted.
+    pub links: Vec<(i64, Vec<i64>)>,
+}
+
+/// Finds every direct prerequisite that lives outside `project_id` for the
+/// given (already scoped) tasks. Prerequisites that are missing from
+/// `all_todos` are ignored, as are dependencies on the same project.
+pub fn external_project_links(
+    todos: &[Todo],
+    all_todos: &[Todo],
+    dependencies: &[TodoDependency],
+    project_id: i64,
+) -> Vec<ExternalProjectLink> {
+    let by_id: HashMap<i64, &Todo> = all_todos.iter().map(|todo| (todo.id, todo)).collect();
+    let mut grouped: BTreeMap<i64, BTreeMap<i64, BTreeSet<i64>>> = BTreeMap::new();
+    for todo in todos.iter().filter(|todo| todo.list_id == project_id) {
+        for edge in dependencies {
+            if edge.todo_id != todo.id || edge.todo_id == edge.depends_on_id {
+                continue;
+            }
+            let Some(prerequisite) = by_id.get(&edge.depends_on_id).copied() else {
+                continue;
+            };
+            if prerequisite.list_id == project_id {
+                continue;
+            }
+            grouped
+                .entry(prerequisite.list_id)
+                .or_default()
+                .entry(todo.id)
+                .or_default()
+                .insert(prerequisite.id);
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(project_id, waiting_map)| {
+            let mut waiting = Vec::new();
+            let mut prerequisites = BTreeSet::new();
+            let mut links = Vec::new();
+            for (todo_id, prerequisites_of_task) in waiting_map {
+                waiting.push(todo_id);
+                prerequisites.extend(prerequisites_of_task.iter().copied());
+                links.push((todo_id, prerequisites_of_task.into_iter().collect()));
+            }
+            ExternalProjectLink {
+                project_id,
+                waiting,
+                prerequisites: prerequisites.into_iter().collect(),
+                links,
+            }
+        })
+        .collect()
 }
 
 /// Direct prerequisites of `todo_id`, sorted and deduplicated.
@@ -132,13 +196,23 @@ pub fn validate_dependency_ids(
 
     for id in &ids {
         if *id == todo_id {
-            return Err("任务不能依赖自己".to_string());
+            return Err(
+                crate::tr("任务不能依赖自己", "A task cannot depend on itself").to_string(),
+            );
         }
         if !todo_ids.contains(id) {
-            return Err("所选前置任务不存在".to_string());
+            return Err(crate::tr(
+                "所选前置任务不存在",
+                "The selected prerequisite does not exist",
+            )
+            .to_string());
         }
         if would_create_cycle(todo_id, *id, &existing_without_self) {
-            return Err("不能添加该依赖：会形成循环依赖".to_string());
+            return Err(crate::tr(
+                "不能添加该依赖：会形成循环依赖",
+                "Cannot add this dependency: it would create a cycle",
+            )
+            .to_string());
         }
     }
     Ok(ids)
@@ -570,7 +644,7 @@ pub fn layout_dependency_graph(
 }
 
 /// Node box and spacing in canvas units, shared with the frontend renderer.
-pub const NODE_WIDTH: f32 = 208.0;
+pub const NODE_WIDTH: f32 = 236.0;
 pub const NODE_HEIGHT: f32 = 112.0;
 pub const COLUMN_GAP: f32 = 86.0;
 pub const ROW_GAP: f32 = 26.0;
@@ -619,10 +693,10 @@ impl GraphMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            GraphMode::Horizontal => "横排",
-            GraphMode::Vertical => "竖排",
-            GraphMode::Tree => "树形",
-            GraphMode::Star => "星形",
+            GraphMode::Horizontal => crate::tr("横排", "Horizontal"),
+            GraphMode::Vertical => crate::tr("竖排", "Vertical"),
+            GraphMode::Tree => crate::tr("树形", "Tree"),
+            GraphMode::Star => crate::tr("星形", "Star"),
         }
     }
 }
@@ -1414,5 +1488,53 @@ mod tests {
         let positions = layout_graph_positions(&ids, &edges, GraphMode::Star);
         assert_eq!(positions.points.len(), 4);
         no_overlap(&positions);
+    }
+
+    fn todo_in(id: i64, list_id: i64) -> Todo {
+        let mut item = todo(id, "task", false);
+        item.list_id = list_id;
+        item
+    }
+
+    #[test]
+    fn external_links_group_prerequisites_by_project() {
+        let current = vec![todo_in(1, 10), todo_in(2, 10)];
+        let all = vec![
+            todo_in(1, 10),
+            todo_in(2, 10),
+            todo_in(20, 11),
+            todo_in(21, 11),
+            todo_in(30, 12),
+        ];
+        let edges = vec![edge(1, 20), edge(1, 21), edge(2, 20), edge(2, 30)];
+        let links = external_project_links(&current, &all, &edges, 10);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].project_id, 11);
+        assert_eq!(links[0].waiting, vec![1, 2]);
+        assert_eq!(links[0].prerequisites, vec![20, 21]);
+        assert_eq!(links[0].links, vec![(1, vec![20, 21]), (2, vec![20])]);
+        assert_eq!(links[1].project_id, 12);
+        assert_eq!(links[1].waiting, vec![2]);
+        assert_eq!(links[1].prerequisites, vec![30]);
+    }
+
+    #[test]
+    fn external_links_ignore_same_project_and_missing_prerequisites() {
+        let current = vec![todo_in(1, 10)];
+        let all = vec![todo_in(1, 10), todo_in(2, 10)];
+        let edges = vec![edge(1, 2), edge(1, 99)];
+        assert!(external_project_links(&current, &all, &edges, 10).is_empty());
+    }
+
+    #[test]
+    fn external_links_are_unique_and_scoped_to_the_project() {
+        let current = vec![todo_in(1, 10)];
+        let all = vec![todo_in(1, 10), todo_in(20, 11), todo_in(40, 13)];
+        let edges = vec![edge(1, 20), edge(1, 20), edge(40, 20)];
+        let links = external_project_links(&current, &all, &edges, 10);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].project_id, 11);
+        assert_eq!(links[0].waiting, vec![1]);
+        assert_eq!(links[0].prerequisites, vec![20]);
     }
 }

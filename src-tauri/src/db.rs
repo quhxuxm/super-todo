@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use super_todo_core::{
-    clean_color, clean_list_name, clean_todo_fields, normalize_datetime, sort_todos,
+    clean_color, clean_list_name, clean_todo_fields, normalize_datetime, sort_todos, tf, tr,
     validate_dependency_ids, would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput,
     Priority, RestoreTodoInput, Todo, TodoDependency, TodoList, ToggleTodoResult, UpdateListInput,
     UpdateTodoInput, INBOX_LIST_ID,
@@ -107,7 +107,11 @@ impl Database {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db_error)?;
         if previous_version > SCHEMA_VERSION {
-            return Err("数据库来自更新版本的 Super Todo，请先升级应用".to_string());
+            return Err(tr(
+            "数据库来自更新版本的 Super Todo，请先升级应用",
+            "This database comes from a newer Super Todo; please update the app",
+        )
+        .to_string());
         }
         self.conn.execute_batch(SCHEMA).map_err(db_error)?;
         self.ensure_column("todos", "risk_date", "TEXT")?;
@@ -187,6 +191,12 @@ impl Database {
         let now = now_ms();
         let tx = self.conn.transaction().map_err(db_error)?;
         for (id, name, color, position) in DEFAULT_LISTS {
+            let name = match id {
+                INBOX_LIST_ID => tr("默认项目", "Default project"),
+                2 => tr("工作", "Work"),
+                3 => tr("生活", "Life"),
+                _ => name,
+            };
             tx.execute(
                 "INSERT INTO lists (id, name, color, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![id, name, color, position, now],
@@ -240,7 +250,12 @@ impl Database {
     pub fn export_snapshot(&self, destination: &Path) -> Result<(), String> {
         if destination.exists() {
             std::fs::remove_file(destination)
-                .map_err(|error| format!("无法清理旧的同步快照：{error}"))?;
+                .map_err(|error| {
+                tf(
+                    format!("无法清理旧的同步快照：{error}"),
+                    format!("Could not clean up old sync snapshots: {error}"),
+                )
+            })?;
         }
         // `VACUUM INTO` takes a string literal, so quote the path for SQL and
         // normalize separators so the statement also works on Windows.
@@ -342,12 +357,26 @@ impl Database {
         bytes: &[u8],
     ) -> Result<SyncDecision, String> {
         if !bytes.starts_with(b"SQLite format 3\0") {
-            return Err("GitHub 备份不是有效的 SQLite 数据库".to_string());
+            return Err(tr(
+                "GitHub 备份不是有效的 SQLite 数据库",
+                "The GitHub backup is not a valid SQLite database",
+            )
+            .to_string());
         }
         let staging =
-            tempfile::tempdir_in(directory).map_err(|e| format!("无法创建恢复目录：{e}"))?;
+            tempfile::tempdir_in(directory).map_err(|e| {
+            tf(
+                format!("无法创建恢复目录：{e}"),
+                format!("Could not create the restore directory: {e}"),
+            )
+        })?;
         let path = staging.path().join("backup.db");
-        std::fs::write(&path, bytes).map_err(|e| format!("无法写入恢复文件：{e}"))?;
+        std::fs::write(&path, bytes).map_err(|e| {
+            tf(
+                format!("无法写入恢复文件：{e}"),
+                format!("Could not write the restore file: {e}"),
+            )
+        })?;
         let conn = Connection::open(&path).map_err(db_error)?;
         conn.execute_batch("PRAGMA trusted_schema = OFF;")
             .map_err(db_error)?;
@@ -355,7 +384,11 @@ impl Database {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db_error)?;
         if version > SCHEMA_VERSION {
-            return Err("备份来自更新版本的 Super Todo，请先升级应用".to_string());
+            return Err(tr(
+                "备份来自更新版本的 Super Todo，请先升级应用",
+                "The backup comes from a newer Super Todo; please update the app",
+            )
+            .to_string());
         }
         let tables: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('lists', 'todos')",
@@ -373,7 +406,11 @@ impl Database {
             )
             .map_err(db_error)?;
         if tables != 2 || integrity != "ok" || unsupported_objects {
-            return Err("GitHub 备份损坏或不是 Super Todo 数据库".to_string());
+            return Err(tr(
+                "GitHub 备份损坏或不是 Super Todo 数据库",
+                "The GitHub backup is damaged or not a Super Todo database",
+            )
+            .to_string());
         }
         let source = Self::from_connection(conn)?;
         if source
@@ -383,7 +420,11 @@ impl Database {
             .exists([])
             .map_err(db_error)?
         {
-            return Err("GitHub 备份包含无效的项目或任务依赖".to_string());
+            return Err(tr(
+                "GitHub 备份包含无效的项目或任务依赖",
+                "The GitHub backup contains invalid projects or task dependencies",
+            )
+            .to_string());
         }
         let local_revision = self.revision()?;
         let remote_revision = source.revision()?;
@@ -456,7 +497,7 @@ impl Database {
             .optional()
             .map_err(db_error)?;
         let Some(completed) = completed else {
-            return Err("任务不存在或已被删除".to_string());
+            return Err(tr("任务不存在或已被删除", "The task does not exist or was deleted").to_string());
         };
         let completed = completed != 0;
 
@@ -469,9 +510,12 @@ impl Database {
                 if completed {
                     let incomplete = self.incomplete_titles(&validated)?;
                     if !incomplete.is_empty() {
-                        return Err(format!(
-                            "已完成的任务不能依赖未完成的任务：{}",
-                            incomplete.join("、")
+                        return Err(tf(
+                            format!("已完成的任务不能依赖未完成的任务：{}", incomplete.join("、")),
+                            format!(
+                                "A completed task cannot depend on unfinished tasks: {}",
+                                incomplete.join(", ")
+                            ),
                         ));
                     }
                 }
@@ -529,7 +573,7 @@ impl Database {
             .optional()
             .map_err(db_error)?;
         let Some(completed) = completed else {
-            return Err("任务不存在或已被删除".to_string());
+            return Err(tr("任务不存在或已被删除", "The task does not exist or was deleted").to_string());
         };
 
         if completed == 0 {
@@ -542,7 +586,10 @@ impl Database {
                 id,
             )?;
             if !blockers.is_empty() {
-                return Err(format!("还有未完成的前置任务：{}", blockers.join("、")));
+                return Err(tf(
+                format!("还有未完成的前置任务：{}", blockers.join("、")),
+                format!("Unfinished prerequisites remain: {}", blockers.join(", ")),
+            ));
             }
         }
 
@@ -613,7 +660,7 @@ impl Database {
             .optional()
             .map_err(db_error)?;
         if existing.is_some() {
-            return Err("无法撤销：该任务已经存在".to_string());
+            return Err(tr("无法撤销：该任务已经存在", "Cannot undo: this task already exists").to_string());
         }
 
         let list_id = if todo.list_id > 0 && self.list_exists(todo.list_id)? {
@@ -791,7 +838,7 @@ impl Database {
     /// silently lost.
     pub fn delete_list(&mut self, id: i64) -> Result<AppSnapshot, String> {
         if id == INBOX_LIST_ID {
-            return Err("默认项目不能删除".to_string());
+            return Err(tr("默认项目不能删除", "The default project cannot be deleted").to_string());
         }
         self.ensure_list(id)?;
 
@@ -895,7 +942,7 @@ impl Database {
         if self.list_exists(id)? {
             Ok(())
         } else {
-            Err("所选项目不存在".to_string())
+            Err(tr("所选项目不存在", "The selected project does not exist").to_string())
         }
     }
 
@@ -919,7 +966,10 @@ impl Database {
             .optional()
             .map_err(db_error)?;
         if existing.is_some() {
-            return Err(format!("已存在名为「{name}」的项目"));
+            return Err(tf(
+                format!("已存在名为「{name}」的项目"),
+                format!("A project named \"{name}\" already exists"),
+            ));
         }
         Ok(())
     }
@@ -961,7 +1011,7 @@ fn now_ms() -> i64 {
 }
 
 fn db_error(error: rusqlite::Error) -> String {
-    format!("数据库错误：{error}")
+    tf(format!("数据库错误：{error}"), format!("Database error: {error}"))
 }
 
 #[cfg(test)]

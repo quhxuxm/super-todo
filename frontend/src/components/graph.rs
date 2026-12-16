@@ -5,19 +5,20 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 
-use dioxus::html::geometry::PixelsVector2D;
+use dioxus::html::geometry::{PixelsVector2D, WheelDelta};
 use dioxus::html::input_data::MouseButton;
-use dioxus::html::{MountedData, ScrollBehavior};
+use dioxus::html::{Modifiers, MountedData, ScrollBehavior};
 use dioxus::prelude::*;
 use dioxus::web::WebEventExt;
 use super_todo_core::{
     critical_path, dependency_ancestors, dependency_descendants, direct_dependencies,
-    direct_dependents, is_at_risk, layout_graph_positions, project_graph_scope, GraphMode, Todo,
-    TodoDependency, TodoList, NODE_HEIGHT, NODE_WIDTH,
+    direct_dependents, external_project_links, is_at_risk, layout_graph_positions,
+    project_graph_scope, GraphMode, Todo, TodoDependency, TodoList, NODE_HEIGHT, NODE_WIDTH,
 };
 
 use crate::api;
 use crate::components::icons::Icon;
+use crate::i18n::{tf, tr};
 use crate::{date, shorten};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -98,6 +99,34 @@ fn edge_scroll_speed(position: f64, size: f64) -> f64 {
     direction * EDGE_MAX_SPEED * (depth / EDGE_ZONE).clamp(0.0, 1.0)
 }
 
+/// Zoom range shared by the zoom buttons and the wheel/pinch gestures.
+const MIN_ZOOM: f32 = 0.5;
+const MAX_ZOOM: f32 = 2.0;
+
+/// Zoom factor for one wheel event. A mouse wheel notch is one step, while
+/// browsers encode a trackpad pinch as a ctrl-modified wheel that moves in much
+/// smaller increments; the deltas are normalized accordingly. The factor is
+/// clamped so a fast flick or momentum scrolling never jumps in big leaps.
+fn wheel_zoom_factor(delta: WheelDelta, pinch: bool) -> f32 {
+    let (value, unit) = match delta {
+        WheelDelta::Pixels(vector) => (vector.y, 1.0),
+        WheelDelta::Lines(vector) => (vector.y, 40.0),
+        WheelDelta::Pages(vector) => (vector.y, 800.0),
+    };
+    let step = if pinch { 200.0 } else { 1000.0 };
+    (1.0 - (value * unit) as f32 / step).clamp(0.75, 1.35)
+}
+
+/// Display name of a layout mode in the current language.
+fn mode_label(mode: GraphMode) -> &'static str {
+    match mode {
+        GraphMode::Horizontal => tr("横排", "Horizontal"),
+        GraphMode::Vertical => tr("竖排", "Vertical"),
+        GraphMode::Tree => tr("树形", "Tree"),
+        GraphMode::Star => tr("星形", "Star"),
+    }
+}
+
 struct GraphNodeView {
     id: i64,
     title: String,
@@ -118,6 +147,32 @@ struct GraphNodeView {
     critical_dimmed: bool,
 }
 
+struct ProjectNodeView {
+    node_id: i64,
+    project_id: i64,
+    name: String,
+    color: String,
+    style: String,
+    class: String,
+    x: f32,
+    y: f32,
+    waiting: usize,
+    prerequisites: usize,
+    dimmed: bool,
+}
+
+/// One drawn edge: either a task-to-task dependency inside the project or a
+/// link from an external project node to the task that waits on it.
+struct GraphEdgeLink {
+    key: String,
+    todo_id: i64,
+    depends_on_id: i64,
+    done: bool,
+    risk: bool,
+    project: bool,
+    critical: bool,
+}
+
 #[derive(Clone)]
 struct GraphEdgeView {
     key: String,
@@ -130,6 +185,7 @@ struct GraphEdgeView {
     risk: bool,
     critical: bool,
     critical_dimmed: bool,
+    project: bool,
 }
 
 /// Dependency map for one project: tasks are placed in topological columns
@@ -149,6 +205,7 @@ pub fn GraphView(
     on_edit: EventHandler<Todo>,
     on_toggle: EventHandler<i64>,
     on_open_all: EventHandler<()>,
+    on_open_project: EventHandler<i64>,
     on_export_image: EventHandler<Result<String, String>>,
 ) -> Element {
     let mut selected = use_signal(|| None::<i64>);
@@ -159,6 +216,12 @@ pub fn GraphView(
     let mut panning = use_signal(|| false);
     let mut pointer_active = use_signal(|| false);
     let mut zoom = use_signal(|| 1.0_f32);
+    // Wheel and pinch events only accumulate a factor and a pointer anchor;
+    // one frame loop applies both so a burst of events cannot use stale
+    // scroll positions to anchor the zoom.
+    let mut zoom_pending = use_signal(|| 1.0_f32);
+    let mut zoom_anchor = use_signal(|| None::<(f64, f64)>);
+    let mut zoom_frame = use_signal(|| false);
     let mut graph_mode =
         use_signal(|| GraphMode::from_str(&graph_layout_mode()).unwrap_or_default());
     let mut critical_mode = use_signal(|| false);
@@ -179,11 +242,15 @@ pub fn GraphView(
     let mut scroll_home = use_signal(|| false);
     let mut drag_moved = use_signal(|| false);
     let mut tap_target = use_signal(|| None::<i64>);
+    let mut tap_at = use_signal(|| 0.0_f64);
     let mut exporting = use_signal(|| false);
 
     use_effect(move || {
         let _ = project_id;
         zoom.set(1.0);
+        zoom_pending.set(1.0);
+        zoom_anchor.set(None);
+        zoom_frame.set(false);
         critical_mode.set(false);
         selected.set(None);
         hovered.set(None);
@@ -230,10 +297,36 @@ pub fn GraphView(
         })
         .collect();
 
-    let involved: BTreeSet<i64> = visible_deps
+    // A prerequisite that lives in another project is drawn as a node for
+    // that project, labelled with its name, with an edge to the task waiting
+    // on it. One node covers every link to the same project.
+    let external_projects =
+        external_project_links(&scoped_todos, &all_todos, &dependencies, project_id);
+    let mut involved: BTreeSet<i64> = visible_deps
         .iter()
         .flat_map(|edge| [edge.todo_id, edge.depends_on_id])
         .collect();
+    // (waiting task, project it waits on, that task's prerequisites there)
+    let mut cross_pairs: Vec<(i64, i64, Vec<i64>)> = Vec::new();
+    for link in &external_projects {
+        for (waiting, prerequisites) in &link.links {
+            involved.insert(*waiting);
+            cross_pairs.push((*waiting, link.project_id, prerequisites.clone()));
+        }
+    }
+    let project_node_ids: BTreeSet<i64> = external_projects
+        .iter()
+        .map(|link| -link.project_id)
+        .collect();
+    let cross_edges: Vec<TodoDependency> = cross_pairs
+        .iter()
+        .map(|(waiting, linked_project, _)| TodoDependency {
+            todo_id: *waiting,
+            depends_on_id: -linked_project,
+        })
+        .collect();
+    let link_count = visible_deps.len() + cross_edges.len();
+
     let connected_todos: Vec<Todo> = scoped_todos
         .iter()
         .filter(|todo| involved.contains(&todo.id))
@@ -249,14 +342,18 @@ pub fn GraphView(
 
     let connected_ids: Vec<i64> = connected_todos.iter().map(|todo| todo.id).collect();
     let mode = graph_mode();
-    let layout = layout_graph_positions(&connected_ids, &visible_deps, mode);
+    let mut layout_ids = connected_ids.clone();
+    layout_ids.extend(project_node_ids.iter().copied());
+    let mut layout_edges = visible_deps.clone();
+    layout_edges.extend(cross_edges.iter().cloned());
+    let layout = layout_graph_positions(&layout_ids, &layout_edges, mode);
     let by_id: HashMap<i64, &Todo> = connected_todos.iter().map(|todo| (todo.id, todo)).collect();
     let all_by_id: HashMap<i64, &Todo> = all_todos.iter().map(|todo| (todo.id, todo)).collect();
     let list_by_id: HashMap<i64, &TodoList> = lists.iter().map(|list| (list.id, list)).collect();
     let project_name = list_by_id
         .get(&project_id)
         .map(|list| list.name.clone())
-        .unwrap_or_else(|| "未分组".to_string());
+        .unwrap_or_else(|| tr("未分组", "Ungrouped").to_string());
 
     let critical = critical_path(&connected_ids, &visible_deps);
     let critical_ids: HashSet<i64> = critical.todo_ids.iter().copied().collect();
@@ -276,14 +373,30 @@ pub fn GraphView(
         .count();
     let show_critical = critical_mode() && critical.length >= 2;
 
-    let selected_id = selected().filter(|id| involved.contains(id));
-    let hovered_id = hovered().filter(|id| involved.contains(id));
+    let focusable = |id: &i64| involved.contains(id) || project_node_ids.contains(id);
+    let selected_id = selected().filter(focusable);
+    let hovered_id = hovered().filter(focusable);
     let focus_id = hovered_id.or(selected_id);
     let related: BTreeSet<i64> = match focus_id {
+        Some(id) if id < 0 => {
+            let mut set = BTreeSet::new();
+            set.insert(id);
+            for (waiting, linked_project, _) in &cross_pairs {
+                if -*linked_project == id {
+                    set.insert(*waiting);
+                }
+            }
+            set
+        }
         Some(id) => {
             let mut set = dependency_ancestors(id, &visible_deps);
             set.extend(dependency_descendants(id, &visible_deps));
             set.insert(id);
+            for (waiting, linked_project, _) in &cross_pairs {
+                if set.contains(waiting) {
+                    set.insert(-*linked_project);
+                }
+            }
             set
         }
         None => BTreeSet::new(),
@@ -521,9 +634,91 @@ pub fn GraphView(
         *y -= top;
     }
 
+    let mut project_views: Vec<ProjectNodeView> = Vec::new();
+    for link in &external_projects {
+        let node_id = -link.project_id;
+        let Some(&(x, y)) = positions.get(&node_id) else {
+            continue;
+        };
+        let (name, color) = list_by_id
+            .get(&link.project_id)
+            .map(|list| (list.name.clone(), list.color.clone()))
+            .unwrap_or_else(|| (tr("未分组", "Ungrouped").to_string(), "#a79e91".to_string()));
+        let mut class = String::from("graph-node graph-project");
+        if selected_id == Some(node_id) {
+            class.push_str(" selected");
+        }
+        if hovered_id == Some(node_id) {
+            class.push_str(" hovered");
+        }
+        let dimmed = focus_id.is_some() && !related.contains(&node_id);
+        if dimmed {
+            class.push_str(" dimmed");
+        }
+        project_views.push(ProjectNodeView {
+            node_id,
+            project_id: link.project_id,
+            name,
+            color,
+            style: format!(
+                "left: {x:.1}px; top: {y:.1}px; width: {NODE_WIDTH}px; height: {NODE_HEIGHT}px;"
+            ),
+            class,
+            x,
+            y,
+            waiting: link.waiting.len(),
+            prerequisites: link.prerequisites.len(),
+            dimmed,
+        });
+    }
+
     // ------------------------------------------------------------------ edges
-    let mut edges: Vec<GraphEdgeView> = Vec::new();
+    let mut edge_links: Vec<GraphEdgeLink> = Vec::new();
     for edge in &visible_deps {
+        let prerequisite_done = by_id
+            .get(&edge.depends_on_id)
+            .is_some_and(|todo| todo.completed);
+        let risk_edge = by_id
+            .get(&edge.todo_id)
+            .is_some_and(|todo| is_at_risk(todo, &today))
+            || by_id
+                .get(&edge.depends_on_id)
+                .is_some_and(|todo| is_at_risk(todo, &today));
+        edge_links.push(GraphEdgeLink {
+            key: format!("edge-{}-{}", edge.todo_id, edge.depends_on_id),
+            todo_id: edge.todo_id,
+            depends_on_id: edge.depends_on_id,
+            done: prerequisite_done,
+            risk: risk_edge,
+            project: false,
+            critical: show_critical && critical_edges.contains(&(edge.todo_id, edge.depends_on_id)),
+        });
+    }
+    for (waiting, linked_project, prerequisites) in &cross_pairs {
+        let prerequisite_done = prerequisites
+            .iter()
+            .all(|id| all_by_id.get(id).is_some_and(|todo| todo.completed));
+        let risk_edge = by_id
+            .get(waiting)
+            .is_some_and(|todo| is_at_risk(todo, &today))
+            || prerequisites.iter().any(|id| {
+                all_by_id
+                    .get(id)
+                    .is_some_and(|todo| is_at_risk(todo, &today))
+            });
+        edge_links.push(GraphEdgeLink {
+            key: format!("edge-{}-p{}", waiting, linked_project),
+            todo_id: *waiting,
+            depends_on_id: -*linked_project,
+            done: prerequisite_done,
+            risk: risk_edge,
+            project: true,
+            critical: false,
+        });
+    }
+
+    let mut edges: Vec<GraphEdgeView> = Vec::new();
+    for edge in &edge_links {
         let (Some(&(source_x, source_y)), Some(&(target_x, target_y))) = (
             positions.get(&edge.depends_on_id),
             positions.get(&edge.todo_id),
@@ -613,10 +808,7 @@ pub fn GraphView(
             }
         };
 
-        let prerequisite_done = by_id
-            .get(&edge.depends_on_id)
-            .is_some_and(|todo| todo.completed);
-        let base_class = if prerequisite_done {
+        let base_class = if edge.done {
             "edge-done"
         } else {
             "edge-blocking"
@@ -632,16 +824,8 @@ pub fn GraphView(
             None => "",
         };
         let edge_is_related = relation_class == "related";
-        let risk_edge = by_id
-            .get(&edge.todo_id)
-            .is_some_and(|todo| is_at_risk(todo, &today))
-            || by_id
-                .get(&edge.depends_on_id)
-                .is_some_and(|todo| is_at_risk(todo, &today));
-        let on_critical =
-            show_critical && critical_edges.contains(&(edge.todo_id, edge.depends_on_id));
         let critical_class = if show_critical {
-            if on_critical {
+            if edge.critical {
                 " critical"
             } else {
                 " critical-dimmed"
@@ -649,20 +833,24 @@ pub fn GraphView(
         } else {
             ""
         };
-        let risk_class = if risk_edge { " is-risk" } else { "" };
+        let project_class = if edge.project { " edge-project" } else { "" };
+        let risk_class = if edge.risk { " is-risk" } else { "" };
         edges.push(GraphEdgeView {
-            key: format!("edge-{}-{}", edge.todo_id, edge.depends_on_id),
+            key: edge.key.clone(),
             path,
             arrow_path,
-            class: format!("graph-edge {base_class} {relation_class}{critical_class}{risk_class}"),
+            class: format!(
+                "graph-edge {base_class} {relation_class}{critical_class}{project_class}{risk_class}"
+            ),
             arrow_class: format!(
-                "graph-arrow {base_class} {relation_class}{critical_class}{risk_class}"
+                "graph-arrow {base_class} {relation_class}{critical_class}{project_class}{risk_class}"
             ),
             related: edge_is_related,
-            done: prerequisite_done,
-            risk: risk_edge,
-            critical: on_critical,
-            critical_dimmed: show_critical && !on_critical,
+            done: edge.done,
+            risk: edge.risk,
+            critical: edge.critical,
+            critical_dimmed: show_critical && !edge.critical,
+            project: edge.project,
         });
     }
     let focus_edges: Vec<GraphEdgeView> =
@@ -714,21 +902,24 @@ pub fn GraphView(
         }
 
         let status = if todo.completed {
-            "已完成".to_string()
+            tr("已完成", "Done").to_string()
         } else if blocked_count > 0 {
-            format!("等待 {blocked_count} 项")
+            tf(
+                format!("等待 {blocked_count} 项"),
+                format!("Waiting on {blocked_count}"),
+            )
         } else if todo.external {
-            "等待外部".to_string()
+            tr("等待外部", "Waiting").to_string()
         } else if prerequisites.is_empty() {
-            "可开始".to_string()
+            tr("可开始", "Ready").to_string()
         } else {
-            "前置已就绪".to_string()
+            tr("前置已就绪", "Prerequisites ready").to_string()
         };
 
         let (list_name, list_color) = list_by_id
             .get(&todo.list_id)
             .map(|list| (list.name.clone(), list.color.clone()))
-            .unwrap_or_else(|| ("未分组".to_string(), "#A79E91".to_string()));
+            .unwrap_or_else(|| (tr("未分组", "Ungrouped").to_string(), "#A79E91".to_string()));
         let (due_label, due_state) = match todo.due_date.as_deref() {
             Some(due) => {
                 let (label, state) = date::short_due_pill(due, &today, todo.completed);
@@ -822,32 +1013,68 @@ pub fn GraphView(
                 let done_at = focus
                     .completed_at
                     .map(date::format_completed)
-                    .unwrap_or_else(|| "已完成".to_string());
+                    .unwrap_or_else(|| tr("已完成", "Done").to_string());
                 if dependent_todos.is_empty() {
-                    format!("{done_at}。")
+                    format!("{done_at}.")
                 } else {
-                    format!("{done_at}，已解锁 {} 个后续任务。", dependent_todos.len())
+                    tf(
+                        format!("{done_at}，已解锁 {} 个后续任务。", dependent_todos.len()),
+                        format!(
+                            "{done_at}, unlocking {} following task{}.",
+                            dependent_todos.len(),
+                            if dependent_todos.len() == 1 { "" } else { "s" }
+                        ),
+                    )
                 }
             } else if blocked_count > 0 {
-                format!(
-                    "还在等待 {blocked_count} 项前置任务：{}。完成它们之后才能勾选此任务。",
-                    blocked_names.join("、")
+                tf(
+                    format!(
+                        "还在等待 {blocked_count} 项前置任务：{}。完成它们之后才能勾选此任务。",
+                        blocked_names.join("、")
+                    ),
+                    format!(
+                        "Still waiting on {blocked_count} prerequisite{}: {}. Finish them before completing this task.",
+                        if blocked_count == 1 { "" } else { "s" },
+                        blocked_names.join(", ")
+                    ),
                 )
             } else if focus_external {
                 if prereq_todos.is_empty() {
-                    "外部任务：依赖其他人或外部条件，需要等待对方推进。".to_string()
+                    tr(
+                        "外部任务：依赖其他人或外部条件，需要等待对方推进。",
+                        "External task: waits on other people or outside conditions.",
+                    )
+                    .to_string()
                 } else {
-                    "前置任务都已完成，接下来需要等待其他人或外部条件推进。".to_string()
+                    tr(
+                        "前置任务都已完成，接下来需要等待其他人或外部条件推进。",
+                        "All prerequisites are done; now it waits on other people or outside conditions.",
+                    )
+                    .to_string()
                 }
             } else if !prereq_todos.is_empty() {
-                "所有前置任务都已完成，可以开始处理。".to_string()
+                tr(
+                    "所有前置任务都已完成，可以开始处理。",
+                    "All prerequisites are done; this task can start.",
+                )
+                .to_string()
             } else {
-                "没有前置依赖，可以随时开始。".to_string()
+                tr(
+                    "没有前置依赖，可以随时开始。",
+                    "No prerequisites; it can start anytime.",
+                )
+                .to_string()
             };
             let complete_title = if blocked_count > 0 {
-                format!("先完成前置任务：{}", blocked_names.join("、"))
+                tf(
+                    format!("先完成前置任务：{}", blocked_names.join("、")),
+                    format!(
+                        "Finish the prerequisites first: {}",
+                        blocked_names.join(", ")
+                    ),
+                )
             } else {
-                "标记为已完成".to_string()
+                tr("标记为已完成", "Mark as done").to_string()
             };
             let focus_risk = focus.risk_date.clone();
             let focus_at_risk = is_at_risk(&focus, &today);
@@ -862,15 +1089,20 @@ pub fn GraphView(
                         class: "modal-card graph-inspector",
                         role: "dialog",
                         aria_modal: "true",
-                        aria_label: "任务依赖详情",
+                        aria_label: tr("任务依赖详情", "Task dependency details"),
                     div { class: "inspector-head",
                         div { class: "inspector-title-row",
                             span { class: "inspector-state {state_class}", Icon { name: state_icon, size: 14 } }
                             h3 { class: "inspector-title", "{focus_title}" }
                             if focus_external {
-                                span { class: "inspector-external", title: "外部任务：依赖其他人或外部条件",
+                                span {
+                                    class: "inspector-external",
+                                    title: tr(
+                                        "外部任务：依赖其他人或外部条件",
+                                        "External task: waits on other people or outside conditions",
+                                    ),
                                     Icon { name: "external", size: 11 }
-                                    "外部"
+                                    {tr("外部", "External")}
                                 }
                             }
                         }
@@ -880,7 +1112,7 @@ pub fn GraphView(
                                     class: "btn-secondary btn-small",
                                     onclick: move |_| on_toggle.call(focus_id),
                                     Icon { name: "restore", size: 14 }
-                                    "恢复为待办"
+                                    {tr("恢复为待办", "Reopen")}
                                 }
                             } else {
                                 button {
@@ -889,7 +1121,7 @@ pub fn GraphView(
                                     title: "{complete_title}",
                                     onclick: move |_| on_toggle.call(focus_id),
                                     Icon { name: "check", size: 14 }
-                                    if blocked_count > 0 { "等待前置完成" } else { "标记为完成" }
+                                    if blocked_count > 0 { {tr("等待前置完成", "Waiting on prerequisites")} } else { {tr("标记为完成", "Mark done")} }
                                 }
                             }
                             button {
@@ -899,12 +1131,12 @@ pub fn GraphView(
                                     on_edit.call(edit_todo.clone());
                                 },
                                 Icon { name: "edit", size: 14 }
-                                "编辑任务与依赖"
+                                {tr("编辑任务与依赖", "Edit task & dependencies")}
                             }
                             button {
                                 class: "icon-btn graph-inspector-close",
-                                title: "关闭",
-                                aria_label: "关闭任务详情",
+                                title: tr("关闭", "Close"),
+                                aria_label: tr("关闭任务详情", "Close task details"),
                                 onclick: move |_| selected.set(None),
                                 Icon { name: "close", size: 17 }
                             }
@@ -916,20 +1148,20 @@ pub fn GraphView(
                     if let Some(risk) = focus_risk {
                         div { class: if focus_at_risk { "inspector-risk at-risk" } else { "inspector-risk" },
                             Icon { name: "alert", size: 13 }
-                            span { "风险阈值：{risk}" }
+                            span { {tf(format!("风险阈值：{risk}"), format!("Risk threshold: {risk}"))} }
                             if focus_at_risk {
                                 span { class: "inspector-risk-tag", "{date::risk_pill(&risk, &today)}" }
                             } else {
-                                span { class: "inspector-risk-note", "尚未超期" }
+                                span { class: "inspector-risk-note", {tr("尚未超期", "Not overdue yet")} }
                             }
                         }
                     }
 
                     div { class: "inspector-relations",
                         div { class: "relation-col",
-                            div { class: "relation-label", "前置任务 · {prereq_todos.len()}" }
+                            div { class: "relation-label", {tf(format!("前置任务 · {}", prereq_todos.len()), format!("Prerequisites · {}", prereq_todos.len()))} }
                             if prereq_todos.is_empty() {
-                                span { class: "relation-empty", "无，可直接开始" }
+                                span { class: "relation-empty", {tr("无，可直接开始", "None, ready to start")} }
                             }
                             for (pre, internal) in prereq_todos {
                                 {
@@ -939,7 +1171,7 @@ pub fn GraphView(
                                     let pre_project = list_by_id
                                         .get(&pre.list_id)
                                         .map(|list| list.name.clone())
-                                        .unwrap_or_else(|| "未分组".to_string());
+                                        .unwrap_or_else(|| tr("未分组", "Ungrouped").to_string());
                                     rsx! {
                                         if internal {
                                             button {
@@ -958,7 +1190,10 @@ pub fn GraphView(
                                             span {
                                                 key: "pre-ext-{pre_id}",
                                                 class: if pre_done { "relation-chip external done" } else { "relation-chip external blocked" },
-                                                title: "{pre.title} · 属于「{pre_project}」",
+                                                title: tf(
+                                                    format!("{} · 属于「{}」", pre.title, pre_project),
+                                                    format!("{} · belongs to \"{}\"", pre.title, pre_project),
+                                                ),
                                                 if pre_done {
                                                     Icon { name: "check", size: 11 }
                                                 } else {
@@ -974,9 +1209,9 @@ pub fn GraphView(
                         }
                         div { class: "relation-divider", Icon { name: "arrow-right", size: 16 } }
                         div { class: "relation-col",
-                            div { class: "relation-label", "后续任务 · {dependent_todos.len()}" }
+                            div { class: "relation-label", {tf(format!("后续任务 · {}", dependent_todos.len()), format!("Dependents · {}", dependent_todos.len()))} }
                             if dependent_todos.is_empty() {
-                                span { class: "relation-empty", "暂无任务依赖它" }
+                                span { class: "relation-empty", {tr("暂无任务依赖它", "Nothing depends on it yet")} }
                             }
                             for (dep, internal) in dependent_todos {
                                 {
@@ -986,7 +1221,7 @@ pub fn GraphView(
                                     let dep_project = list_by_id
                                         .get(&dep.list_id)
                                         .map(|list| list.name.clone())
-                                        .unwrap_or_else(|| "未分组".to_string());
+                                        .unwrap_or_else(|| tr("未分组", "Ungrouped").to_string());
                                     rsx! {
                                         if internal {
                                             button {
@@ -1005,7 +1240,10 @@ pub fn GraphView(
                                             span {
                                                 key: "dep-ext-{dep_id}",
                                                 class: if dep_done { "relation-chip external done" } else { "relation-chip external" },
-                                                title: "{dep.title} · 属于「{dep_project}」",
+                                                title: tf(
+                                                    format!("{} · 属于「{}」", dep.title, dep_project),
+                                                    format!("{} · belongs to \"{}\"", dep.title, dep_project),
+                                                ),
                                                 if dep_done {
                                                     Icon { name: "check", size: 11 }
                                                 } else {
@@ -1029,7 +1267,16 @@ pub fn GraphView(
             div { class: "graph-inspector graph-inspector-hint",
                 span { class: "hint-icon", Icon { name: "graph", size: 20 } }
                 div {
-                    p { "{project_name} · {scoped_todos.len()} 个任务 · {visible_deps.len()} 条依赖" }
+                    p { {tf(
+                        format!("{project_name} · {} 个任务 · {} 条依赖", scoped_todos.len(), link_count),
+                        format!(
+                            "{project_name} · {} task{} · {} link{}",
+                            scoped_todos.len(),
+                            if scoped_todos.len() == 1 { "" } else { "s" },
+                            link_count,
+                            if link_count == 1 { "" } else { "s" }
+                        ),
+                    )} }
                 }
             }
         }
@@ -1041,11 +1288,11 @@ pub fn GraphView(
     // shows the whole graph (not just the scrolled viewport), including the
     // current theme and critical-path highlighting.
     let now = js_sys::Date::new_0();
-    let has_export_nodes = !node_views.is_empty();
+    let has_export_nodes = !node_views.is_empty() || !project_views.is_empty();
     let export_payload: Option<String> = if node_views.is_empty() {
         None
     } else {
-        let export_nodes: Vec<serde_json::Value> = node_views
+        let mut export_nodes: Vec<serde_json::Value> = node_views
             .iter()
             .map(|node| {
                 serde_json::json!({
@@ -1070,6 +1317,18 @@ pub fn GraphView(
                 })
             })
             .collect();
+        for project in &project_views {
+            export_nodes.push(serde_json::json!({
+                "x": project.x,
+                "y": project.y,
+                "title": project.name,
+                "color": project.color,
+                "waiting": project.waiting,
+                "prerequisites": project.prerequisites,
+                "project": true,
+                "dimmed": project.dimmed,
+            }));
+        }
         let export_edges: Vec<serde_json::Value> = edges
             .iter()
             .map(|edge| {
@@ -1080,21 +1339,39 @@ pub fn GraphView(
                     "risk": edge.risk,
                     "critical": edge.critical,
                     "dimmed": edge.critical_dimmed,
+                    "project": edge.project,
                 })
             })
             .collect();
         Some(
             serde_json::json!({
-                "title": format!("依赖图谱 · {project_name}"),
-                "subtitle": format!(
-                    "{project_name} · {} 个任务 · {} 条依赖 · 导出于 {:04}-{:02}-{:02} {:02}:{:02}",
-                    scoped_todos.len(),
-                    visible_deps.len(),
-                    now.get_full_year(),
-                    now.get_month() + 1,
-                    now.get_date(),
-                    now.get_hours(),
-                    now.get_minutes(),
+                "title": tf(
+                    format!("依赖图谱 · {project_name}"),
+                    format!("Dependency graph · {project_name}"),
+                ),
+                "subtitle": tf(
+                    format!(
+                        "{project_name} · {} 个任务 · {} 条依赖 · 导出于 {:04}-{:02}-{:02} {:02}:{:02}",
+                        scoped_todos.len(),
+                        link_count,
+                        now.get_full_year(),
+                        now.get_month() + 1,
+                        now.get_date(),
+                        now.get_hours(),
+                        now.get_minutes(),
+                    ),
+                    format!(
+                        "{project_name} · {} task{} · {} link{} · exported {:04}-{:02}-{:02} {:02}:{:02}",
+                        scoped_todos.len(),
+                        if scoped_todos.len() == 1 { "" } else { "s" },
+                        link_count,
+                        if link_count == 1 { "" } else { "s" },
+                        now.get_full_year(),
+                        now.get_month() + 1,
+                        now.get_date(),
+                        now.get_hours(),
+                        now.get_minutes(),
+                    ),
                 ),
                 "nodes": export_nodes,
                 "edges": export_edges,
@@ -1115,12 +1392,18 @@ pub fn GraphView(
             return;
         }
         let Some(payload) = export_payload.clone() else {
-            on_export_image.call(Err("图谱中还没有可导出的任务".to_string()));
+            on_export_image.call(Err(tr(
+                "图谱中还没有可导出的任务",
+                "There are no tasks to export yet",
+            )
+            .to_string()));
             return;
         };
         let data = graph_png(&payload);
         if data.is_empty() {
-            on_export_image.call(Err("生成图片失败".to_string()));
+            on_export_image.call(Err(
+                tr("生成图片失败", "Could not render the image").to_string()
+            ));
             return;
         }
         exporting.set(true);
@@ -1153,45 +1436,54 @@ pub fn GraphView(
     rsx! {
         if has_graph {
             div { class: "graph-layouts",
-                span { class: "layouts-label", "排列方式" }
-                div { class: "layout-switch", role: "group", aria_label: "排列方式",
+                span { class: "layouts-label", {tr("排列方式", "Layout")} }
+                div { class: "layout-switch", role: "group", aria_label: tr("排列方式", "Layout"),
                     for option in GraphMode::ALL {
                         button {
                             key: "layout-{option.as_str()}",
                             r#type: "button",
                             class: if option == mode { "layout-option active" } else { "layout-option" },
                             aria_pressed: if option == mode { "true" } else { "false" },
-                            title: "按{option.label()}排列任务",
+                            title: tf(
+                                format!("按{}排列任务", mode_label(option)),
+                                format!("Arrange tasks: {}", mode_label(option)),
+                            ),
                             onclick: move |_| switch_mode(option),
-                            "{option.label()}"
+                            "{mode_label(option)}"
                         }
                     }
                 }
             }
             div { class: "graph-legend",
-                span { class: "legend-title", "流向" }
+                span { class: "legend-title", {tr("流向", "Flow")} }
                 span { class: "legend-item",
                     span { class: "legend-line done" }
-                    "已完成"
+                    {tr("已完成", "Done")}
                 }
                 span { class: "legend-item",
                     span { class: "legend-line blocking" }
-                    "未完成"
+                    {tr("未完成", "Open")}
                 }
                 span { class: "legend-item",
                     span { class: "legend-line risk" }
-                    "风险"
+                    {tr("风险", "Risk")}
                 }
                 span { class: "legend-item",
                     span { class: "legend-line critical" }
-                    "关键"
+                    {tr("关键", "Key")}
+                }
+                if !cross_edges.is_empty() {
+                    span { class: "legend-item",
+                        span { class: "legend-line project" }
+                        {tr("跨项目", "Project")}
+                    }
                 }
                 div { class: "graph-controls",
                     button {
                         class: "graph-control",
                         r#type: "button",
-                        title: "重新排列任务",
-                        aria_label: "重新排列任务",
+                        title: tr("重新排列任务", "Re-arrange tasks"),
+                        aria_label: tr("重新排列任务", "Re-arrange tasks"),
                         disabled: positions.is_empty(),
                         onclick: move |_| {
                             manual_positions.set(HashMap::new());
@@ -1205,48 +1497,54 @@ pub fn GraphView(
                     button {
                         class: "graph-control",
                         r#type: "button",
-                        title: "缩小画布",
-                        aria_label: "缩小画布",
-                        disabled: zoom_value <= 0.5,
-                        onclick: move |_| zoom.set((zoom() - 0.1).max(0.5)),
+                        title: tr("缩小画布", "Zoom out"),
+                        aria_label: tr("缩小画布", "Zoom out"),
+                        disabled: zoom_value <= MIN_ZOOM,
+                        onclick: move |_| zoom.set((zoom() - 0.1).max(MIN_ZOOM)),
                         Icon { name: "minus", size: 14 }
                     }
                     button {
                         class: "graph-zoom-value",
                         r#type: "button",
-                        title: "重置缩放",
-                        aria_label: "重置缩放",
+                        title: tr("重置缩放", "Reset zoom"),
+                        aria_label: tr("重置缩放", "Reset zoom"),
                         onclick: move |_| zoom.set(1.0),
                         "{zoom_percent}"
                     }
                     button {
                         class: "graph-control",
                         r#type: "button",
-                        title: "放大画布",
-                        aria_label: "放大画布",
-                        disabled: zoom_value >= 2.0,
-                        onclick: move |_| zoom.set((zoom() + 0.1).min(2.0)),
+                        title: tr("放大画布", "Zoom in"),
+                        aria_label: tr("放大画布", "Zoom in"),
+                        disabled: zoom_value >= MAX_ZOOM,
+                        onclick: move |_| zoom.set((zoom() + 0.1).min(MAX_ZOOM)),
                         Icon { name: "plus", size: 14 }
                     }
                     button {
                         class: if show_critical { "graph-critical-toggle active" } else { "graph-critical-toggle" },
                         r#type: "button",
-                        title: "高亮项目内最长依赖链",
-                        aria_label: "显示关键路径",
+                        title: tr(
+                            "高亮项目内最长依赖链",
+                            "Highlight the longest dependency chain in the project",
+                        ),
+                        aria_label: tr("显示关键路径", "Show critical path"),
                         disabled: critical.length < 2,
                         onclick: move |_| critical_mode.set(!critical_mode()),
                         Icon { name: "sparkle", size: 13 }
-                        "关键路径"
+                        {tr("关键路径", "Critical path")}
                     }
                     button {
                         class: "graph-export",
                         r#type: "button",
-                        title: "把整张图谱导出为 PNG 图片",
-                        aria_label: "导出图片",
+                        title: tr(
+                            "把整张图谱导出为 PNG 图片",
+                            "Export the whole graph as a PNG image",
+                        ),
+                        aria_label: tr("导出图片", "Export image"),
                         disabled: exporting() || !has_export_nodes,
                         onclick: export_click,
                         Icon { name: "download", size: 13 }
-                        if exporting() { "导出中…" } else { "导出图片" }
+                        if exporting() { {tr("导出中…", "Exporting…")} } else { {tr("导出图片", "Export image")} }
                     }
                 }
             }
@@ -1256,11 +1554,18 @@ pub fn GraphView(
                     div { class: "critical-panel-head",
                         span { class: "critical-panel-icon", Icon { name: "sparkle", size: 16 } }
                         div {
-                            p { "关键路径 · {critical.length} 个任务" }
-                            span { "项目内最长的前置依赖链" }
+                            p { {tf(
+                                format!("关键路径 · {} 个任务", critical.length),
+                                format!(
+                                    "Critical path · {} task{}",
+                                    critical.length,
+                                    if critical.length == 1 { "" } else { "s" }
+                                ),
+                            )} }
+                            span { {tr("项目内最长的前置依赖链", "The longest prerequisite chain in this project")} }
                         }
                         if critical_risk_count > 0 {
-                            span { class: "critical-risk-count", Icon { name: "alert", size: 12 } "{critical_risk_count} 项风险" }
+                            span { class: "critical-risk-count", Icon { name: "alert", size: 12 } {tf(format!("{critical_risk_count} 项风险"), format!("{} at risk", critical_risk_count))} }
                         }
                     }
                     div { class: "critical-route",
@@ -1309,6 +1614,79 @@ pub fn GraphView(
                     if let Ok(size) = event.data().get_content_box_size() {
                         viewport.set((size.width as f32, size.height as f32));
                     }
+                },
+                // Wheel and trackpad pinch zoom around the pointer. Browsers
+                // report a pinch as a ctrl-modified wheel; WebKit reports it
+                // as gesture events, which the bridge turns into the same
+                // ctrl-modified wheel before it gets here.
+                onwheel: move |event| {
+                    event.prevent_default();
+                    let pinch = event.modifiers().contains(Modifiers::CONTROL);
+                    let factor = wheel_zoom_factor(event.delta(), pinch);
+                    if (factor - 1.0).abs() < 1e-4 {
+                        return;
+                    }
+                    let point = event.client_coordinates();
+                    zoom_pending.set(zoom_pending() * factor);
+                    zoom_anchor.set(Some((point.x, point.y)));
+                    if zoom_frame() {
+                        return;
+                    }
+                    let Some(data) = mounted() else {
+                        return;
+                    };
+                    zoom_frame.set(true);
+                    spawn(async move {
+                        loop {
+                            NextFrame {
+                                fired: Rc::new(Cell::new(false)),
+                                closure: None,
+                            }
+                            .await;
+                            let factor = zoom_pending();
+                            zoom_pending.set(1.0);
+                            let Some(point) = zoom_anchor() else {
+                                break;
+                            };
+                            zoom_anchor.set(None);
+                            if (factor - 1.0).abs() < 1e-4 {
+                                continue;
+                            }
+                            let current = zoom();
+                            let next = (current * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                            if (next - current).abs() < 1e-4 {
+                                continue;
+                            }
+                            let Some(element) = data.try_as_web_event() else {
+                                zoom.set(next);
+                                continue;
+                            };
+                            // Keep the content under the pointer in place
+                            // while the canvas changes size.
+                            let rect = element.get_bounding_client_rect();
+                            let local = (point.0 - rect.left(), point.1 - rect.top());
+                            let anchor = (
+                                (element.scroll_left() as f64 + local.0) / current as f64,
+                                (element.scroll_top() as f64 + local.1) / current as f64,
+                            );
+                            let target = (
+                                (anchor.0 * next as f64 - local.0).max(0.0),
+                                (anchor.1 * next as f64 - local.1).max(0.0),
+                            );
+                            zoom.set(next);
+                            // Let the canvas take its new size before
+                            // scrolling the anchored content back under the
+                            // pointer.
+                            NextFrame {
+                                fired: Rc::new(Cell::new(false)),
+                                closure: None,
+                            }
+                            .await;
+                            let coordinates = PixelsVector2D::new(target.0, target.1);
+                            let _ = data.scroll(coordinates, ScrollBehavior::Instant).await;
+                        }
+                        zoom_frame.set(false);
+                    });
                 },
                 onpointerdown: move |event| {
                     if event.trigger_button() != Some(MouseButton::Primary) {
@@ -1434,12 +1812,121 @@ pub fn GraphView(
                         }
                     }
 
+                    for project in project_views {
+                        {
+                            let node_id = project.node_id;
+                            let project_id = project.project_id;
+                            let project_x = project.x;
+                            let project_y = project.y;
+                            let start_autoscroll = start_autoscroll.clone();
+                            let aria = tf(
+                                format!("双击打开项目：{}", project.name),
+                                format!("Double-click to open project: {}", project.name),
+                            );
+                            let waiting_label = tf(
+                                format!("{} 个任务等待", project.waiting),
+                                format!(
+                                    "{} task{} waiting",
+                                    project.waiting,
+                                    if project.waiting == 1 { "" } else { "s" }
+                                ),
+                            );
+                            let prerequisites_label = tf(
+                                format!("{} 个前置任务", project.prerequisites),
+                                format!(
+                                    "{} prerequisite{}",
+                                    project.prerequisites,
+                                    if project.prerequisites == 1 { "" } else { "s" }
+                                ),
+                            );
+                            rsx! {
+                                button {
+                                    key: "graph-project-{node_id}",
+                                    r#type: "button",
+                                    class: "{project.class}",
+                                    style: "{project.style}",
+                                    title: "{aria}",
+                                    onpointerdown: move |event| {
+                                        event.stop_propagation();
+                                        if event.trigger_button() != Some(MouseButton::Primary) {
+                                            return;
+                                        }
+                                        event.prevent_default();
+                                        drag_moved.set(false);
+                                        tap_target.set(None);
+                                        let point = event.client_coordinates();
+                                        if let Some(element) = mounted().and_then(|data| data.try_as_web_event()) {
+                                            drag_state.set(Some(NodeDrag {
+                                                id: node_id,
+                                                pointer: (point.x as f32, point.y as f32),
+                                                position: (project_x + left, project_y + top),
+                                                view_origin: (
+                                                    left + element.scroll_left() as f32 / zoom_value,
+                                                    top + element.scroll_top() as f32 / zoom_value,
+                                                ),
+                                            }));
+                                        }
+                                        drag_pointer.set((point.x, point.y));
+                                        start_autoscroll();
+                                    },
+                                    onmouseenter: move |_| hovered.set(Some(node_id)),
+                                    onmouseleave: move |_| hovered.set(None),
+                                    onclick: move |event| {
+                                        event.stop_propagation();
+                                        if drag_moved() {
+                                            return;
+                                        }
+                                        // Keyboard and assistive technology activate buttons
+                                        // with a click that has no pointer click count.
+                                        let from_keyboard = event.data().try_as_web_event().is_some_and(|event| event.detail() == 0);
+                                        let now = js_sys::Date::now();
+                                        let second_tap = tap_target() == Some(node_id) && now - tap_at() < 450.0;
+                                        if from_keyboard || second_tap {
+                                            tap_target.set(None);
+                                            on_open_project.call(project_id);
+                                        } else {
+                                            tap_target.set(Some(node_id));
+                                            tap_at.set(now);
+                                            selected.set(Some(node_id));
+                                        }
+                                    },
+                                    ondoubleclick: move |event| {
+                                        event.stop_propagation();
+                                        if drag_moved() {
+                                            return;
+                                        }
+                                        tap_target.set(None);
+                                        on_open_project.call(project_id);
+                                    },
+                                    div { class: "node-head",
+                                        span { class: "project-node-icon", aria_hidden: "true",
+                                            span { class: "project-node-dot", style: "background: {project.color};" }
+                                        }
+                                        span { class: "node-title project-node-title", "{project.name}" }
+                                        span { class: "project-node-badge",
+                                            {tr("外部项目", "Other project")}
+                                        }
+                                    }
+                                    div { class: "node-meta",
+                                        div { class: "node-schedule",
+                                            span { class: "node-status project-node-waiting", "{waiting_label}" }
+                                            span { class: "node-due project-node-prereq", "{prerequisites_label}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     for node in node_views {
                         {
                             let node_id = node.id;
                             let node_x = node.x;
                             let node_y = node.y;
-                            let aria = format!("查看依赖关系：{}", node.title);
+                            let aria = tf(
+                                format!("查看依赖关系：{}", node.title),
+                                format!("View dependencies: {}", node.title),
+                            );
                             let start_autoscroll = start_autoscroll.clone();
                             rsx! {
                                 button {
@@ -1492,8 +1979,8 @@ pub fn GraphView(
                                     if node.at_risk {
                                         span {
                                             class: "node-risk-flag",
-                                            title: "已超过风险阈值",
-                                            aria_label: "风险任务",
+                                            title: tr("已超过风险阈值", "Past the risk threshold"),
+                                            aria_label: tr("风险任务", "At-risk task"),
                                             Icon { name: "alert", size: 12 }
                                         }
                                     }
@@ -1507,9 +1994,14 @@ pub fn GraphView(
                                         }
                                         span { class: "node-title", "{node.title}" }
                                         if node.external {
-                                            span { class: "node-external", title: "外部任务：依赖其他人或外部条件",
+                                            span {
+                                                class: "node-external",
+                                                title: tr(
+                                                    "外部任务：依赖其他人或外部条件",
+                                                    "External task: waits on other people or outside conditions",
+                                                ),
                                                 Icon { name: "external", size: 10 }
-                                                "外部"
+                                                {tr("外部", "External")}
                                             }
                                         }
                                     }
@@ -1546,22 +2038,28 @@ pub fn GraphView(
                 }
                 h3 { class: "graph-empty-title",
                     if project_empty {
-                        "这个项目还没有任务"
+                        {tr("这个项目还没有任务", "This project has no tasks yet")}
                     } else {
-                        "还没有项目内的依赖关系"
+                        {tr("还没有项目内的依赖关系", "No dependencies in this project yet")}
                     }
                 }
                 p { class: "graph-empty-body",
                     if project_empty {
-                        "先在这个项目里创建任务，再回到这里为它们建立前置依赖。"
+                        {tr(
+                            "先在这个项目里创建任务，再回到这里为它们建立前置依赖。",
+                            "Create tasks in this project first, then come back to add prerequisites."
+                        )}
                     } else {
-                        "点击下方任意任务，在「前置依赖」里选择它必须先完成的任务。关系图会按项目独立展示。"
+                        {tr(
+                            "点击下方任意任务，在「前置依赖」里选择它必须先完成的任务。关系图会按项目独立展示。",
+                            "Pick any task below and choose its prerequisites under \"Prerequisites\". Each project has its own graph."
+                        )}
                     }
                 }
                 if project_empty {
                     button { class: "btn-soft", onclick: move |_| on_open_all.call(()),
                         Icon { name: "plus", size: 15 }
-                        "去添加任务"
+                        {tr("去添加任务", "Add a task")}
                     }
                 }
             }
@@ -1571,16 +2069,22 @@ pub fn GraphView(
             div { class: "graph-isolated",
                 div { class: "graph-isolated-head",
                     span { class: "graph-isolated-title",
-                        if has_graph { "独立任务" } else { "项目任务" }
+                        if has_graph { {tr("独立任务", "Standalone tasks")} } else { {tr("项目任务", "Project tasks")} }
                     }
-                    span { class: "graph-isolated-count", "{isolated_todos.len()} 项 · 尚未参与项目内依赖关系，点击即可添加" }
+                    span { class: "graph-isolated-count", {tf(
+                        format!("{} 项 · 尚未参与项目内依赖关系，点击即可添加", isolated_todos.len()),
+                        format!("{} · not in any project dependency yet, click to add", isolated_todos.len())
+                    )} }
                 }
                 div { class: "isolated-list",
                     for task in isolated_todos {
                         {
                             let task_id = task.id;
                             let task_title = task.title.clone();
-                            let aria = format!("编辑任务并添加依赖：{}", task.title);
+                            let aria = tf(
+                                format!("编辑任务并添加依赖：{}", task.title),
+                                format!("Edit task and add dependencies: {}", task.title),
+                            );
                             let task_done = task.completed;
                             let edit_todo = task.clone();
                             rsx! {

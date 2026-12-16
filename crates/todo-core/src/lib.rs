@@ -6,8 +6,10 @@
 use serde::{Deserialize, Serialize};
 
 mod graph;
+mod i18n;
 mod sync;
 pub use graph::*;
+pub use i18n::*;
 pub use sync::*;
 
 /// The default project. It always exists, every task falls back to it when no
@@ -15,7 +17,7 @@ pub use sync::*;
 pub const INBOX_LIST_ID: i64 = 1;
 pub const TITLE_MAX_CHARS: usize = 200;
 pub const NOTES_MAX_CHARS: usize = 5000;
-pub const LIST_NAME_MAX_CHARS: usize = 24;
+pub const LIST_NAME_MAX_CHARS: usize = 48;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -63,9 +65,9 @@ impl Priority {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Low => "低",
-            Self::Medium => "中",
-            Self::High => "高",
+            Self::Low => crate::tr("低", "Low"),
+            Self::Medium => crate::tr("中", "Medium"),
+            Self::High => crate::tr("高", "High"),
         }
     }
 }
@@ -211,15 +213,21 @@ pub fn clean_todo_fields(
 ) -> Result<CleanTodo, String> {
     let title = title.trim();
     if title.is_empty() {
-        return Err("任务标题不能为空".to_string());
+        return Err(crate::tr("任务标题不能为空", "Task title cannot be empty").to_string());
     }
     if title.chars().count() > TITLE_MAX_CHARS {
-        return Err(format!("任务标题不能超过 {TITLE_MAX_CHARS} 个字符"));
+        return Err(crate::tf(
+            format!("任务标题不能超过 {TITLE_MAX_CHARS} 个字符"),
+            format!("Task title cannot exceed {TITLE_MAX_CHARS} characters"),
+        ));
     }
 
     let notes = notes.trim();
     if notes.chars().count() > NOTES_MAX_CHARS {
-        return Err(format!("备注不能超过 {NOTES_MAX_CHARS} 个字符"));
+        return Err(crate::tf(
+            format!("备注不能超过 {NOTES_MAX_CHARS} 个字符"),
+            format!("Notes cannot exceed {NOTES_MAX_CHARS} characters"),
+        ));
     }
 
     let due_date = validate_due_date(due_date)?;
@@ -238,12 +246,12 @@ pub fn clean_todo_fields(
 /// adopt `00:00` as the time; this avoids a burst of retroactive notifications
 /// on upgrade and keeps timestamps at midnight out of compact date labels.
 pub fn validate_due_date(raw: Option<&str>) -> Result<Option<String>, String> {
-    validate_optional_datetime(raw, "截止日期")
+    validate_optional_datetime(raw, crate::tr("截止日期", "Due date"))
 }
 
 /// Risk threshold date/times use the same format as due date/times.
 pub fn validate_risk_date(raw: Option<&str>) -> Result<Option<String>, String> {
-    validate_optional_datetime(raw, "风险阈值日期")
+    validate_optional_datetime(raw, crate::tr("风险阈值日期", "Risk threshold date"))
 }
 
 /// Time used when normalizing a legacy date-only value.
@@ -262,13 +270,18 @@ fn validate_optional_datetime(raw: Option<&str>, label: &str) -> Result<Option<S
     }
     normalize_datetime_value(value)
         .map(Some)
-        .ok_or_else(|| format!("{label}格式应为 YYYY-MM-DDTHH:MM"))
+        .ok_or_else(|| {
+            crate::tf(
+                format!("{label}格式应为 YYYY-MM-DDTHH:MM"),
+                format!("{label} must use YYYY-MM-DDTHH:MM"),
+            )
+        })
 }
 
 /// Normalizes a stored value into the canonical `YYYY-MM-DDTHH:MM` form.
 /// `None`/empty input maps to `None`; malformed input is an error.
 pub fn normalize_datetime(raw: Option<&str>) -> Result<Option<String>, String> {
-    validate_optional_datetime(raw, "日期时间")
+    validate_optional_datetime(raw, crate::tr("日期时间", "Date and time"))
 }
 
 /// Like [`normalize_datetime`], but returns `None` for empty *and* malformed
@@ -386,10 +399,13 @@ fn is_leap_year(year: u32) -> bool {
 pub fn clean_list_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
     if name.is_empty() {
-        return Err("项目名称不能为空".to_string());
+        return Err(crate::tr("项目名称不能为空", "Project name cannot be empty").to_string());
     }
     if name.chars().count() > LIST_NAME_MAX_CHARS {
-        return Err(format!("项目名称不能超过 {LIST_NAME_MAX_CHARS} 个字符"));
+        return Err(crate::tf(
+            format!("项目名称不能超过 {LIST_NAME_MAX_CHARS} 个字符"),
+            format!("Project name cannot exceed {LIST_NAME_MAX_CHARS} characters"),
+        ));
     }
     Ok(name.to_string())
 }
@@ -401,7 +417,7 @@ pub fn clean_color(raw: &str) -> Result<String, String> {
         || !color.starts_with('#')
         || !color[1..].chars().all(|c| c.is_ascii_hexdigit())
     {
-        return Err("项目颜色应为 #RRGGBB 格式".to_string());
+        return Err(crate::tr("项目颜色应为 #RRGGBB 格式", "Project colour must be #RRGGBB").to_string());
     }
     Ok(color.to_ascii_uppercase())
 }
@@ -638,6 +654,13 @@ mod tests {
     fn validates_list_name_and_color() {
         assert_eq!(clean_list_name("  阅读清单 ").unwrap(), "阅读清单");
         assert!(clean_list_name("   ").is_err());
+        assert_eq!(
+            clean_list_name(&"字".repeat(LIST_NAME_MAX_CHARS))
+                .unwrap()
+                .chars()
+                .count(),
+            LIST_NAME_MAX_CHARS
+        );
         assert!(clean_list_name(&"字".repeat(LIST_NAME_MAX_CHARS + 1)).is_err());
 
         assert_eq!(clean_color(" #4c7df0 ").unwrap(), "#4C7DF0");

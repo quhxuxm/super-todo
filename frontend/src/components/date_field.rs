@@ -3,8 +3,10 @@ use super_todo_core::{date_part, time_part, PICKER_DEFAULT_TIME};
 
 use crate::components::icons::Icon;
 use crate::date;
+use crate::i18n::{is_en, tf, tr};
 
 const WEEKDAY_LABELS: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
+const WEEKDAY_LABELS_EN: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
 
 /// Prominent date field with a custom, large calendar picker dialog.
 ///
@@ -38,9 +40,15 @@ pub fn DateField(
 
     let (main, hint) = if is_empty {
         if compact {
-            ("选择日期".to_string(), "点击打开日历".to_string())
+            (
+                tr("选择日期", "Pick a date").to_string(),
+                tr("点击打开日历", "Click to open the calendar").to_string(),
+            )
         } else {
-            (format!("选择{label}"), "点击打开日历".to_string())
+            (
+                tf(format!("选择{label}"), format!("Pick {label}")),
+                tr("点击打开日历", "Click to open the calendar").to_string(),
+            )
         }
     } else {
         date::date_field_summary(&value, &today)
@@ -75,7 +83,7 @@ pub fn DateField(
             class: "{field_class}",
             role: "button",
             tabindex: "0",
-            aria_label: "选择{label}",
+            aria_label: tf(format!("选择{label}"), format!("Pick {label}")),
             onclick: {
                 let source = open_source.clone();
                 move |_| open_date_picker(&source, open, view_year, view_month, selected_time)
@@ -97,8 +105,8 @@ pub fn DateField(
                 button {
                     class: "date-field-clear",
                     r#type: "button",
-                    title: "清除{label}",
-                    aria_label: "清除{label}",
+                    title: tf(format!("清除{label}"), format!("Clear {label}")),
+                    aria_label: tf(format!("清除{label}"), format!("Clear {label}")),
                     onclick: move |event| {
                         event.stop_propagation();
                         on_change.call(String::new());
@@ -125,13 +133,13 @@ pub fn DateField(
             div { class: "date-picker-overlay",
                 div { class: "date-picker-backdrop", onclick: move |_| open.set(false) }
 
-                div { class: "date-picker-card", role: "dialog", aria_label: "选择{label}",
+                div { class: "date-picker-card", role: "dialog", aria_label: tf(format!("选择{label}"), format!("Pick {label}")),
                     div { class: "date-picker-head",
                         button {
                             class: "date-picker-nav",
                             r#type: "button",
-                            title: "上个月",
-                            aria_label: "上个月",
+                            title: tr("上个月", "Previous month"),
+                            aria_label: tr("上个月", "Previous month"),
                             onclick: move |_| {
                                 let (year, month) = date::shift_month(view_year(), view_month(), -1);
                                 view_year.set(year);
@@ -139,12 +147,12 @@ pub fn DateField(
                             },
                             Icon { name: "chevron-left", size: 17 }
                         }
-                        div { class: "date-picker-month", "{current_year}年{current_month}月" }
+                        div { class: "date-picker-month", "{date::month_title(current_year, current_month)}" }
                         button {
                             class: "date-picker-nav",
                             r#type: "button",
-                            title: "下个月",
-                            aria_label: "下个月",
+                            title: tr("下个月", "Next month"),
+                            aria_label: tr("下个月", "Next month"),
                             onclick: move |_| {
                                 let (year, month) = date::shift_month(view_year(), view_month(), 1);
                                 view_year.set(year);
@@ -155,7 +163,7 @@ pub fn DateField(
                     }
 
                     div { class: "date-picker-weekdays",
-                        for label in WEEKDAY_LABELS {
+                        for label in if is_en() { &WEEKDAY_LABELS_EN } else { &WEEKDAY_LABELS } {
                             span { key: "{label}", class: "date-picker-weekday", "{label}" }
                         }
                     }
@@ -179,9 +187,9 @@ pub fn DateField(
                                 }
                                 let iso_for_click = iso.clone();
                                 let label = if is_selected {
-                                    format!("{iso}（已选择）")
+                                    tf(format!("{iso}（已选择）"), format!("{iso} (selected)"))
                                 } else if is_today {
-                                    format!("{iso}（今天）")
+                                    tf(format!("{iso}（今天）"), format!("{iso} (today)"))
                                 } else {
                                     iso.clone()
                                 };
@@ -202,17 +210,17 @@ pub fn DateField(
                         }
                     }
 
-                    div { class: "date-picker-time-row", role: "group", aria_label: "时间",
-                        span { class: "date-picker-time-label", aria_hidden: "true", "时间" }
+                    div { class: "date-picker-time-row", role: "group", aria_label: tr("时间", "Time"),
+                        span { class: "date-picker-time-label", aria_hidden: "true", {tr("时间", "Time")} }
                         TimeSpinner {
-                            label: "小时",
+                            label: tr("小时", "Hour"),
                             value: hour,
                             max: 23,
                             on_change: move |hour| selected_time.write().0 = hour,
                         }
                         span { class: "date-picker-time-separator", aria_hidden: "true", ":" }
                         TimeSpinner {
-                            label: "分钟",
+                            label: tr("分钟", "Minute"),
                             value: minute,
                             max: 59,
                             on_change: move |minute| selected_time.write().1 = minute,
@@ -229,7 +237,7 @@ pub fn DateField(
                                         on_change.call(String::new());
                                         open.set(false);
                                     },
-                                    "清除"
+                                    {tr("清除", "Clear")}
                                 }
                             }
                             button {
@@ -239,7 +247,7 @@ pub fn DateField(
                                     on_change.call(combine(date_part(&today_for_button), selected_time()));
                                     open.set(false);
                                 },
-                                "今天"
+                                {tr("今天", "Today")}
                             }
                         }
                         div { class: "date-picker-quick",
@@ -247,7 +255,7 @@ pub fn DateField(
                                 r#type: "button",
                                 class: "date-picker-link date-picker-cancel",
                                 onclick: move |_| open.set(false),
-                                "取消"
+                                {tr("取消", "Cancel")}
                             }
                             button {
                                 r#type: "button",
@@ -256,7 +264,7 @@ pub fn DateField(
                                     on_change.call(combine(&value_for_cells, selected_time()));
                                     open.set(false);
                                 },
-                                "确定"
+                                {tr("确定", "Confirm")}
                             }
                         }
                     }
@@ -351,7 +359,7 @@ fn TimeSpinner(label: &'static str, value: u8, max: u8, on_change: EventHandler<
                 },
             }
             div { class: "date-picker-spinner-controls",
-                for (delta, action, icon) in [(1, "增加", "chevron-up"), (-1, "减少", "chevron-down")] {
+                for (delta, action, icon) in [(1, tr("增加", "Increase"), "chevron-up"), (-1, tr("减少", "Decrease"), "chevron-down")] {
                     button {
                         r#type: "button",
                         tabindex: "-1",
