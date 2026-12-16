@@ -396,15 +396,6 @@ pub fn GraphView(
         .windows(2)
         .map(|pair| (pair[1], pair[0]))
         .collect();
-    let critical_todos: Vec<Todo> = critical
-        .todo_ids
-        .iter()
-        .filter_map(|id| by_id.get(id).map(|todo| (*todo).clone()))
-        .collect();
-    let critical_risk_count = critical_todos
-        .iter()
-        .filter(|todo| is_at_risk(todo, &today))
-        .count();
     let show_critical = critical_mode() && critical.length >= 2;
 
     let focusable = |id: &i64| visible_ids.contains(id) || project_node_ids.contains(id);
@@ -1550,6 +1541,7 @@ pub fn GraphView(
                                 "Highlight the longest dependency chain in the project",
                             ),
                             aria_label: tr("显示关键路径", "Show critical path"),
+                            aria_pressed: if show_critical { "true" } else { "false" },
                             disabled: critical.length < 2,
                             onclick: move |_| critical_mode.set(!critical_mode()),
                             Icon { name: "sparkle", size: 13 }
@@ -1568,56 +1560,6 @@ pub fn GraphView(
                         onclick: export_click,
                         Icon { name: "download", size: 13 }
                         if exporting() { {tr("导出中…", "Exporting…")} } else { {tr("导出图片", "Export image")} }
-                    }
-                }
-            }
-
-            if show_critical {
-                div { class: "graph-critical-panel",
-                    div { class: "critical-panel-head",
-                        span { class: "critical-panel-icon", Icon { name: "sparkle", size: 16 } }
-                        div {
-                            p { {tf(
-                                format!("关键路径 · {} 个任务", critical.length),
-                                format!(
-                                    "Critical path · {} task{}",
-                                    critical.length,
-                                    if critical.length == 1 { "" } else { "s" }
-                                ),
-                            )} }
-                            span { {tr("项目内最长的前置依赖链", "The longest prerequisite chain in this project")} }
-                        }
-                        if critical_risk_count > 0 {
-                            span { class: "critical-risk-count", Icon { name: "alert", size: 12 } {tf(format!("{critical_risk_count} 项风险"), format!("{} at risk", critical_risk_count))} }
-                        }
-                    }
-                    div { class: "critical-route",
-                        for (index, task) in critical_todos.iter().enumerate() {
-                            {
-                                let task_id = task.id;
-                                let task_title = shorten(&task.title, 18);
-                                let task_risk = is_at_risk(task, &today);
-                                let task_done = task.completed;
-                                rsx! {
-                                    if index > 0 {
-                                        span { class: "critical-arrow", aria_hidden: "true", Icon { name: "arrow-right", size: 12 } }
-                                    }
-                                    button {
-                                        class: if task_done {
-                                            "critical-chip done"
-                                        } else if task_risk {
-                                            "critical-chip at-risk"
-                                        } else {
-                                            "critical-chip"
-                                        },
-                                        title: "{task.title}",
-                                        onclick: move |_| selected.set(Some(task_id)),
-                                        span { class: "critical-index", "{index + 1}" }
-                                        span { class: "critical-chip-title", "{task_title}" }
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
