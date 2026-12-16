@@ -196,23 +196,13 @@ pub fn validate_dependency_ids(
 
     for id in &ids {
         if *id == todo_id {
-            return Err(
-                crate::tr("任务不能依赖自己", "A task cannot depend on itself").to_string(),
-            );
+            return Err(crate::t("error.dependency.self").to_string());
         }
         if !todo_ids.contains(id) {
-            return Err(crate::tr(
-                "所选前置任务不存在",
-                "The selected prerequisite does not exist",
-            )
-            .to_string());
+            return Err(crate::t("error.dependency.missing").to_string());
         }
         if would_create_cycle(todo_id, *id, &existing_without_self) {
-            return Err(crate::tr(
-                "不能添加该依赖：会形成循环依赖",
-                "Cannot add this dependency: it would create a cycle",
-            )
-            .to_string());
+            return Err(crate::t("error.dependency.cycle").to_string());
         }
     }
     Ok(ids)
@@ -693,10 +683,10 @@ impl GraphMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            GraphMode::Horizontal => crate::tr("横排", "Horizontal"),
-            GraphMode::Vertical => crate::tr("竖排", "Vertical"),
-            GraphMode::Tree => crate::tr("树形", "Tree"),
-            GraphMode::Star => crate::tr("星形", "Star"),
+            GraphMode::Horizontal => crate::t("graph.mode.horizontal"),
+            GraphMode::Vertical => crate::t("graph.mode.vertical"),
+            GraphMode::Tree => crate::t("graph.mode.tree"),
+            GraphMode::Star => crate::t("graph.mode.star"),
         }
     }
 }

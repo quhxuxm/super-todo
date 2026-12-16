@@ -14,14 +14,14 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(
         app,
         "tray-show",
-        super_todo_core::tr("显示主窗口", "Show Super Todo"),
+        super_todo_core::t("tray.show"),
         true,
         None::<&str>,
     )?;
     let quit = MenuItem::with_id(
         app,
         "tray-quit",
-        super_todo_core::tr("退出 Super Todo", "Quit Super Todo"),
+        super_todo_core::t("tray.quit"),
         true,
         None::<&str>,
     )?;

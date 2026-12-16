@@ -65,9 +65,9 @@ impl Priority {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Low => crate::tr("低", "Low"),
-            Self::Medium => crate::tr("中", "Medium"),
-            Self::High => crate::tr("高", "High"),
+            Self::Low => crate::t("priority.low"),
+            Self::Medium => crate::t("priority.medium"),
+            Self::High => crate::t("priority.high"),
         }
     }
 }
@@ -213,20 +213,20 @@ pub fn clean_todo_fields(
 ) -> Result<CleanTodo, String> {
     let title = title.trim();
     if title.is_empty() {
-        return Err(crate::tr("任务标题不能为空", "Task title cannot be empty").to_string());
+        return Err(crate::t("error.task.title_empty").to_string());
     }
     if title.chars().count() > TITLE_MAX_CHARS {
-        return Err(crate::tf(
-            format!("任务标题不能超过 {TITLE_MAX_CHARS} 个字符"),
-            format!("Task title cannot exceed {TITLE_MAX_CHARS} characters"),
+        return Err(crate::t_args(
+            "error.task.title_too_long",
+            &[TITLE_MAX_CHARS.to_string()],
         ));
     }
 
     let notes = notes.trim();
     if notes.chars().count() > NOTES_MAX_CHARS {
-        return Err(crate::tf(
-            format!("备注不能超过 {NOTES_MAX_CHARS} 个字符"),
-            format!("Notes cannot exceed {NOTES_MAX_CHARS} characters"),
+        return Err(crate::t_args(
+            "error.task.notes_too_long",
+            &[NOTES_MAX_CHARS.to_string()],
         ));
     }
 
@@ -246,12 +246,12 @@ pub fn clean_todo_fields(
 /// adopt `00:00` as the time; this avoids a burst of retroactive notifications
 /// on upgrade and keeps timestamps at midnight out of compact date labels.
 pub fn validate_due_date(raw: Option<&str>) -> Result<Option<String>, String> {
-    validate_optional_datetime(raw, crate::tr("截止日期", "Due date"))
+    validate_optional_datetime(raw, crate::t("field.due_date"))
 }
 
 /// Risk threshold date/times use the same format as due date/times.
 pub fn validate_risk_date(raw: Option<&str>) -> Result<Option<String>, String> {
-    validate_optional_datetime(raw, crate::tr("风险阈值日期", "Risk threshold date"))
+    validate_optional_datetime(raw, crate::t("field.risk_date"))
 }
 
 /// Time used when normalizing a legacy date-only value.
@@ -270,18 +270,13 @@ fn validate_optional_datetime(raw: Option<&str>, label: &str) -> Result<Option<S
     }
     normalize_datetime_value(value)
         .map(Some)
-        .ok_or_else(|| {
-            crate::tf(
-                format!("{label}格式应为 YYYY-MM-DDTHH:MM"),
-                format!("{label} must use YYYY-MM-DDTHH:MM"),
-            )
-        })
+        .ok_or_else(|| crate::t_args("error.datetime.format", &[label]))
 }
 
 /// Normalizes a stored value into the canonical `YYYY-MM-DDTHH:MM` form.
 /// `None`/empty input maps to `None`; malformed input is an error.
 pub fn normalize_datetime(raw: Option<&str>) -> Result<Option<String>, String> {
-    validate_optional_datetime(raw, crate::tr("日期时间", "Date and time"))
+    validate_optional_datetime(raw, crate::t("field.datetime"))
 }
 
 /// Like [`normalize_datetime`], but returns `None` for empty *and* malformed
@@ -399,12 +394,12 @@ fn is_leap_year(year: u32) -> bool {
 pub fn clean_list_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
     if name.is_empty() {
-        return Err(crate::tr("项目名称不能为空", "Project name cannot be empty").to_string());
+        return Err(crate::t("error.project.name_empty").to_string());
     }
     if name.chars().count() > LIST_NAME_MAX_CHARS {
-        return Err(crate::tf(
-            format!("项目名称不能超过 {LIST_NAME_MAX_CHARS} 个字符"),
-            format!("Project name cannot exceed {LIST_NAME_MAX_CHARS} characters"),
+        return Err(crate::t_args(
+            "error.project.name_too_long",
+            &[LIST_NAME_MAX_CHARS.to_string()],
         ));
     }
     Ok(name.to_string())
@@ -417,7 +412,7 @@ pub fn clean_color(raw: &str) -> Result<String, String> {
         || !color.starts_with('#')
         || !color[1..].chars().all(|c| c.is_ascii_hexdigit())
     {
-        return Err(crate::tr("项目颜色应为 #RRGGBB 格式", "Project colour must be #RRGGBB").to_string());
+        return Err(crate::t("error.project.color_invalid").to_string());
     }
     Ok(color.to_ascii_uppercase())
 }
@@ -630,11 +625,15 @@ mod tests {
             Some("2026-12-15T00:00")
         );
         assert_eq!(
-            normalize_datetime(Some("2026-12-15T14:35")).unwrap().as_deref(),
+            normalize_datetime(Some("2026-12-15T14:35"))
+                .unwrap()
+                .as_deref(),
             Some("2026-12-15T14:35")
         );
         assert_eq!(
-            normalize_datetime(Some("2026-12-15 14:35")).unwrap().as_deref(),
+            normalize_datetime(Some("2026-12-15 14:35"))
+                .unwrap()
+                .as_deref(),
             Some("2026-12-15T14:35")
         );
         assert_eq!(normalize_datetime(Some("   ")).unwrap(), None);
@@ -733,10 +732,20 @@ mod tests {
 
     #[test]
     fn day_based_views_ignore_the_time_of_day() {
-        let due_today_at_night =
-            todo(1, "今晚", Priority::Medium, Some("2026-12-15T22:30"), INBOX_LIST_ID);
-        let due_tomorrow_morning =
-            todo(2, "明早", Priority::Medium, Some("2026-12-16T08:00"), INBOX_LIST_ID);
+        let due_today_at_night = todo(
+            1,
+            "今晚",
+            Priority::Medium,
+            Some("2026-12-15T22:30"),
+            INBOX_LIST_ID,
+        );
+        let due_tomorrow_morning = todo(
+            2,
+            "明早",
+            Priority::Medium,
+            Some("2026-12-16T08:00"),
+            INBOX_LIST_ID,
+        );
         let todos = vec![due_today_at_night, due_tomorrow_morning];
         let today = "2026-12-15";
 

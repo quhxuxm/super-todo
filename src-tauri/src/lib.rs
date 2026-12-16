@@ -37,13 +37,7 @@ fn with_sync<T>(
     let mut sync = state
         .sync
         .lock()
-        .map_err(|_| {
-            super_todo_core::tr(
-                "同步设置暂时不可用，请重试",
-                "Sync settings are temporarily unavailable, please retry",
-            )
-            .to_string()
-        })?;
+        .map_err(|_| super_todo_core::t("error.sync.unavailable").to_string())?;
     action(&mut sync)
 }
 
@@ -70,13 +64,7 @@ fn snapshot_for_sync(state: &AppState) -> Result<Vec<u8>, String> {
         let db = state
             .db
             .lock()
-            .map_err(|_| {
-                super_todo_core::tr(
-                    "数据库暂时不可用，请重试",
-                    "The database is temporarily unavailable, please retry",
-                )
-                .to_string()
-            })?;
+            .map_err(|_| super_todo_core::t("error.database.unavailable").to_string())?;
         db.export_snapshot(&destination)
     };
     if let Err(error) = export_result {
@@ -86,10 +74,7 @@ fn snapshot_for_sync(state: &AppState) -> Result<Vec<u8>, String> {
 
     let bytes = std::fs::read(&destination).map_err(|error| {
         let _ = std::fs::remove_file(&destination);
-        super_todo_core::tf(
-            format!("读取数据库快照失败：{error}"),
-            format!("Could not read the database snapshot: {error}"),
-        )
+        super_todo_core::t_args("export.snapshot.read_failed", &[error.to_string()])
     });
     let _ = std::fs::remove_file(&destination);
     let _ = std::fs::remove_file(destination.with_extension("db-wal"));
@@ -104,13 +89,7 @@ fn with_db<T>(
     let mut db = state
         .db
         .lock()
-        .map_err(|_| {
-            super_todo_core::tr(
-                "数据库暂时不可用，请重试",
-                "The database is temporarily unavailable, please retry",
-            )
-            .to_string()
-        })?;
+        .map_err(|_| super_todo_core::t("error.database.unavailable").to_string())?;
     action(&mut db)
 }
 
@@ -208,8 +187,7 @@ fn delete_list(state: State<'_, AppState>, id: i64) -> Result<AppSnapshot, Strin
 /// Keeps backend messages in the same language as the interface.
 #[tauri::command]
 fn set_ui_language(lang: String) -> String {
-    super_todo_core::set_language_en(lang == "en");
-    lang
+    super_todo_core::set_language(&lang).to_string()
 }
 
 // -------------------------------------------------------- graph image export
@@ -262,11 +240,7 @@ fn write_png_to_dirs(
     file_name: &str,
     bytes: &[u8],
 ) -> Result<String, String> {
-    let mut last_error = super_todo_core::tr(
-        "没有可用的导出目录",
-        "No writable export directory is available",
-    )
-    .to_string();
+    let mut last_error = super_todo_core::t("export.directory.unavailable").to_string();
     for dir in candidates {
         if std::fs::create_dir_all(dir).is_err() {
             continue;
@@ -275,10 +249,8 @@ fn write_png_to_dirs(
         match std::fs::write(&target, bytes) {
             Ok(()) => return Ok(target.to_string_lossy().to_string()),
             Err(error) => {
-                last_error = super_todo_core::tf(
-                    format!("无法写入导出文件：{error}"),
-                    format!("Could not write the exported file: {error}"),
-                )
+                last_error =
+                    super_todo_core::t_args("export.file.write_failed", &[error.to_string()])
             }
         }
     }
@@ -317,26 +289,16 @@ fn export_graph_image(app: AppHandle, data: String, file_name: String) -> Result
         .strip_prefix("data:image/png;base64,")
         .unwrap_or(data.as_str());
     if encoded.len() > MAX_BYTES * 2 {
-        return Err(
-            super_todo_core::tr("导出的图片过大", "The exported image is too large").to_string(),
-        );
+        return Err(super_todo_core::t("export.image.too_large").to_string());
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded.trim())
-        .map_err(|_| {
-            super_todo_core::tr("图片数据无法解析", "Could not decode the image data").to_string()
-        })?;
+        .map_err(|_| super_todo_core::t("export.image.decode_failed").to_string())?;
     if bytes.len() > MAX_BYTES {
-        return Err(
-            super_todo_core::tr("导出的图片过大", "The exported image is too large").to_string(),
-        );
+        return Err(super_todo_core::t("export.image.too_large").to_string());
     }
     if !bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return Err(super_todo_core::tr(
-            "导出的内容不是有效的 PNG 图片",
-            "The exported content is not a valid PNG image",
-        )
-        .to_string());
+        return Err(super_todo_core::t("export.image.invalid_png").to_string());
     }
     write_export_png(&app, &sanitize_export_name(&file_name), &bytes)
 }
@@ -356,13 +318,7 @@ fn github_sync_save_settings(
     let _gate = state
         .sync_gate
         .try_lock()
-        .map_err(|_| {
-            super_todo_core::tr(
-                "正在同步中，请稍候再保存",
-                "A sync is running, please save again shortly",
-            )
-            .to_string()
-        })?;
+        .map_err(|_| super_todo_core::t("sync.busy").to_string())?;
     with_sync(&state, |sync| sync.save_settings(input))
 }
 
@@ -408,11 +364,7 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
                 Err(error) => return Err(error),
             }
         }
-        Err(super_todo_core::tr(
-            "GitHub 备份正在被其他设备更新，请重试",
-            "The GitHub backup is being updated by another device, please retry",
-        )
-        .to_string())
+        Err(super_todo_core::t("sync.conflict").to_string())
     }
     .await;
 
