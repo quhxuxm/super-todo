@@ -49,6 +49,12 @@ const HOTKEY_SCRIPT: &str = r#"
                     }
                     return;
                 }
+                const edgeMenuDismiss = document.getElementById('graph-edge-menu-dismiss');
+                if (edgeMenuDismiss) {
+                    event.preventDefault();
+                    edgeMenuDismiss.click();
+                    return;
+                }
                 const overlays = document.querySelectorAll('.modal-overlay');
                 const topOverlay = overlays.length ? overlays[overlays.length - 1] : null;
                 const closeButton = topOverlay && topOverlay.querySelector('.modal-close, .confirm-actions .btn-secondary');
@@ -65,7 +71,14 @@ const HOTKEY_SCRIPT: &str = r#"
                 return;
             }
             const isUndo = (event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'z';
-            if (isUndo && !typing && !document.querySelector('.modal-overlay')) {
+            // The graph view focuses the search box on entry, so `typing` is
+            // true even though the user is not editing text. Undoing a graph
+            // drag must still work from there. Only suppress the shortcut when
+            // a real text editor has focus (a modal input or a contenteditable
+            // such as the rich-notes editor).
+            const editingText = (target && target.isContentEditable) ||
+                (typing && document.querySelector('.modal-overlay'));
+            if (isUndo && !editingText && !document.querySelector('.modal-overlay')) {
                 const graphUndo = document.getElementById('graph-undo');
                 if (graphUndo && !graphUndo.disabled) {
                     event.preventDefault();
@@ -76,6 +89,20 @@ const HOTKEY_SCRIPT: &str = r#"
                 if (undo) {
                     event.preventDefault();
                     undo.click();
+                    return;
+                }
+            }
+            const isDelete = event.key === 'Delete' || event.key === 'Backspace';
+            // Delete removes the selected dependency edge. Text fields keep
+            // their own Delete/Backspace behaviour, and open pickers/modals
+            // suppress it just like they suppress graph undo.
+            if (isDelete && !typing && !document.querySelector('.modal-overlay') &&
+                !document.querySelector('.date-picker-overlay') &&
+                !document.querySelector('.progress-menu, .config-menu')) {
+                const deleteEdge = document.getElementById('graph-edge-delete');
+                if (deleteEdge) {
+                    event.preventDefault();
+                    deleteEdge.click();
                     return;
                 }
             }
@@ -1091,7 +1118,7 @@ fn App() -> Element {
                                         project_id: graph_project_value,
                                         today: today.clone(),
                                         arrow_direction,
-                                        history_version: graph_history_version(),
+                                        history_version: graph_history_version,
                                         can_undo: !graph_undo_stack().is_empty() && !graph_undo_busy(),
                                         on_history: move |change: GraphHistoryChange| {
                                             let action = UndoAction::GraphState {

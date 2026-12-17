@@ -55,12 +55,37 @@ const EDGE_MAX_SPEED: f64 = 420.0;
 // canvas, so the scroll only pauses for the single frame the growth takes.
 const DRAG_RUNWAY: f32 = 96.0;
 
+/// Pointer handlers on the canvas call `preventDefault` to keep text selection
+/// and native drag out of the way. That also stops the browser from moving
+/// focus off the search box, so keyboard shortcuts such as Ctrl/Cmd+Z would be
+/// mistaken for text editing. Blur explicitly whenever a canvas pointer
+/// gesture begins.
+fn blur_canvas_input() {
+    spawn(async move {
+        let _ = document::eval(
+            "if (document.activeElement && document.activeElement.blur) document.activeElement.blur();",
+        )
+        .await;
+    });
+}
+
 #[derive(Clone, Copy)]
 struct NodeDrag {
     id: i64,
     pointer: (f32, f32),
     position: (f32, f32),
     view_origin: (f32, f32),
+}
+
+/// Right-click menu opened on a selected dependency edge. It remembers the
+/// edge's two ends so the menu can delete that exact dependency, plus the
+/// viewport point where the menu should open.
+#[derive(Clone, Copy, PartialEq)]
+struct EdgeMenuState {
+    prerequisite_id: i64,
+    dependent_id: i64,
+    x: f64,
+    y: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,7 +431,7 @@ pub fn GraphView(
     project_id: i64,
     today: String,
     arrow_direction: GraphArrowDirection,
-    history_version: u64,
+    history_version: Signal<u64>,
     can_undo: bool,
     on_history: EventHandler<GraphHistoryChange>,
     on_undo: EventHandler<()>,
@@ -420,6 +445,7 @@ pub fn GraphView(
 ) -> Element {
     let mut selected = use_signal(|| None::<i64>);
     let mut selected_edge = use_signal(|| None::<String>);
+    let mut edge_menu = use_signal(|| None::<EdgeMenuState>);
     let mut focused = use_signal(|| None::<i64>);
     let mut mounted = use_signal(|| None::<Rc<MountedData>>);
     let mut viewport = use_signal(|| (0.0f32, 0.0f32));
@@ -467,6 +493,7 @@ pub fn GraphView(
         critical_mode.set(false);
         selected.set(None);
         selected_edge.set(None);
+        edge_menu.set(None);
         focused.set(None);
         drag_state.set(None);
         drag_before_positions.set(None);
@@ -483,9 +510,12 @@ pub fn GraphView(
         store_graph_positions(project_id, &manual_positions());
     };
 
-    let mut applied_history_version = use_signal(|| history_version);
+    let mut applied_history_version = use_signal(|| history_version());
     use_effect(move || {
-        let version = history_version;
+        // Read the signal inside the effect so undo reloads the manual
+        // positions here. A plain version number copied in as a prop would not
+        // re-trigger an effect that never subscribes to it.
+        let version = history_version();
         if version == applied_history_version() {
             return;
         }
@@ -503,6 +533,7 @@ pub fn GraphView(
         drag_state.set(None);
         drag_before_positions.set(None);
         drag_bounds.set((0.0, 0.0, 0.0, 0.0));
+        edge_menu.set(None);
     });
 
     // Keep the project's tasks (still subject to the search box) and only the
@@ -571,37 +602,64 @@ pub fn GraphView(
     let mut layout = layout_graph_positions(&layout_ids, &layout_edges, mode);
     let (viewport_w, viewport_h) = viewport();
 
-    // Keep standalone cards near the visible part of the canvas without
-    // occupying the layers used by dependency chains. Use unscaled viewport
-    // width so zooming does not reflow the cards.
+    // Standalone cards sit in a fixed grid keyed by each task's position in
+    // the project list, with the column count derived only from the viewport.
+    // A dependency drag moves the linked tasks into the flow layout below the
+    // grid while every task that stayed standalone keeps its exact slot.
+    let total_tasks = scoped_todos.len();
+    let column_step = NODE_WIDTH + ROW_GAP;
+    let row_step = NODE_HEIGHT + ROW_GAP;
+    let visible_width = viewport_w - CANVAS_PAD * 2.0;
+    let columns = (((visible_width + ROW_GAP) / column_step) as usize).max(1);
+    let ref_cols = columns.min(total_tasks);
+    let ref_rows = total_tasks.div_ceil(columns);
+    let ref_width = if total_tasks == 0 {
+        0.0
+    } else {
+        ref_cols as f32 * column_step - ROW_GAP
+    };
+    let ref_height = if ref_rows == 0 {
+        0.0
+    } else {
+        ref_rows as f32 * row_step - ROW_GAP
+    };
     if !standalone_ids.is_empty() {
-        let column_step = NODE_WIDTH + ROW_GAP;
-        let visible_width = viewport_w - CANVAS_PAD * 2.0;
-        let columns =
-            (((visible_width + ROW_GAP) / column_step) as usize).clamp(1, standalone_ids.len());
-        let row_count = standalone_ids.len().div_ceil(columns);
-        let grid_width = columns as f32 * column_step - ROW_GAP;
-        let grid_top = if layout.points.is_empty() {
-            0.0
-        } else {
-            layout.height + ROW_GAP * 2.0
-        };
-        let shift_x = ((grid_width - layout.width) * 0.5).max(0.0);
-        for point in &mut layout.points {
-            point.x += shift_x;
+        let mut grid_points = Vec::new();
+        let mut max_col = 0usize;
+        let mut max_row = 0usize;
+        for (index, todo) in scoped_todos.iter().enumerate() {
+            if involved.contains(&todo.id) {
+                continue;
+            }
+            let col = index % columns;
+            let row = index / columns;
+            max_col = max_col.max(col);
+            max_row = max_row.max(row);
+            grid_points.push(GraphPoint {
+                todo_id: todo.id,
+                x: col as f32 * column_step,
+                y: row as f32 * row_step,
+            });
         }
-        layout.points.extend(
-            standalone_ids
-                .into_iter()
-                .enumerate()
-                .map(|(index, todo_id)| GraphPoint {
-                    todo_id,
-                    x: (index % columns) as f32 * column_step,
-                    y: grid_top + (index / columns) as f32 * (NODE_HEIGHT + ROW_GAP),
-                }),
-        );
+        let grid_width = (max_col + 1) as f32 * column_step - ROW_GAP;
+        let grid_height = (max_row + 1) as f32 * row_step - ROW_GAP;
+        let has_connected = !layout.points.is_empty();
+        let connected_top = if has_connected {
+            grid_height + ROW_GAP * 2.0
+        } else {
+            0.0
+        };
+        for point in &mut layout.points {
+            point.y += connected_top;
+        }
+        let connected_height = if has_connected {
+            connected_top + layout.height
+        } else {
+            0.0
+        };
+        layout.points.extend(grid_points);
         layout.width = layout.width.max(grid_width);
-        layout.height = grid_top + row_count as f32 * (NODE_HEIGHT + ROW_GAP) - ROW_GAP;
+        layout.height = connected_height.max(grid_height);
     }
 
     let by_id: HashMap<i64, &Todo> = scoped_todos.iter().map(|todo| (todo.id, todo)).collect();
@@ -625,9 +683,10 @@ pub fn GraphView(
     let selected_id = selected().filter(focusable);
     let selected_edge_key = selected_edge();
     let focused_id = focused().filter(focusable);
-    let focus_id = focused_id
-        .or(selected_id)
-        .filter(|id| involved.contains(id) || project_node_ids.contains(id));
+    // A standalone task (one with no dependencies yet) is still focusable:
+    // dragging it dims the rest of the canvas just like a task in a chain, so
+    // the grabbed card stays the clear center of attention.
+    let focus_id = focused_id.or(selected_id);
     let related: BTreeSet<i64> = match focus_id {
         Some(id) if id < 0 => {
             let mut set = BTreeSet::new();
@@ -654,26 +713,17 @@ pub fn GraphView(
     };
 
     // ------------------------------------------------------------ pixel layout
-    let content_w = if layout.points.is_empty() {
-        0.0
-    } else {
-        CANVAS_PAD * 2.0 + layout.width
-    };
-    let content_h = if layout.points.is_empty() {
-        0.0
-    } else {
-        CANVAS_PAD * 2.0 + layout.height
-    };
     // Fill the viewport when the graph is smaller so the canvas uses the whole
-    // screen; keep the automatic content centered inside it. Centering is based
-    // only on the auto layout, so dragging one node never shifts the others.
+    // screen; center against the grid the full task list would occupy instead
+    // of the current content. That reference is stable while dependencies
+    // change, so the frame never nudges existing cards as the flow grows.
     // Zooming scales a fixed coordinate layer, while the scroll container sees
     // the scaled dimensions.
     let zoom_value = zoom();
     let base_w = (viewport_w / zoom_value).max(1.0);
     let base_h = (viewport_h / zoom_value).max(1.0);
-    let offset_x = ((base_w - content_w) * 0.5).max(0.0);
-    let offset_y = ((base_h - content_h) * 0.5).max(0.0);
+    let offset_x = ((base_w - (CANVAS_PAD * 2.0 + ref_width)) * 0.5).max(0.0);
+    let offset_y = ((base_h - (CANVAS_PAD * 2.0 + ref_height)) * 0.5).max(0.0);
     let mut positions: HashMap<i64, (f32, f32)> = layout
         .points
         .iter()
@@ -1102,6 +1152,26 @@ pub fn GraphView(
     }
     let focus_edges: Vec<GraphEdgeView> =
         edges.iter().filter(|edge| edge.related).cloned().collect();
+
+    // The selected edge's endpoints, when the selection is a task-to-task
+    // dependency (project links are not editable dependencies).
+    let selected_edge_pair = selected_edge_key.as_deref().and_then(|key| {
+        edges
+            .iter()
+            .find(|edge| edge.key == key && !edge.project)
+            .map(|edge| (edge.prerequisite_id, edge.dependent_id))
+    });
+    let mut delete_selected_edge = move || {
+        let Some((prerequisite_id, dependent_id)) = selected_edge_pair else {
+            return;
+        };
+        selected_edge.set(None);
+        edge_menu.set(None);
+        on_relink.call(DependencyChange {
+            removed: Some((prerequisite_id, dependent_id)),
+            added: None,
+        });
+    };
 
     // ------------------------------------------------------------------ nodes
     let mut node_views: Vec<GraphNodeView> = Vec::new();
@@ -1759,9 +1829,8 @@ pub fn GraphView(
         });
     };
 
-    let (arrow_icon, arrow_label, arrow_title) = match arrow_direction {
+    let (arrow_label, arrow_title) = match arrow_direction {
         GraphArrowDirection::Forward => (
-            "arrow-right",
             tr("前置→后续", "Prereq → Dependent"),
             tr(
                 "箭头从前置任务指向后续任务；点击反转",
@@ -1769,7 +1838,6 @@ pub fn GraphView(
             ),
         ),
         GraphArrowDirection::Reverse => (
-            "arrow-left",
             tr("后续→前置", "Dependent → Prereq"),
             tr(
                 "箭头从后续任务指向前置任务；点击反转",
@@ -1780,56 +1848,51 @@ pub fn GraphView(
 
     rsx! {
         if has_graph {
-            if link_count > 0 {
-                div { class: "graph-layouts",
-                    span { class: "layouts-label", {tr("排列方式", "Layout")} }
-                    div { class: "layout-switch", role: "group", aria_label: tr("排列方式", "Layout"),
-                        for option in GraphMode::ALL {
-                            button {
-                                key: "layout-{option.as_str()}",
-                                r#type: "button",
-                                class: if option == mode { "layout-option active" } else { "layout-option" },
-                                aria_pressed: if option == mode { "true" } else { "false" },
-                                title: tf(
-                                    format!("按{}排列任务", mode_label(option)),
-                                    format!("Arrange tasks: {}", mode_label(option)),
-                                ),
-                                onclick: move |_| switch_mode(option),
-                                "{mode_label(option)}"
-                            }
+            // The layout row and the flow legend are part of the canvas frame:
+            // keep them on screen before any dependency exists so adding the
+            // first link does not pop the frame in and shift every node.
+            div { class: "graph-layouts",
+                span { class: "layouts-label", {tr("排列方式", "Layout")} }
+                div { class: "layout-switch", role: "group", aria_label: tr("排列方式", "Layout"),
+                    for option in GraphMode::ALL {
+                        button {
+                            key: "layout-{option.as_str()}",
+                            r#type: "button",
+                            class: if option == mode { "layout-option active" } else { "layout-option" },
+                            aria_pressed: if option == mode { "true" } else { "false" },
+                            title: tf(
+                                format!("按{}排列任务", mode_label(option)),
+                                format!("Arrange tasks: {}", mode_label(option)),
+                            ),
+                            onclick: move |_| switch_mode(option),
+                            "{mode_label(option)}"
                         }
                     }
                 }
             }
             div { class: "graph-legend",
-                if link_count > 0 {
-                    span { class: "legend-title", {tr("流向", "Flow")} }
-                    span { class: "legend-item",
-                        span { class: "legend-line done" }
-                        {tr("已完成", "Done")}
-                    }
-                    span { class: "legend-item",
-                        span { class: "legend-line blocking" }
-                        {tr("未完成", "Open")}
-                    }
-                    span { class: "legend-item",
-                        span { class: "legend-line risk" }
-                        {tr("风险", "Risk")}
-                    }
-                    span { class: "legend-item",
-                        span { class: "legend-line critical" }
-                        {tr("关键", "Key")}
-                    }
-                    if !cross_edges.is_empty() {
-                        span { class: "legend-item",
-                            span { class: "legend-line project" }
-                            {tr("跨项目", "Project")}
-                        }
-                    }
+                span { class: "legend-title", {tr("流向", "Flow")} }
+                span { class: "legend-item",
+                    span { class: "legend-line done" }
+                    {tr("已完成", "Done")}
                 }
-                span { class: "graph-link-hint",
-                    Icon { name: "git-branch", size: 12 }
-                    {tr("拖拽连线改依赖", "Drag a line to relink")}
+                span { class: "legend-item",
+                    span { class: "legend-line blocking" }
+                    {tr("未完成", "Open")}
+                }
+                span { class: "legend-item",
+                    span { class: "legend-line risk" }
+                    {tr("风险", "Risk")}
+                }
+                span { class: "legend-item",
+                    span { class: "legend-line critical" }
+                    {tr("关键", "Key")}
+                }
+                if !cross_edges.is_empty() {
+                    span { class: "legend-item",
+                        span { class: "legend-line project" }
+                        {tr("跨项目", "Project")}
+                    }
                 }
                 div { class: "graph-controls",
                     button {
@@ -1866,7 +1929,7 @@ pub fn GraphView(
                                 });
                             }
                         },
-                        Icon { name: "restore", size: 14 }
+                        Icon { name: "shuffle", size: 14 }
                     }
                     button {
                         class: "graph-control",
@@ -1900,24 +1963,21 @@ pub fn GraphView(
                         title: arrow_title,
                         aria_label: tr("切换箭头方向", "Toggle arrow direction"),
                         onclick: move |_| on_toggle_arrow.call(()),
-                        Icon { name: arrow_icon, size: 13 }
                         {arrow_label}
                     }
-                    if link_count > 0 {
-                        button {
-                            class: if show_critical { "graph-critical-toggle active" } else { "graph-critical-toggle" },
-                            r#type: "button",
-                            title: tr(
-                                "高亮项目内最长依赖链",
-                                "Highlight the longest dependency chain in the project",
-                            ),
-                            aria_label: tr("显示关键路径", "Show critical path"),
-                            aria_pressed: if show_critical { "true" } else { "false" },
-                            disabled: critical.length < 2,
-                            onclick: move |_| critical_mode.set(!critical_mode()),
-                            Icon { name: "sparkle", size: 13 }
-                            {tr("关键路径", "Critical path")}
-                        }
+                    button {
+                        class: if show_critical { "graph-critical-toggle active" } else { "graph-critical-toggle" },
+                        r#type: "button",
+                        title: tr(
+                            "高亮项目内最长依赖链",
+                            "Highlight the longest dependency chain in the project",
+                        ),
+                        aria_label: tr("显示关键路径", "Show critical path"),
+                        aria_pressed: if show_critical { "true" } else { "false" },
+                        disabled: critical.length < 2,
+                        onclick: move |_| critical_mode.set(!critical_mode()),
+                        Icon { name: "sparkle", size: 13 }
+                        {tr("关键路径", "Critical path")}
                     }
                     button {
                         class: "graph-export",
@@ -2029,6 +2089,7 @@ pub fn GraphView(
                         return;
                     }
                     event.prevent_default();
+                    blur_canvas_input();
                     drag_moved.set(false);
                     tap_target.set(None);
                     let start = event.client_coordinates();
@@ -2267,6 +2328,9 @@ pub fn GraphView(
                                 let path = edge.path.clone();
                                 let edge_key = edge.key.clone();
                                 let select_key = edge_key.clone();
+                                let menu_key = edge_key.clone();
+                                let menu_prerequisite_id = edge.prerequisite_id;
+                                let menu_dependent_id = edge.dependent_id;
                                 let selected_hit =
                                     selected_edge_key.as_deref() == Some(edge.key.as_str());
                                 let move_update = update_link_drag.clone();
@@ -2276,6 +2340,7 @@ pub fn GraphView(
                                         return;
                                     }
                                     event.prevent_default();
+                                    blur_canvas_input();
                                     selected.set(None);
                                     selected_edge.set(Some(select_key.clone()));
                                     let point = event.client_coordinates();
@@ -2298,6 +2363,21 @@ pub fn GraphView(
                                         key: "hit-{edge_key}",
                                         class: if selected_hit { "is-selected" } else { "" },
                                         onpointerdown: move |event| start_link(event),
+                                        oncontextmenu: move |event| {
+                                            event.stop_propagation();
+                                            event.prevent_default();
+                                            blur_canvas_input();
+                                            selected.set(None);
+                                            focused.set(None);
+                                            selected_edge.set(Some(menu_key.clone()));
+                                            let point = event.client_coordinates();
+                                            edge_menu.set(Some(EdgeMenuState {
+                                                prerequisite_id: menu_prerequisite_id,
+                                                dependent_id: menu_dependent_id,
+                                                x: point.x,
+                                                y: point.y,
+                                            }));
+                                        },
                                         path { class: "graph-edge-hit", d: "{path}" }
                                         circle {
                                             class: "graph-edge-grip",
@@ -2390,6 +2470,7 @@ pub fn GraphView(
                                             return;
                                         }
                                         event.prevent_default();
+                                        blur_canvas_input();
                                         drag_moved.set(false);
                                         tap_target.set(None);
                                         focused.set(Some(node_id));
@@ -2501,6 +2582,7 @@ pub fn GraphView(
                                             return;
                                         }
                                         event.prevent_default();
+                                        blur_canvas_input();
                                         drag_moved.set(false);
                                         tap_target.set(None);
                                         focused.set(Some(node_id));
@@ -2604,6 +2686,7 @@ pub fn GraphView(
                                                 return;
                                             }
                                             event.prevent_default();
+                                            blur_canvas_input();
                                             selected_edge.set(None);
                                             let point = event.client_coordinates();
                                             link_drag.set(Some(LinkDrag {
@@ -2629,6 +2712,63 @@ pub fn GraphView(
                     }
                 }
                 }
+                }
+            }
+            if selected_edge_pair.is_some() {
+                button {
+                    id: "graph-edge-delete",
+                    class: "graph-edge-delete-hotkey",
+                    r#type: "button",
+                    tabindex: "-1",
+                    aria_hidden: "true",
+                    onclick: move |_| delete_selected_edge(),
+                    {tr("删除依赖", "Delete dependency")}
+                }
+            }
+            if let Some(menu) = edge_menu().filter(|menu| {
+                edges.iter().any(|edge| {
+                    !edge.project
+                        && edge.prerequisite_id == menu.prerequisite_id
+                        && edge.dependent_id == menu.dependent_id
+                })
+            }) {
+                div {
+                    class: "graph-edge-menu-layer",
+                    onpointerdown: move |_| edge_menu.set(None),
+                    oncontextmenu: move |event| {
+                        event.stop_propagation();
+                        event.prevent_default();
+                        edge_menu.set(None);
+                    },
+                    div {
+                        class: "graph-edge-menu",
+                        role: "menu",
+                        aria_label: tr("依赖操作", "Dependency actions"),
+                        style: format!(
+                            "left: min({:.1}px, calc(100vw - 188px)); top: min({:.1}px, calc(100vh - 54px));",
+                            menu.x, menu.y
+                        ),
+                        onpointerdown: move |event| event.stop_propagation(),
+                        button {
+                            id: "graph-edge-menu-delete",
+                            class: "graph-edge-menu-item",
+                            r#type: "button",
+                            role: "menuitem",
+                            onmounted: move |_| crate::focus_selector("#graph-edge-menu-delete"),
+                            onclick: move |_| delete_selected_edge(),
+                            Icon { name: "trash", size: 14 }
+                            span { {tr("删除依赖", "Delete dependency")} }
+                        }
+                    }
+                    button {
+                        id: "graph-edge-menu-dismiss",
+                        class: "graph-edge-menu-dismiss",
+                        r#type: "button",
+                        tabindex: "-1",
+                        aria_hidden: "true",
+                        onclick: move |_| edge_menu.set(None),
+                        {tr("关闭菜单", "Close menu")}
+                    }
                 }
             }
             {inspector_view}

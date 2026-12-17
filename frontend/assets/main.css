@@ -4347,6 +4347,55 @@ button:focus-visible {
     filter: drop-shadow(0 0 3px rgba(232, 102, 61, 0.45));
 }
 
+/* Hidden buttons that only exist so global keyboard shortcuts (Delete to
+   remove a selected dependency, Escape to close its menu) can click them. */
+.graph-edge-delete-hotkey,
+.graph-edge-menu-dismiss {
+    display: none;
+}
+
+.graph-edge-menu-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 45;
+}
+
+.graph-edge-menu {
+    position: fixed;
+    display: flex;
+    flex-direction: column;
+    min-width: 172px;
+    padding: 5px;
+    border: 1px solid var(--t-border-strong, #e5dacc);
+    border-radius: 12px;
+    background: var(--t-surface, #fffcf7);
+    box-shadow: var(--t-shadow, 0 14px 34px rgba(57, 45, 32, 0.18));
+}
+
+.graph-edge-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    text-align: left;
+    color: var(--t-danger, #b03a26);
+    transition: background 0.15s ease;
+}
+
+.graph-edge-menu-item:hover,
+.graph-edge-menu-item:focus-visible {
+    background: var(--t-danger-soft, #fbeae4);
+}
+
+.graph-edge-menu-item:focus-visible {
+    outline: 1px solid var(--coral);
+    outline-offset: -1px;
+}
+
 /* Cross-project links point at a project node instead of a task. */
 .graph-edge.edge-project {
     stroke: #7b6bd6;
