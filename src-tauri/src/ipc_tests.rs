@@ -519,7 +519,7 @@ fn tauri_ipc_smoke_test() {
     let sync_error = ipc(&webview, "github_sync_now", Value::Null)
         .expect_err("sync must be disabled for this smoke test");
     assert!(
-        sync_error.to_string().contains("请先在同步设置中启用"),
+        sync_error.to_string().contains("请先在 GitHub 配置中启用"),
         "{sync_error}"
     );
 

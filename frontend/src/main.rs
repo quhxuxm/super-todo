@@ -4,7 +4,7 @@ mod date;
 mod i18n;
 mod richtext;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
@@ -96,6 +96,7 @@ fn App() -> Element {
     let mut sidebar_is_collapsed = use_signal(sidebar_collapsed);
     let mut graph_projects_open = use_signal(|| false);
     let mut search = use_signal(String::new);
+    let mut collapsed_groups = use_signal(BTreeSet::<String>::new);
 
     let mut quick_title = use_signal(String::new);
     let mut quick_list = use_signal(|| INBOX_LIST_ID);
@@ -226,22 +227,15 @@ fn App() -> Element {
             match api::github_sync_save_settings(input).await {
                 Ok(view) => {
                     sync_saving.set(false);
-                    let should_sync = view.enabled;
                     sync_config.set(view);
                     sync_modal_open.set(false);
                     sync_modal_error.set(None);
-                    if should_sync {
-                        run_sync_worker(
-                            true,
-                            sync_config,
-                            sync_running,
-                            sync_dirty,
-                            toast,
-                            snapshot,
-                        );
-                    } else {
-                        sync_dirty.set(false);
-                    }
+                    sync_dirty.set(false);
+                    toast_now(
+                        toast,
+                        tr("GitHub 配置已保存", "GitHub settings saved"),
+                        ToastTone::Success,
+                    );
                 }
                 Err(message) => {
                     sync_saving.set(false);
@@ -981,6 +975,19 @@ fn App() -> Element {
     let counts = view_counts(&todos, &today);
     let visible = filter_todos(&todos, task_view, &search_value, &today);
     let search_active = !search_value.trim().is_empty();
+    let group_scope = match &normalized_view {
+        View::All => "all".to_string(),
+        View::Today => "today".to_string(),
+        View::Upcoming => "upcoming".to_string(),
+        View::Completed => "completed".to_string(),
+        View::Graph => "graph".to_string(),
+        View::List(id) => format!("list-{id}"),
+    };
+    let collapse_scope = if search_active {
+        format!("{group_scope}:search:{}", search_value.trim())
+    } else {
+        group_scope
+    };
     let groups = if in_graph {
         Vec::new()
     } else {
@@ -1101,6 +1108,21 @@ fn App() -> Element {
                     on_open_sync: move |_| {
                         sync_modal_error.set(None);
                         sync_modal_open.set(true);
+                    },
+                    on_sync_now: move |_| {
+                        if sync_config.peek().enabled {
+                            run_sync_worker(
+                                true,
+                                sync_config,
+                                sync_running,
+                                sync_dirty,
+                                toast,
+                                snapshot,
+                            );
+                        } else {
+                            sync_modal_error.set(None);
+                            sync_modal_open.set(true);
+                        }
                     },
                     on_open_theme: move |_| theme_modal_open.set(true),
                     on_open_language: move |_| language_modal_open.set(true),
@@ -1280,12 +1302,37 @@ fn App() -> Element {
                                             todos: group_todos,
                                             show_clear: group_show_clear,
                                         } = group;
+                                        let collapse_key = format!("{collapse_scope}:{group_key}");
+                                        let is_collapsed = collapsed_groups.read().contains(&collapse_key);
+                                        let toggle_key = collapse_key.clone();
+                                        let toggle_title = if is_collapsed {
+                                            tr("展开任务", "Expand tasks")
+                                        } else {
+                                            tr("折叠任务", "Collapse tasks")
+                                        };
                                         rsx! {
-                                            section { key: "{group_key}", class: "task-group",
+                                            section {
+                                                key: "{group_key}",
+                                                id: "task-group-{group_key}",
+                                                class: if is_collapsed { "task-group is-collapsed" } else { "task-group" },
                                                 div { class: "group-header {group_tone}",
-                                                    span { class: "group-label", "{group_label}" }
-                                                    span { class: "group-count", "{group_todos.len()}" }
-                                                    span { class: "group-rule", aria_hidden: "true" }
+                                                    button {
+                                                        class: "group-toggle",
+                                                        r#type: "button",
+                                                        title: "{toggle_title}",
+                                                        aria_expanded: if is_collapsed { "false" } else { "true" },
+                                                        aria_controls: "task-group-{group_key}",
+                                                        onclick: move |_| {
+                                                            let mut set = collapsed_groups.write();
+                                                            if !set.remove(&toggle_key) {
+                                                                set.insert(toggle_key.clone());
+                                                            }
+                                                        },
+                                                        span { class: "group-chevron", aria_hidden: "true", Icon { name: "chevron-down", size: 13 } }
+                                                        span { class: "group-label", "{group_label}" }
+                                                        span { class: "group-count", "{group_todos.len()}" }
+                                                        span { class: "group-rule", aria_hidden: "true" }
+                                                    }
                                                     if group_show_clear {
                                                         button {
                                                             class: "group-action",
@@ -1295,44 +1342,46 @@ fn App() -> Element {
                                                         }
                                                     }
                                                 }
-                                                div { class: "task-list",
-                                                    for todo in group_todos {
-                                                        {
-                                                            let row_list = lists
-                                                                .iter()
-                                                                .find(|item| item.id == todo.list_id)
-                                                                .cloned();
-                                                            let row_key = format!("task-{}", todo.id);
-                                                            let prerequisite_ids =
-                                                                direct_dependencies(todo.id, &dependencies);
-                                                            let blocked_names: Vec<String> = prerequisite_ids
-                                                                .iter()
-                                                                .filter_map(|dep_id| {
-                                                                    let dep = todos.iter().find(|item| item.id == *dep_id)?;
-                                                                    if dep.completed {
-                                                                        None
-                                                                    } else {
-                                                                        Some(dep.title.clone())
+                                                if !is_collapsed {
+                                                    div { class: "task-list",
+                                                        for todo in group_todos {
+                                                            {
+                                                                let row_list = lists
+                                                                    .iter()
+                                                                    .find(|item| item.id == todo.list_id)
+                                                                    .cloned();
+                                                                let row_key = format!("task-{}", todo.id);
+                                                                let prerequisite_ids =
+                                                                    direct_dependencies(todo.id, &dependencies);
+                                                                let blocked_names: Vec<String> = prerequisite_ids
+                                                                    .iter()
+                                                                    .filter_map(|dep_id| {
+                                                                        let dep = todos.iter().find(|item| item.id == *dep_id)?;
+                                                                        if dep.completed {
+                                                                            None
+                                                                        } else {
+                                                                            Some(dep.title.clone())
+                                                                        }
+                                                                    })
+                                                                    .collect();
+                                                                let prerequisite_count = prerequisite_ids.len();
+                                                                let dependent_count =
+                                                                    direct_dependents(todo.id, &dependencies).len();
+                                                                rsx! {
+                                                                    TaskRow {
+                                                                        key: "{row_key}",
+                                                                        todo: todo.clone(),
+                                                                        list: row_list,
+                                                                        today: today.clone(),
+                                                                        show_list: show_list_in_rows,
+                                                                        blocked_names: blocked_names,
+                                                                        prerequisite_count: prerequisite_count,
+                                                                        dependent_count: dependent_count,
+                                                                        on_toggle: move |id| toggle_todo(id),
+                                                                        on_edit: move |todo| open_modal(ModalState::EditTodo(todo)),
+                                                                        on_view_notes: move |todo| open_modal(ModalState::ViewNotes(todo)),
+                                                                        on_delete: move |id| delete_todo(id),
                                                                     }
-                                                                })
-                                                                .collect();
-                                                            let prerequisite_count = prerequisite_ids.len();
-                                                            let dependent_count =
-                                                                direct_dependents(todo.id, &dependencies).len();
-                                                            rsx! {
-                                                                TaskRow {
-                                                                    key: "{row_key}",
-                                                                    todo: todo.clone(),
-                                                                    list: row_list,
-                                                                    today: today.clone(),
-                                                                    show_list: show_list_in_rows,
-                                                                    blocked_names: blocked_names,
-                                                                    prerequisite_count: prerequisite_count,
-                                                                    dependent_count: dependent_count,
-                                                                    on_toggle: move |id| toggle_todo(id),
-                                                                    on_edit: move |todo| open_modal(ModalState::EditTodo(todo)),
-                                                                    on_view_notes: move |todo| open_modal(ModalState::ViewNotes(todo)),
-                                                                    on_delete: move |id| delete_todo(id),
                                                                 }
                                                             }
                                                         }

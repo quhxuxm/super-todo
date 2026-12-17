@@ -623,7 +623,7 @@
       }
       if (cmd === "github_sync_now") {
         const state = loadSync();
-        if (!state.enabled) throw "请先在同步设置中启用 GitHub 同步";
+        if (!state.enabled) throw "请先在 GitHub 配置中启用 GitHub 同步";
         if (!state.token || !state.token.trim()) throw "尚未配置 GitHub 访问令牌";
         const fail = (message) => {
           state.lastSyncError = message;

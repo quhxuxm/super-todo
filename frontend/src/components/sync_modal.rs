@@ -5,8 +5,8 @@ use crate::components::icons::Icon;
 use crate::i18n::{tf, tr};
 use crate::{date, focus_selector_if_desktop};
 
-/// Settings dialog for optional GitHub repository backups. The token field is
-/// always rendered empty: the backend never sends a saved token back.
+/// Configuration dialog for optional GitHub repository backups. The token field
+/// is always rendered empty: the backend never sends a saved token back.
 #[component]
 pub fn SyncSettingsModal(
     config: GithubSyncConfigView,
@@ -79,8 +79,8 @@ pub fn SyncSettingsModal(
             "cloud",
             tr("已启用，尚未同步", "Enabled, not synced yet").to_string(),
             tr(
-                "点击「同步」比较版本：GitHub 较新时获取最新数据，本机较新时更新到 GitHub。",
-                "Click \"Sync\" to compare versions: newer GitHub data is pulled, newer local data is pushed.",
+                "点击侧栏的「GitHub 同步」按钮比较版本：GitHub 较新时获取最新数据，本机较新时更新到 GitHub。",
+                "Use the \"GitHub sync\" button in the sidebar to compare versions: newer GitHub data is pulled, newer local data is pushed.",
             )
             .to_string(),
         )
@@ -90,17 +90,15 @@ pub fn SyncSettingsModal(
             "shield",
             tr("当前仅保存在本机", "Stored on this device only").to_string(),
             tr(
-                "开启后，应用启动和本地数据变更时都会自动比较版本。",
-                "When enabled, versions are compared at launch and after local changes.",
+                "开启并保存后，应用启动和本地数据变更时都会自动比较版本，也可用侧栏的「GitHub 同步」按钮手动同步。",
+                "When enabled and saved, versions are compared at launch and after local changes, or manually with the \"GitHub sync\" button in the sidebar.",
             )
             .to_string(),
         )
     };
 
     let submit_label = if busy {
-        tr("同步中…", "Syncing…")
-    } else if current_enabled {
-        tr("同步", "Sync")
+        tr("保存中…", "Saving…")
     } else {
         tr("保存设置", "Save settings")
     };
@@ -348,7 +346,7 @@ pub fn SyncSettingsModal(
                     }
 
                     div { class: "modal-foot",
-                        span { class: "modal-foot-hint", {tr("同步前会先保存以上设置", "Settings are saved before syncing")} }
+                        span { class: "modal-foot-hint", {tr("这里只保存 GitHub 配置；同步请点击侧栏的「GitHub 同步」按钮", "Saving only updates the GitHub configuration; use the \"GitHub sync\" button in the sidebar to sync")} }
                         div { class: "modal-foot-right",
                             button {
                                 r#type: "button",

@@ -124,6 +124,7 @@ pub fn Sidebar(
     on_delete_list: EventHandler<TodoList>,
     on_reorder_lists: EventHandler<Vec<i64>>,
     on_open_sync: EventHandler<()>,
+    on_sync_now: EventHandler<()>,
     on_open_theme: EventHandler<()>,
     on_open_language: EventHandler<()>,
 ) -> Element {
@@ -169,48 +170,58 @@ pub fn Sidebar(
         });
     }));
 
-    let (sync_class, sync_label, sync_title) = if !sync_config.enabled {
+    let (sync_class, sync_button_label, sync_title) = if !sync_config.enabled {
         (
             "sync-idle",
-            tr("仅保存在本机 · 同步设置", "Local only · sync settings").to_string(),
-            tr("打开 GitHub 同步设置", "Open GitHub sync settings").to_string(),
+            tr("GitHub 同步", "GitHub sync").to_string(),
+            tr("打开 GitHub 同步配置", "Open GitHub sync settings").to_string(),
         )
     } else if sync_running {
         (
             "sync-running",
-            tr("正在与 GitHub 同步…", "Syncing with GitHub…").to_string(),
+            tr("正在同步…", "Syncing…").to_string(),
             tr(
-                "正在上传本地 SQLite 备份",
-                "Uploading the local SQLite backup",
+                "正在与 GitHub 比较并同步数据库",
+                "Comparing and syncing the database with GitHub",
             )
             .to_string(),
         )
     } else if let Some(message) = sync_config.last_sync_error.clone() {
         (
             "sync-error",
-            tr("GitHub 同步失败 · 查看", "GitHub sync failed · view").to_string(),
-            message,
+            tr("同步失败 · 重试", "Sync failed · Retry").to_string(),
+            tf(
+                format!("{message} · 点击重试"),
+                format!("{message} · click to retry"),
+            ),
         )
-    } else if sync_config.last_sync_at.is_some() {
-        let when = sync_config
-            .last_sync_at
-            .map(crate::date::format_sync_time)
-            .unwrap_or_default();
+    } else if let Some(last_sync_at) = sync_config.last_sync_at {
+        let when = crate::date::format_sync_time(last_sync_at);
         (
             "sync-ok",
-            tr("Git 仓库已同步", "Git repo synced").to_string(),
-            tf(format!("上次同步：{when}"), format!("Last synced: {when}")),
+            tr("GitHub 同步", "GitHub sync").to_string(),
+            tf(
+                format!("上次同步：{when} · 点击立即同步"),
+                format!("Last synced: {when} · click to sync now"),
+            ),
         )
     } else {
         (
             "sync-idle",
-            tr("GitHub 同步已开启 · 待同步", "GitHub sync on · pending").to_string(),
-            tr(
-                "打开同步设置并开始同步",
-                "Open sync settings and start syncing",
-            )
-            .to_string(),
+            tr("GitHub 同步", "GitHub sync").to_string(),
+            tr("已启用，点击立即同步", "Enabled · click to sync now").to_string(),
         )
+    };
+    let sync_config_value = if !sync_config.enabled {
+        tr("未启用", "Not enabled").to_string()
+    } else if let Some(repository) = sync_config
+        .repository
+        .as_deref()
+        .filter(|repository| !repository.is_empty())
+    {
+        repository.to_string()
+    } else {
+        tr("已启用", "Enabled").to_string()
     };
     let nav = [
         (View::All, "all", tr("全部任务", "All tasks"), counts.all),
@@ -387,6 +398,23 @@ pub fn Sidebar(
                 default_project: progress_project,
             }
 
+            div { class: "sync-foot-wrap",
+                button {
+                    class: "config-foot sync-foot {sync_class}",
+                    r#type: "button",
+                    title: "{sync_title}",
+                    aria_label: "{sync_button_label}",
+                    disabled: sync_config.enabled && sync_running,
+                    onclick: move |_| {
+                        config_menu.set(false);
+                        on_sync_now.call(());
+                    },
+                    span { class: "config-foot-icon", aria_hidden: "true", Icon { name: "cloud", size: 15 } }
+                    span { class: "config-foot-label", "{sync_button_label}" }
+                    span { class: "status-dot", aria_hidden: "true" }
+                }
+            }
+
             div { class: "config-foot-wrap",
                     if menu_open {
                         div { class: "config-backdrop", onclick: move |_| config_menu.set(false) }
@@ -448,15 +476,15 @@ pub fn Sidebar(
                                 class: "config-item sync-item {sync_class}",
                                 r#type: "button",
                                 role: "menuitem",
-                                title: "{sync_title}",
+                                title: tr("打开 GitHub 同步配置", "Open GitHub sync settings"),
                                 onclick: move |_| {
                                     config_menu.set(false);
                                     on_open_sync.call(());
                                 },
                                 span { class: "status-dot" }
                                 span { class: "config-item-copy",
-                                    span { class: "config-item-title", {tr("GitHub 同步", "GitHub sync")} }
-                                    span { class: "config-item-value", "{sync_label}" }
+                                    span { class: "config-item-title", {tr("GitHub 配置", "GitHub configuration")} }
+                                    span { class: "config-item-value", "{sync_config_value}" }
                                 }
                                 span { class: "config-item-icon", aria_hidden: "true",
                                     Icon { name: "cloud", size: 15 }

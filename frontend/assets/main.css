@@ -815,7 +815,8 @@ button:focus-visible {
     color: rgba(244, 239, 230, 0.46);
 }
 
-.config-foot-wrap {
+.config-foot-wrap,
+.sync-foot-wrap {
     position: relative;
     flex-shrink: 0;
     padding-top: 8px;
@@ -848,6 +849,11 @@ button:focus-visible {
 .config-foot.open {
     background: rgba(255, 255, 255, 0.07);
     color: rgba(255, 249, 240, 0.86);
+}
+
+.config-foot:disabled {
+    cursor: default;
+    opacity: 0.72;
 }
 
 .config-foot-icon {
@@ -1109,7 +1115,8 @@ button:focus-visible {
         box-shadow: none;
     }
 
-    .sidebar.is-collapsed .config-foot-wrap {
+    .sidebar.is-collapsed .config-foot-wrap,
+    .sidebar.is-collapsed .sync-foot-wrap {
         align-self: center;
         margin-top: 4px;
     }
@@ -1751,6 +1758,52 @@ button:focus-visible {
     margin: 22px 2px 10px;
 }
 
+.task-group.is-collapsed .group-header {
+    margin-bottom: 0;
+}
+
+.group-toggle {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+    padding: 3px 0;
+    border-radius: 8px;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.group-toggle:focus-visible {
+    outline: 1px solid var(--coral);
+    outline-offset: 3px;
+}
+
+.group-chevron {
+    display: inline-flex;
+    flex: none;
+    color: #948a7c;
+    opacity: 0.65;
+    transition: transform 0.16s ease, opacity 0.16s ease;
+}
+
+.group-toggle:hover .group-chevron {
+    opacity: 1;
+}
+
+.group-toggle[aria-expanded="false"] .group-chevron {
+    transform: rotate(-90deg);
+}
+
+.group-header.overdue .group-chevron {
+    color: #c04a2f;
+}
+
+.group-header.done .group-chevron {
+    color: #6f8a7b;
+}
+
 .group-label {
     font-size: 12.5px;
     font-weight: 700;
@@ -1796,6 +1849,10 @@ button:focus-visible {
     flex: 1;
     height: 1px;
     background: linear-gradient(90deg, #e3d9cc, transparent);
+}
+
+.group-toggle:hover .group-rule {
+    background: linear-gradient(90deg, #d0c2b0, transparent);
 }
 
 .group-action {
@@ -5066,32 +5123,42 @@ button:focus-visible {
    GitHub sync
    ========================================================================== */
 
-.config-item.sync-idle .status-dot {
+.sync-foot .status-dot {
+    flex: none;
+}
+
+.config-item.sync-idle .status-dot,
+.sync-foot.sync-idle .status-dot {
     background: rgba(244, 239, 230, 0.3);
     box-shadow: none;
 }
 
-.config-item.sync-running .status-dot {
+.config-item.sync-running .status-dot,
+.sync-foot.sync-running .status-dot {
     background: #f0b35a;
     box-shadow: 0 0 0 3px rgba(240, 179, 90, 0.18);
     animation: pulseDot 1.1s ease-in-out infinite;
 }
 
-.config-item.sync-running .config-item-value {
+.config-item.sync-running .config-item-value,
+.sync-foot.sync-running .config-foot-label {
     color: #f6c884;
 }
 
-.config-item.sync-ok .status-dot {
+.config-item.sync-ok .status-dot,
+.sync-foot.sync-ok .status-dot {
     background: #63b98b;
     box-shadow: 0 0 0 3px rgba(99, 185, 139, 0.16);
 }
 
-.config-item.sync-error .status-dot {
+.config-item.sync-error .status-dot,
+.sync-foot.sync-error .status-dot {
     background: #ff8d70;
     box-shadow: 0 0 0 3px rgba(255, 141, 112, 0.18);
 }
 
-.config-item.sync-error .config-item-value {
+.config-item.sync-error .config-item-value,
+.sync-foot.sync-error .config-foot-label {
     color: #ffaf9b;
 }
 
@@ -5406,12 +5473,20 @@ button:focus-visible {
 
     /* Settings become a single icon button beside the brand; the menu drops
        down from it, so the progress card keeps the whole last row. */
-    .sidebar > .config-foot-wrap {
+    .sidebar > .config-foot-wrap,
+    .sidebar > .sync-foot-wrap {
         position: absolute;
         top: calc(7px + env(safe-area-inset-top, 0px));
-        right: 14px;
         z-index: 3;
         padding: 0;
+    }
+
+    .sidebar > .config-foot-wrap {
+        right: 14px;
+    }
+
+    .sidebar > .sync-foot-wrap {
+        right: 58px;
     }
 
     .config-foot {
