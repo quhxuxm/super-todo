@@ -4,10 +4,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super_todo_core::{
     AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncResult,
-    GithubSyncSettingsInput, GraphArrowDirection, RestoreTodoInput, SyncDirection, ToggleTodoResult,
-    UpdateListInput, UpdateTodoInput,
+    GithubSyncSettingsInput, GraphArrowDirection, RestoreTodoInput, SyncDirection,
+    ToggleTodoResult, UpdateListInput, UpdateTodoInput,
 };
 use tauri::{AppHandle, Manager, State};
+#[cfg(desktop)]
+use tauri_plugin_dialog::DialogExt;
 
 mod db;
 mod github;
@@ -238,6 +240,20 @@ fn sanitize_export_name(file_name: &str) -> String {
     format!("{base}.png")
 }
 
+fn ensure_png_extension(mut path: PathBuf) -> PathBuf {
+    let is_png = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"));
+    if !is_png {
+        let mut file_name = path.file_name().unwrap_or_default().to_os_string();
+        file_name.push(".png");
+        path.set_file_name(file_name);
+    }
+    path
+}
+
+#[cfg(any(test, not(desktop)))]
 fn unique_export_path(dir: &std::path::Path, file_name: &str) -> PathBuf {
     let candidate = dir.join(file_name);
     if !candidate.exists() {
@@ -254,6 +270,7 @@ fn unique_export_path(dir: &std::path::Path, file_name: &str) -> PathBuf {
 }
 
 /// Writes the PNG into the first usable directory and returns the saved path.
+#[cfg(any(test, not(desktop)))]
 fn write_png_to_dirs(
     candidates: &[PathBuf],
     file_name: &str,
@@ -276,23 +293,61 @@ fn write_png_to_dirs(
     Err(last_error)
 }
 
-/// Writes the PNG next to the user's pictures (falling back to downloads,
-/// home and finally the app data directory).
+/// Writes the PNG to an explicit path chosen by the user or the platform.
+fn write_export_png_to_path(path: &std::path::Path, bytes: &[u8]) -> Result<String, String> {
+    std::fs::write(path, bytes).map_err(|error| {
+        super_todo_core::t_args("export.file.write_failed", &[error.to_string()])
+    })?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[cfg(desktop)]
+fn default_export_dir(app: &AppHandle) -> Option<PathBuf> {
+    let path_api = app.path();
+    [
+        path_api.picture_dir(),
+        path_api.download_dir(),
+        path_api.home_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|dir| dir.is_dir())
+}
+
+/// Shows a native save dialog and writes the PNG to the chosen path. Returns
+/// `None` when the user cancels the dialog.
+#[cfg(desktop)]
+fn export_png_with_dialog(
+    app: &AppHandle,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<Option<String>, String> {
+    let dialog = app
+        .dialog()
+        .file()
+        .set_title(super_todo_core::t("export.dialog.title"))
+        .set_file_name(file_name)
+        .add_filter(super_todo_core::t("export.dialog.filter"), &["png"]);
+    let dialog = match default_export_dir(app) {
+        Some(dir) => dialog.set_directory(dir),
+        None => dialog,
+    };
+    let Some(path) = dialog.blocking_save_file() else {
+        return Ok(None);
+    };
+    let path = path
+        .into_path()
+        .map_err(|_| super_todo_core::t("export.path.invalid").to_string())?;
+    let path = ensure_png_extension(path);
+    write_export_png_to_path(&path, bytes).map(Some)
+}
+
+/// Writes the PNG into the app's private exports directory on mobile, where
+/// there is no desktop save dialog.
+#[cfg(not(desktop))]
 fn write_export_png(app: &AppHandle, file_name: &str, bytes: &[u8]) -> Result<String, String> {
     let path_api = app.path();
     let mut candidates: Vec<PathBuf> = Vec::new();
-    #[cfg(desktop)]
-    {
-        for dir in [
-            path_api.picture_dir().ok(),
-            path_api.download_dir().ok(),
-            path_api.home_dir().ok(),
-        ] {
-            if let Some(dir) = dir {
-                candidates.push(dir);
-            }
-        }
-    }
     if let Ok(data_dir) = path_api.app_data_dir() {
         candidates.push(data_dir.join("exports"));
     }
@@ -301,7 +356,11 @@ fn write_export_png(app: &AppHandle, file_name: &str, bytes: &[u8]) -> Result<St
 
 /// Saves a base64 PNG produced by the frontend graph renderer.
 #[tauri::command]
-fn export_graph_image(app: AppHandle, data: String, file_name: String) -> Result<String, String> {
+async fn export_graph_image(
+    app: AppHandle,
+    data: String,
+    file_name: String,
+) -> Result<Option<String>, String> {
     use base64::Engine as _;
     const MAX_BYTES: usize = 24 * 1024 * 1024;
     let encoded = data
@@ -319,7 +378,15 @@ fn export_graph_image(app: AppHandle, data: String, file_name: String) -> Result
     if !bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Err(super_todo_core::t("export.image.invalid_png").to_string());
     }
-    write_export_png(&app, &sanitize_export_name(&file_name), &bytes)
+    let file_name = sanitize_export_name(&file_name);
+    #[cfg(desktop)]
+    {
+        export_png_with_dialog(&app, &file_name, &bytes)
+    }
+    #[cfg(not(desktop))]
+    {
+        write_export_png(&app, &file_name, &bytes).map(Some)
+    }
 }
 
 // ------------------------------------------------------------ GitHub backup
@@ -422,6 +489,8 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
         tray::show_main(app);
     }));
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_dialog::init());
     builder
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
@@ -510,7 +579,36 @@ pub fn run() {
 
 #[cfg(test)]
 mod export_tests {
-    use super::{sanitize_export_name, unique_export_path, write_png_to_dirs};
+    use super::{
+        ensure_png_extension, sanitize_export_name, unique_export_path, write_export_png_to_path,
+        write_png_to_dirs,
+    };
+    use std::path::PathBuf;
+
+    #[test]
+    fn export_paths_always_end_with_png() {
+        assert_eq!(
+            ensure_png_extension(PathBuf::from("graph")),
+            PathBuf::from("graph.png")
+        );
+        assert_eq!(
+            ensure_png_extension(PathBuf::from("graph.PNG")),
+            PathBuf::from("graph.PNG")
+        );
+        assert_eq!(
+            ensure_png_extension(PathBuf::from("my.graph")),
+            PathBuf::from("my.graph.png")
+        );
+    }
+
+    #[test]
+    fn export_writes_to_the_chosen_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("chosen").with_extension("png");
+        let saved = write_export_png_to_path(&target, b"png").unwrap();
+        assert_eq!(saved, target.to_string_lossy());
+        assert_eq!(std::fs::read(&saved).unwrap(), b"png");
+    }
 
     #[test]
     fn export_names_are_sanitized_and_never_overwrite() {

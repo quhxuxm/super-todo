@@ -374,7 +374,7 @@ pub fn GraphView(
     on_open_all: EventHandler<()>,
     on_open_project: EventHandler<i64>,
     on_relink: EventHandler<DependencyChange>,
-    on_export_image: EventHandler<Result<String, String>>,
+    on_export_image: EventHandler<Result<Option<String>, String>>,
 ) -> Element {
     let mut selected = use_signal(|| None::<i64>);
     let mut hovered = use_signal(|| None::<i64>);

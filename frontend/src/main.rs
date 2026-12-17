@@ -1244,12 +1244,13 @@ fn App() -> Element {
                                         on_open_all: move |_| select_view(View::List(graph_project_value)),
                                         on_open_project: move |id| select_graph_project(id),
                                         on_relink: move |change| relink_dependency(change),
-                                        on_export_image: move |result: Result<String, String>| match result {
-                                            Ok(path) => toast_now(
+                                        on_export_image: move |result: Result<Option<String>, String>| match result {
+                                            Ok(Some(path)) => toast_now(
                                                 toast,
                                                 tf(format!("已导出图片：{path}"), format!("Image exported: {path}")),
                                                 ToastTone::Success,
                                             ),
+                                            Ok(None) => {}
                                             Err(message) => toast_now(
                                                 toast,
                                                 tf(format!("导出图片失败：{message}"), format!("Image export failed: {message}")),

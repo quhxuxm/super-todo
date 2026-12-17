@@ -148,8 +148,9 @@ pub async fn set_graph_arrow_direction(direction: &str) -> Result<AppSnapshot, S
     .await
 }
 
-/// Saves a base64 PNG of the dependency graph and returns the file path.
-pub async fn export_graph_image(data: String, file_name: String) -> Result<String, String> {
+/// Saves a base64 PNG of the dependency graph and returns the chosen file path,
+/// or `None` if the user cancelled the save dialog.
+pub async fn export_graph_image(data: String, file_name: String) -> Result<Option<String>, String> {
     call(
         "export_graph_image",
         json!({ "data": data, "fileName": file_name }),
