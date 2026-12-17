@@ -63,6 +63,12 @@ pub fn Icon(name: &'static str, size: u32) -> Element {
                     circle { cx: "4", cy: "12", r: "1.1", fill: "currentColor", stroke: "none" }
                     circle { cx: "4", cy: "18", r: "1.1", fill: "currentColor", stroke: "none" }
                 },
+                "grid" => rsx! {
+                    rect { x: "4", y: "4", width: "6.4", height: "6.4", rx: "1.7" }
+                    rect { x: "13.6", y: "4", width: "6.4", height: "6.4", rx: "1.7" }
+                    rect { x: "4", y: "13.6", width: "6.4", height: "6.4", rx: "1.7" }
+                    rect { x: "13.6", y: "13.6", width: "6.4", height: "6.4", rx: "1.7" }
+                },
                 "sparkle" => rsx! {
                     path { d: "M11 3l1.8 5.2L18 10l-5.2 1.8L11 17l-1.8-5.2L4 10l5.2-1.8L11 3z" }
                     path { d: "M18.5 15l.9 2.6 2.6.9-2.6.9-.9 2.6-.9-2.6-2.6-.9 2.6-.9.9-2.6z" }

@@ -146,7 +146,6 @@ pub fn Sidebar(
     on_toggle: EventHandler<()>,
     on_select: EventHandler<View>,
     on_select_graph_project: EventHandler<i64>,
-    on_new_list: EventHandler<()>,
     on_edit_list: EventHandler<TodoList>,
     on_delete_list: EventHandler<TodoList>,
     on_reorder_lists: EventHandler<Vec<i64>>,
@@ -366,15 +365,7 @@ pub fn Sidebar(
                                 aria_label: tr("项目列表", "Project list"),
                                 aria_haspopup: "dialog",
                                 onclick: move |_| on_open_projects.call(()),
-                                Icon { name: "list", size: 16 }
-                            }
-                            button {
-                                class: "icon-btn sidebar-add",
-                                r#type: "button",
-                                title: tr("新建项目", "New project"),
-                                aria_label: tr("新建项目", "New project"),
-                                onclick: move |_| on_new_list.call(()),
-                                Icon { name: "plus", size: 16 }
+                                Icon { name: "grid", size: 16 }
                             }
                         }
                     }
@@ -550,7 +541,9 @@ fn ProgressCard(lists: Vec<TodoList>, todos: Vec<Todo>, default_project: Option<
     rsx! {
         div { class: "progress-card",
             div { class: "progress-top",
-                span { class: "progress-label", "{scope_name}" }
+                span { class: "progress-label", title: "{scope_name}",
+                    span { class: "progress-scope-name", "{scope_name}" }
+                }
                 span { class: "progress-percent", aria_hidden: "true", "{percent}%" }
             }
             div {

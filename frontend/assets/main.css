@@ -2924,7 +2924,7 @@ button:focus-visible {
 }
 
 .field-grid .select-input {
-    height: 48px;
+    height: 46px;
     padding: 0 38px 0 13px;
     background-position: right 14px center;
     font-size: 14.5px;
@@ -6452,7 +6452,7 @@ button:focus-visible {
     align-items: center;
     gap: 12px;
     width: 100%;
-    height: 58px;
+    height: 46px;
     padding: 0 12px 0 13px;
     color: var(--ink);
     background: linear-gradient(180deg, #fffdf9, #f8f4ed);
@@ -6507,8 +6507,8 @@ button:focus-visible {
 }
 
 .date-field-card:not(.compact) .date-field-value {
-    line-height: 1.15;
-    font-size: 15.5px;
+    line-height: 1.2;
+    font-size: 14px;
 }
 
 .date-field.date-field-card:not(.compact) {
@@ -6628,8 +6628,8 @@ button:focus-visible {
 }
 
 .field-grid .select-input {
-    height: 58px;
-    font-size: 15px;
+    height: 46px;
+    font-size: 14.5px;
 }
 
 .date-chips {
@@ -6644,16 +6644,16 @@ button:focus-visible {
 
 @media (max-width: 940px) {
     .date-field.date-field-card {
-        height: 62px;
-        gap: 11px;
-        padding: 0 12px 0 12px;
-        border-radius: 16px;
+        height: 50px;
+        gap: 10px;
+        padding: 0 11px;
+        border-radius: 14px;
     }
 
     .date-field-card .date-field-icon {
-        width: 40px;
-        height: 40px;
-        border-radius: 12px;
+        width: 32px;
+        height: 32px;
+        border-radius: 10px;
     }
 
     .date-field-card:not(.compact) .date-field-hint {
@@ -6684,7 +6684,7 @@ button:focus-visible {
 
     .field-grid .select-input,
     .modal-date {
-        height: 62px;
+        height: 50px;
     }
 
     .field-grid .select-input {
@@ -8759,6 +8759,20 @@ button:focus-visible {
     box-shadow: 0 0 0 3px var(--t-surface-3, rgba(57, 45, 32, 0.07));
 }
 
+.project-dialog-all-icon {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 10px;
+    height: 10px;
+    color: var(--t-muted, #8c8275);
+}
+
+.project-dialog-row.active .project-dialog-all-icon {
+    color: var(--t-accent-hover, var(--coral-deep));
+}
+
 .project-dialog-name {
     flex: 1;
     min-width: 0;
@@ -8821,6 +8835,21 @@ button:focus-visible {
 }
 
 .project-dialog-hint {
+    min-width: 0;
     font-size: 12px;
     color: var(--t-muted, #8c8275);
+}
+
+.project-dialog-foot-actions {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+}
+
+.project-dialog-new {
+    height: 36px;
+    padding: 0 13px;
+    gap: 5px;
+    font-size: 12.5px;
 }

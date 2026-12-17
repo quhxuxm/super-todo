@@ -77,6 +77,29 @@ struct NodeDrag {
     view_origin: (f32, f32),
 }
 
+/// Remembers the last rendered graph positions so dependency changes can keep
+/// every existing node where it was instead of jumping to a new auto layout.
+#[derive(Default)]
+struct GraphLiveCache {
+    project_id: i64,
+    edges: BTreeSet<(i64, i64)>,
+    positions: HashMap<i64, (f32, f32)>,
+    pending_freeze: Option<HashMap<i64, (f32, f32)>>,
+}
+
+fn freeze_graph_positions(
+    mut manual_positions: Signal<HashMap<i64, (f32, f32)>>,
+    live_positions: &Rc<RefCell<HashMap<i64, (f32, f32)>>>,
+    project_id: i64,
+) {
+    let snapshot = live_positions.borrow().clone();
+    if snapshot.is_empty() {
+        return;
+    }
+    manual_positions.set(snapshot.clone());
+    store_graph_positions(project_id, &snapshot);
+}
+
 /// Right-click menu opened on a selected dependency edge. It remembers the
 /// edge's two ends so the menu can delete that exact dependency, plus the
 /// viewport point where the menu should open.
@@ -474,6 +497,8 @@ pub fn GraphView(
     // Canvas offset of the current render, readable from the drag loop without
     // subscribing to it.
     let canvas_origin = use_hook(|| Rc::new(Cell::new((0.0f32, 0.0f32))));
+    let live_positions = use_hook(|| Rc::new(RefCell::new(HashMap::<i64, (f32, f32)>::new())));
+    let live_cache = use_hook(|| Rc::new(RefCell::new(GraphLiveCache::default())));
     // Set to center the automatic layout in the viewport after a rearrange.
     let mut center_canvas = use_signal(|| false);
     // Set to bring the view back to the top-left (top-down layouts start there).
@@ -555,6 +580,15 @@ pub fn GraphView(
     // A prerequisite that lives in another project is drawn as a node for
     // that project, labelled with its name, with an edge to the task waiting
     // on it. One node covers every link to the same project.
+    let edge_signature: BTreeSet<(i64, i64)> = dependencies
+        .iter()
+        .filter(|edge| {
+            edge.todo_id != edge.depends_on_id
+                && (visible_ids.contains(&edge.todo_id)
+                    || visible_ids.contains(&edge.depends_on_id))
+        })
+        .map(|edge| (edge.todo_id, edge.depends_on_id))
+        .collect();
     let external_projects =
         external_project_links(&scoped_todos, &all_todos, &dependencies, project_id);
     let mut involved: BTreeSet<i64> = visible_deps
@@ -739,6 +773,30 @@ pub fn GraphView(
             *position = point;
         }
     }
+    // Dependency changes should not teleport existing cards. If the edge set
+    // changed while this project stayed mounted, keep every node at the
+    // position it had in the previous render and remember those positions as
+    // the new frozen layout. Explicit layout switches and "re-arrange" still
+    // clear manual positions and run the auto layout.
+    {
+        let mut cache = live_cache.borrow_mut();
+        if cache.project_id == project_id
+            && cache.edges != edge_signature
+            && !cache.positions.is_empty()
+        {
+            let previous = cache.positions.clone();
+            for (id, point) in &previous {
+                if let Some(position) = positions.get_mut(id) {
+                    *position = *point;
+                }
+            }
+            cache.pending_freeze = Some(positions.clone());
+        }
+        cache.project_id = project_id;
+        cache.edges = edge_signature.clone();
+        cache.positions = positions.clone();
+    }
+    *live_positions.borrow_mut() = positions.clone();
     // Size the canvas from the visible nodes, including any manually moved
     // nodes, while leaving the automatic nodes in their original positions.
     let (mut left, mut top, mut right, mut bottom) = (0.0f32, 0.0f32, base_w, base_h);
@@ -768,6 +826,19 @@ pub fn GraphView(
     let scaled_h = canvas_h * zoom_value;
     let zoom_percent = format!("{:.0}%", zoom_value * 100.0);
     canvas_origin.set((left, top));
+
+    let live_cache_for_effect = live_cache.clone();
+    let effect_edges = edge_signature.clone();
+    use_effect(use_reactive!(|(project_id, effect_edges)| {
+        let _ = effect_edges;
+        let snapshot = live_cache_for_effect.borrow_mut().pending_freeze.take();
+        if let Some(snapshot) = snapshot {
+            if manual_positions.peek().clone() != snapshot {
+                manual_positions.set(snapshot.clone());
+                store_graph_positions(project_id, &snapshot);
+            }
+        }
+    }));
 
     // Place the dragged node for a pointer position. The node follows the
     // pointer but stops a padding inside the viewport; once the pointer
@@ -1161,12 +1232,13 @@ pub fn GraphView(
             .find(|edge| edge.key == key && !edge.project)
             .map(|edge| (edge.prerequisite_id, edge.dependent_id))
     });
-    let mut delete_selected_edge = move || {
+    let mut delete_selected_edge = move |live: &Rc<RefCell<HashMap<i64, (f32, f32)>>>| {
         let Some((prerequisite_id, dependent_id)) = selected_edge_pair else {
             return;
         };
         selected_edge.set(None);
         edge_menu.set(None);
+        freeze_graph_positions(manual_positions, live, project_id);
         on_relink.call(DependencyChange {
             removed: Some((prerequisite_id, dependent_id)),
             added: None,
@@ -1846,6 +1918,9 @@ pub fn GraphView(
         ),
     };
 
+    let live_positions_for_pointerup = live_positions.clone();
+    let live_positions_for_delete_hotkey = live_positions.clone();
+    let live_positions_for_delete_menu = live_positions.clone();
     rsx! {
         if has_graph {
             // The layout row and the flow legend are part of the canvas frame:
@@ -2172,6 +2247,11 @@ pub fn GraphView(
                                 edge.todo_id == added.1 && edge.depends_on_id == added.0
                             });
                             if !already_linked && removed != Some(added) {
+                                freeze_graph_positions(
+                                    manual_positions,
+                                    &live_positions_for_pointerup,
+                                    project_id,
+                                );
                                 on_relink.call(DependencyChange {
                                     removed,
                                     added: Some(added),
@@ -2181,6 +2261,11 @@ pub fn GraphView(
                             // Dropped on empty canvas: remove the dependency
                             // this arrow stood for.
                             if removed.is_some() {
+                                freeze_graph_positions(
+                                    manual_positions,
+                                    &live_positions_for_pointerup,
+                                    project_id,
+                                );
                                 on_relink.call(DependencyChange {
                                     removed,
                                     added: None,
@@ -2721,7 +2806,7 @@ pub fn GraphView(
                     r#type: "button",
                     tabindex: "-1",
                     aria_hidden: "true",
-                    onclick: move |_| delete_selected_edge(),
+                    onclick: move |_| delete_selected_edge(&live_positions_for_delete_hotkey),
                     {tr("删除依赖", "Delete dependency")}
                 }
             }
@@ -2755,7 +2840,7 @@ pub fn GraphView(
                             r#type: "button",
                             role: "menuitem",
                             onmounted: move |_| crate::focus_selector("#graph-edge-menu-delete"),
-                            onclick: move |_| delete_selected_edge(),
+                            onclick: move |_| delete_selected_edge(&live_positions_for_delete_menu),
                             Icon { name: "trash", size: 14 }
                             span { {tr("删除依赖", "Delete dependency")} }
                         }

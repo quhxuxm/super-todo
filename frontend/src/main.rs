@@ -980,7 +980,6 @@ fn App() -> Element {
                     },
                     on_select: move |view| select_view(view),
                     on_select_graph_project: move |id| select_graph_project(id),
-                    on_new_list: move |_| open_modal(ModalState::CreateList),
                     on_edit_list: move |list| open_modal(ModalState::EditList(list)),
                     on_delete_list: move |list| open_modal(ModalState::DeleteList(list)),
                     on_reorder_lists: move |ids| reorder_lists(ids),
@@ -1338,17 +1337,24 @@ fn App() -> Element {
 
                 if let Some(request) = project_picker() {
                     {
-                        let trigger_id = request.trigger_id.clone();
-                        let on_pick = request.on_pick;
+                        let ProjectPicker {
+                            trigger_id,
+                            title,
+                            selected,
+                            all_label,
+                            on_pick,
+                        } = request;
                         rsx! {
                             ProjectListDialog {
                                 mode: ProjectDialogMode::Select,
-                                title: tr("所属项目", "Project").to_string(),
+                                title,
                                 lists: lists.clone(),
-                                selected: Some(request.selected),
+                                selected,
                                 pinned: Vec::new(),
-                                on_pick: move |id| on_pick.call(id),
+                                all_label,
+                                on_pick: move |value| on_pick.call(value),
                                 on_toggle_pin: move |_| {},
+                                on_new_project: move |_| {},
                                 on_close: move |_| {
                                     project_picker.set(None);
                                     if !trigger_id.is_empty() {
@@ -1367,6 +1373,7 @@ fn App() -> Element {
                         lists: lists.clone(),
                         selected: None,
                         pinned: pinned_projects(),
+                        all_label: None,
                         on_pick: move |_| {},
                         on_toggle_pin: move |id| {
                             let mut next = pinned_projects();
@@ -1377,6 +1384,10 @@ fn App() -> Element {
                             }
                             pinned_projects.set(next.clone());
                             save_pinned_projects(&next);
+                        },
+                        on_new_project: move |_| {
+                            projects_dialog_open.set(false);
+                            open_modal(ModalState::CreateList);
                         },
                         on_close: move |_| projects_dialog_open.set(false),
                     }

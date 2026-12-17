@@ -17,8 +17,10 @@ pub enum ProjectDialogMode {
 #[derive(Clone)]
 pub struct ProjectPicker {
     pub trigger_id: String,
-    pub selected: i64,
-    pub on_pick: EventHandler<i64>,
+    pub title: String,
+    pub selected: Option<i64>,
+    pub all_label: Option<String>,
+    pub on_pick: EventHandler<Option<i64>>,
 }
 
 /// Project list dialog with a search box. In `Select` mode it chooses the
@@ -31,8 +33,10 @@ pub fn ProjectListDialog(
     lists: Vec<TodoList>,
     selected: Option<i64>,
     pinned: Vec<i64>,
-    on_pick: EventHandler<i64>,
+    #[props(default)] all_label: Option<String>,
+    on_pick: EventHandler<Option<i64>>,
     on_toggle_pin: EventHandler<i64>,
+    on_new_project: EventHandler<()>,
     on_close: EventHandler<()>,
 ) -> Element {
     let mut query = use_signal(String::new);
@@ -96,6 +100,39 @@ pub fn ProjectListDialog(
                     class: "project-dialog-list",
                     role: if is_pin { "group" } else { "listbox" },
                     aria_label: "{title}",
+                    if !is_pin && !filtering {
+                        if let Some(label) = all_label.clone() {
+                            {
+                                let active = selected.is_none();
+                                let mut class = String::from("project-dialog-row project-dialog-all");
+                                if active {
+                                    class.push_str(" active");
+                                }
+                                rsx! {
+                                    button {
+                                        class: "{class}",
+                                        r#type: "button",
+                                        role: "option",
+                                        aria_selected: active,
+                                        title: "{label}",
+                                        onclick: move |_| {
+                                            on_pick.call(None);
+                                            on_close.call(());
+                                        },
+                                        span { class: "project-dialog-all-icon", aria_hidden: "true",
+                                            Icon { name: "all", size: 15 }
+                                        }
+                                        span { class: "project-dialog-name", "{label}" }
+                                        if active {
+                                            span { class: "project-dialog-selected-check", aria_hidden: "true",
+                                                Icon { name: "check", size: 15 }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if filtered.is_empty() {
                         div { class: "project-dialog-empty", "{empty_text}" }
                     }
@@ -125,7 +162,7 @@ pub fn ProjectListDialog(
                                         if is_pin {
                                             on_toggle_pin.call(id);
                                         } else {
-                                            on_pick.call(id);
+                                            on_pick.call(Some(id));
                                             on_close.call(());
                                         }
                                     },
@@ -159,86 +196,22 @@ pub fn ProjectListDialog(
                                 format!("{pinned_count} project{} pinned", if pinned_count == 1 { "" } else { "s" }),
                             )}
                         }
-                        button {
-                            class: "btn-primary",
-                            r#type: "button",
-                            onclick: move |_| on_close.call(()),
-                            {tr("完成", "Done")}
+                        div { class: "project-dialog-foot-actions",
+                            button {
+                                class: "btn-secondary project-dialog-new",
+                                r#type: "button",
+                                onclick: move |_| on_new_project.call(()),
+                                Icon { name: "plus", size: 14 }
+                                {tr("新建项目", "New project")}
+                            }
+                            button {
+                                class: "btn-primary",
+                                r#type: "button",
+                                onclick: move |_| on_close.call(()),
+                                {tr("完成", "Done")}
+                            }
                         }
                     }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-pub fn ProjectMenu(
-    id: String,
-    label: String,
-    lists: Vec<TodoList>,
-    selected: Option<i64>,
-    include_all: bool,
-    #[props(default)] all_label: Option<String>,
-    on_select: EventHandler<Option<i64>>,
-) -> Element {
-    let focus = format!("#{id} [aria-checked='true']");
-    rsx! {
-        div {
-            id: "{id}",
-            class: "progress-menu",
-            role: "menu",
-            aria_label: "{label}",
-            onmounted: move |_| focus_selector(&focus),
-            if include_all {
-                ProjectOption {
-                    name: all_label
-                        .clone()
-                        .unwrap_or_else(|| tr("整体进度", "Overall progress").to_string()),
-                    selected: selected.is_none(),
-                    on_select: move |_| on_select.call(None),
-                }
-            }
-            for list in lists {
-                ProjectOption {
-                    key: "{list.id}",
-                    name: list.name,
-                    color: list.color,
-                    selected: selected == Some(list.id),
-                    on_select: move |_| on_select.call(Some(list.id)),
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn ProjectOption(
-    name: String,
-    color: Option<String>,
-    selected: bool,
-    on_select: EventHandler<()>,
-) -> Element {
-    rsx! {
-        button {
-            class: "progress-option",
-            role: "menuitemradio",
-            r#type: "button",
-            tabindex: "-1",
-            title: "{name}",
-            aria_checked: selected,
-            onclick: move |_| on_select.call(()),
-            span { class: "progress-option-symbol", aria_hidden: "true",
-                if let Some(color) = color {
-                    span { class: "progress-option-dot", style: "background: {color};" }
-                } else {
-                    Icon { name: "all", size: 14 }
-                }
-            }
-            span { class: "progress-scope-name", "{name}" }
-            if selected {
-                span { class: "progress-option-check", aria_hidden: "true",
-                    Icon { name: "check", size: 15 }
                 }
             }
         }
@@ -260,6 +233,11 @@ pub fn ProjectField(
         list.name.as_str()
     });
     let trigger_id = id.clone();
+    let on_pick = EventHandler::new(move |value: Option<i64>| {
+        if let Some(id) = value {
+            on_change.call(id);
+        }
+    });
 
     rsx! {
         div { class: if compact { "project-field project-field-compact" } else { "field project-field" },
@@ -281,8 +259,10 @@ pub fn ProjectField(
                 onclick: move |_| {
                     picker.set(Some(ProjectPicker {
                         trigger_id: trigger_id.clone(),
-                        selected,
-                        on_pick: on_change,
+                        title: tr("所属项目", "Project").to_string(),
+                        selected: Some(selected),
+                        all_label: None,
+                        on_pick,
                     }));
                 },
                 if let Some(list) = current {
@@ -304,12 +284,11 @@ pub fn ProjectFilter(
     selected: Option<i64>,
     on_change: EventHandler<Option<i64>>,
 ) -> Element {
-    let mut open = use_signal(|| false);
-    let is_open = open();
-    let menu_id = format!("{id}-menu");
+    let mut picker = use_context::<Signal<Option<ProjectPicker>>>();
+    let is_open = picker().is_some_and(|request| request.trigger_id == id);
     let current = selected.and_then(|id| lists.iter().find(|list| list.id == id));
     let name = current.map_or_else(|| tr("全部项目", "All projects"), |list| list.name.as_str());
-    let focus = format!("#{id}");
+    let trigger_id = id.clone();
 
     rsx! {
         div { class: "project-field project-field-compact dep-project-filter",
@@ -321,11 +300,18 @@ pub fn ProjectFilter(
                     format!("按项目筛选，当前：{name}"),
                     format!("Filter by project, current: {name}"),
                 ),
-                aria_haspopup: "menu",
+                aria_haspopup: "dialog",
                 aria_expanded: is_open,
-                aria_controls: "{menu_id}",
                 "data-project-menu-trigger": "",
-                onclick: move |_| open.set(!is_open),
+                onclick: move |_| {
+                    picker.set(Some(ProjectPicker {
+                        trigger_id: trigger_id.clone(),
+                        title: tr("按项目筛选", "Filter by project").to_string(),
+                        selected,
+                        all_label: Some(tr("全部项目", "All projects").to_string()),
+                        on_pick: on_change,
+                    }));
+                },
                 if let Some(list) = current {
                     span { class: "progress-option-dot", aria_hidden: "true", style: "background: {list.color};" }
                 } else {
@@ -336,21 +322,6 @@ pub fn ProjectFilter(
                 span { class: "progress-scope-name", title: "{name}", "{name}" }
                 span { class: "project-field-chevron", aria_hidden: "true",
                     Icon { name: "chevron-down", size: 16 }
-                }
-            }
-            if is_open {
-                ProjectMenu {
-                    id: menu_id.clone(),
-                    label: tr("按项目筛选", "Filter by project").to_string(),
-                    lists: lists.clone(),
-                    selected,
-                    include_all: true,
-                    all_label: Some(tr("全部项目", "All projects").to_string()),
-                    on_select: move |id: Option<i64>| {
-                        on_change.call(id);
-                        open.set(false);
-                        focus_selector(&focus);
-                    }
                 }
             }
         }
