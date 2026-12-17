@@ -249,16 +249,11 @@ fn rows_for_units(
     todos: &[Todo],
     active_id: Option<i64>,
     collapsed_groups: &HashSet<String>,
-    searching: bool,
-    filter: &str,
 ) -> Vec<DisplayRow> {
     let mut rows = Vec::new();
     for unit in units {
         match unit {
             ProjectUnit::Leaf { list } => {
-                if !filter.is_empty() && !list.name.to_lowercase().contains(filter) {
-                    continue;
-                }
                 let initial = list
                     .name
                     .chars()
@@ -287,18 +282,11 @@ fn rows_for_units(
                 parent,
                 children,
             } => {
-                let matching_children: Vec<&ProjectChild> = if filter.is_empty() {
-                    children.iter().collect()
-                } else {
-                    children
-                        .iter()
-                        .filter(|child| child.list.name.to_lowercase().contains(filter))
-                        .collect()
-                };
+                let matching_children: Vec<&ProjectChild> = children.iter().collect();
                 if matching_children.is_empty() {
                     continue;
                 }
-                let expanded = searching || !collapsed_groups.contains(name);
+                let expanded = !collapsed_groups.contains(name);
                 let synthetic = parent.is_none();
                 let initial = name
                     .chars()
@@ -414,7 +402,6 @@ pub fn ProjectList(
     lists: Vec<TodoList>,
     todos: Vec<Todo>,
     active_id: Option<i64>,
-    query: String,
     show_task_shortcut: bool,
     on_select: EventHandler<i64>,
     on_open_tasks: EventHandler<i64>,
@@ -422,8 +409,6 @@ pub fn ProjectList(
     on_delete_list: EventHandler<TodoList>,
     on_reorder_lists: EventHandler<Vec<i64>>,
 ) -> Element {
-    let filter = query.trim().to_lowercase();
-    let searching = !filter.is_empty();
     let mut collapsed_groups = use_signal(HashSet::<String>::new);
     let mut pending_drag = use_signal(|| None::<PendingDrag>);
     let mut drag_source = use_signal(|| None::<DragScope>);
@@ -445,14 +430,7 @@ pub fn ProjectList(
     }));
 
     let units = build_project_units(&lists);
-    let rows = rows_for_units(
-        &units,
-        &todos,
-        active_id,
-        &collapsed_groups(),
-        searching,
-        &filter,
-    );
+    let rows = rows_for_units(&units, &todos, active_id, &collapsed_groups());
     let row_scopes = use_hook(|| Rc::new(RefCell::new(Vec::<DragScope>::new())));
     *row_scopes.borrow_mut() = rows.iter().map(|row| row.drag_scope.clone()).collect();
     let current_drag = drag_source();
@@ -515,7 +493,7 @@ pub fn ProjectList(
                 drop_target.set(None);
             },
             if rows.is_empty() {
-                div { class: "project-empty", {tr("没有匹配的项目", "No matching projects")} }
+                div { class: "project-empty", {tr("还没有固定的项目", "No pinned projects yet")} }
             }
             for (row_index, row) in rows.into_iter().enumerate() {
                 {

@@ -24,7 +24,10 @@ use components::language_modal::LanguageModal;
 use components::modals::{
     ListFormValues, ModalHost, ModalState, Toast, ToastTone, ToastView, UndoAction,
 };
-use components::sidebar::{save_sidebar_collapsed, sidebar_collapsed, Sidebar};
+use components::project_menu::{ProjectDialogMode, ProjectListDialog, ProjectPicker};
+use components::sidebar::{
+    load_pinned_projects, save_pinned_projects, save_sidebar_collapsed, sidebar_collapsed, Sidebar,
+};
 use components::sync_modal::SyncSettingsModal;
 use components::task_row::TaskRow;
 use components::theme_modal::{Theme, ThemeModal};
@@ -143,6 +146,10 @@ fn App() -> Element {
     let graph_undo_busy = use_signal(|| false);
     let mut graph_edit_pending = use_signal(|| false);
     let mut sidebar_is_collapsed = use_signal(sidebar_collapsed);
+    let mut pinned_projects = use_signal(load_pinned_projects);
+    let mut project_picker = use_signal(|| None::<ProjectPicker>);
+    use_context_provider(|| project_picker);
+    let mut projects_dialog_open = use_signal(|| false);
     let mut graph_projects_open = use_signal(|| false);
     let mut search = use_signal(String::new);
     let mut collapsed_groups = use_signal(BTreeSet::<String>::new);
@@ -623,6 +630,12 @@ fn App() -> Element {
                     snapshot.set(Some(data));
                     modal.set(None);
                     if let Some(id) = new_list_id {
+                        if !pinned_projects.peek().contains(&id) {
+                            let mut next = pinned_projects();
+                            next.push(id);
+                            pinned_projects.set(next.clone());
+                            save_pinned_projects(&next);
+                        }
                         active_view.set(View::List(id));
                         quick_list.set(id);
                         quick_priority.set(Priority::Medium);
@@ -679,6 +692,12 @@ fn App() -> Element {
                     }
                     if graph_project() == list_id {
                         graph_project.set(INBOX_LIST_ID);
+                    }
+                    if pinned_projects.peek().contains(&list_id) {
+                        let mut next = pinned_projects();
+                        next.retain(|id| *id != list_id);
+                        pinned_projects.set(next.clone());
+                        save_pinned_projects(&next);
                     }
                     toast_now(
                         toast,
@@ -947,6 +966,8 @@ fn App() -> Element {
                     sync_running: sync_running(),
                     theme: theme(),
                     is_collapsed: sidebar_preference && !sidebar_temporarily_open,
+                    pinned_ids: pinned_projects(),
+                    on_open_projects: move |_| projects_dialog_open.set(true),
                     on_toggle: move |_| {
                         if sidebar_temporarily_open {
                             graph_projects_open.set(false);
@@ -1312,6 +1333,52 @@ fn App() -> Element {
                             snapshot.set(Some(data));
                             auto_sync();
                         },
+                    }
+                }
+
+                if let Some(request) = project_picker() {
+                    {
+                        let trigger_id = request.trigger_id.clone();
+                        let on_pick = request.on_pick;
+                        rsx! {
+                            ProjectListDialog {
+                                mode: ProjectDialogMode::Select,
+                                title: tr("所属项目", "Project").to_string(),
+                                lists: lists.clone(),
+                                selected: Some(request.selected),
+                                pinned: Vec::new(),
+                                on_pick: move |id| on_pick.call(id),
+                                on_toggle_pin: move |_| {},
+                                on_close: move |_| {
+                                    project_picker.set(None);
+                                    if !trigger_id.is_empty() {
+                                        focus_selector(&format!("#{trigger_id}"));
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+
+                if projects_dialog_open() {
+                    ProjectListDialog {
+                        mode: ProjectDialogMode::Pin,
+                        title: tr("项目列表", "Project list").to_string(),
+                        lists: lists.clone(),
+                        selected: None,
+                        pinned: pinned_projects(),
+                        on_pick: move |_| {},
+                        on_toggle_pin: move |id| {
+                            let mut next = pinned_projects();
+                            if let Some(index) = next.iter().position(|item| *item == id) {
+                                next.remove(index);
+                            } else {
+                                next.push(id);
+                            }
+                            pinned_projects.set(next.clone());
+                            save_pinned_projects(&next);
+                        },
+                        on_close: move |_| projects_dialog_open.set(false),
                     }
                 }
 

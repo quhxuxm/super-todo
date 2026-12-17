@@ -5,7 +5,6 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::JsCast;
 
 use crate::components::icons::Icon;
-use crate::components::project_menu::ProjectMenu;
 use crate::components::project_tree::ProjectList;
 use crate::components::theme_modal::Theme;
 use crate::i18n::{current_lang, tf, tr};
@@ -23,6 +22,32 @@ extern "C" {
 
     #[wasm_bindgen(js_name = __superTodoSetSidebarWidth)]
     fn save_sidebar_width(width: i32);
+
+    #[wasm_bindgen(js_name = __superTodoPinnedProjects)]
+    fn stored_pinned_projects() -> String;
+
+    #[wasm_bindgen(js_name = __superTodoSetPinnedProjects)]
+    fn save_pinned_projects_json(ids_json: &str);
+}
+
+/// Project ids pinned to the sidebar project list. Until the user makes a
+/// choice, the default project stays visible.
+pub fn load_pinned_projects() -> Vec<i64> {
+    let raw = stored_pinned_projects();
+    if raw.trim().is_empty() {
+        return vec![super_todo_core::INBOX_LIST_ID];
+    }
+    let mut ids: Vec<i64> = serde_json::from_str(&raw).unwrap_or_default();
+    ids.retain(|id| *id > 0);
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+pub fn save_pinned_projects(ids: &[i64]) {
+    if let Ok(json) = serde_json::to_string(ids) {
+        save_pinned_projects_json(&json);
+    }
 }
 
 const DEFAULT_WIDTH: i32 = 320;
@@ -116,6 +141,8 @@ pub fn Sidebar(
     sync_running: bool,
     theme: Theme,
     is_collapsed: bool,
+    pinned_ids: Vec<i64>,
+    on_open_projects: EventHandler<()>,
     on_toggle: EventHandler<()>,
     on_select: EventHandler<View>,
     on_select_graph_project: EventHandler<i64>,
@@ -133,7 +160,6 @@ pub fn Sidebar(
         saved => saved.clamp(MIN_WIDTH, MAX_WIDTH),
     });
     let mut config_menu = use_signal(|| false);
-    let mut project_filter = use_signal(String::new);
     let toggle_label = if is_collapsed {
         tr("展开侧栏", "Expand sidebar")
     } else {
@@ -155,9 +181,15 @@ pub fn Sidebar(
         View::Graph => Some(graph_project),
         _ => None,
     };
-    // Long project lists get a filter box and a total count; shorter ones
-    // stay a plain list.
-    let many_projects = lists.len() > 6;
+    // The sidebar project list only shows projects the user pinned in the
+    // project list dialog; drag-reordering them maps back onto every list.
+    let pinned_lists: Vec<TodoList> = lists
+        .iter()
+        .filter(|list| pinned_ids.contains(&list.id))
+        .cloned()
+        .collect();
+    let lists_for_reorder = lists.clone();
+    let pinned_for_reorder = pinned_ids.clone();
     // Keep the selected project visible inside its own scroll area, both when
     // it is picked elsewhere (progress, graph) and after the list re-renders.
     use_effect(use_reactive!(|(progress_project, is_collapsed)| {
@@ -325,56 +357,34 @@ pub fn Sidebar(
                     div { class: "section-heading",
                         span { class: "section-title",
                             span { class: "section-caption", {tr("我的项目", "My projects")} }
-                            if many_projects {
-                                span {
-                                    class: "section-count",
-                                    title: tf(
-                                        format!("共 {} 个项目", lists.len()),
-                                        format!(
-                                            "{} project{} in total",
-                                            lists.len(),
-                                            if lists.len() == 1 { "" } else { "s" }
-                                        ),
-                                    ),
-                                    "{lists.len()}"
-                                }
+                        }
+                        div { class: "section-heading-actions",
+                            button {
+                                class: "icon-btn sidebar-add sidebar-projects-btn",
+                                r#type: "button",
+                                title: tr("项目列表", "Project list"),
+                                aria_label: tr("项目列表", "Project list"),
+                                aria_haspopup: "dialog",
+                                onclick: move |_| on_open_projects.call(()),
+                                Icon { name: "list", size: 16 }
                             }
-                        }
-                        button {
-                            class: "icon-btn sidebar-add",
-                            title: tr("新建项目", "New project"),
-                            aria_label: tr("新建项目", "New project"),
-                            onclick: move |_| {
-                                project_filter.set(String::new());
-                                on_new_list.call(());
-                            },
-                            Icon { name: "plus", size: 16 }
-                        }
-                    }
-
-                    if many_projects {
-                        label { class: "project-filter",
-                            Icon { name: "search", size: 13 }
-                            input {
-                                r#type: "text",
-                                placeholder: tr("筛选项目", "Filter projects"),
-                                aria_label: tr("筛选项目", "Filter projects"),
-                                autocomplete: "off",
-                                spellcheck: "false",
-                                value: "{project_filter}",
-                                oninput: move |event| project_filter.set(event.value()),
+                            button {
+                                class: "icon-btn sidebar-add",
+                                r#type: "button",
+                                title: tr("新建项目", "New project"),
+                                aria_label: tr("新建项目", "New project"),
+                                onclick: move |_| on_new_list.call(()),
+                                Icon { name: "plus", size: 16 }
                             }
                         }
                     }
 
                     ProjectList {
-                        lists: lists.clone(),
+                        lists: pinned_lists,
                         todos: todos.clone(),
                         active_id: progress_project,
-                        query: project_filter(),
                         show_task_shortcut: in_graph,
                         on_select: move |id| {
-                            project_filter.set(String::new());
                             if in_graph {
                                 on_select_graph_project.call(id);
                             } else {
@@ -382,12 +392,24 @@ pub fn Sidebar(
                             }
                         },
                         on_open_tasks: move |id| {
-                            project_filter.set(String::new());
                             on_select.call(View::List(id));
                         },
                         on_edit_list: move |list| on_edit_list.call(list),
                         on_delete_list: move |list| on_delete_list.call(list),
-                        on_reorder_lists: move |ids| on_reorder_lists.call(ids),
+                        on_reorder_lists: move |pinned_order: Vec<i64>| {
+                            let mut next_pinned = pinned_order.into_iter();
+                            let full_order: Vec<i64> = lists_for_reorder
+                                .iter()
+                                .map(|list| {
+                                    if pinned_for_reorder.contains(&list.id) {
+                                        next_pinned.next().unwrap_or(list.id)
+                                    } else {
+                                        list.id
+                                    }
+                                })
+                                .collect();
+                            on_reorder_lists.call(full_order);
+                        },
                     }
                 }
             }
@@ -499,12 +521,7 @@ pub fn Sidebar(
 
 #[component]
 fn ProgressCard(lists: Vec<TodoList>, todos: Vec<Todo>, default_project: Option<i64>) -> Element {
-    let mut selected_project = use_signal(|| default_project);
-    let mut menu_open = use_signal(|| false);
-    use_effect(use_reactive!(|default_project| {
-        selected_project.set(default_project);
-    }));
-    let project = selected_project().filter(|id| lists.iter().any(|list| list.id == *id));
+    let project = default_project.filter(|id| lists.iter().any(|list| list.id == *id));
     let (total, done) = todos
         .iter()
         .filter(|todo| project.is_none_or(|id| todo.list_id == id))
@@ -522,12 +539,6 @@ fn ProgressCard(lists: Vec<TodoList>, todos: Vec<Todo>, default_project: Option<
         .map_or(tr("整体进度", "Overall progress"), |list| {
             list.name.as_str()
         });
-    let is_open = menu_open();
-    let mut choose = move |id| {
-        selected_project.set(id);
-        menu_open.set(false);
-        crate::focus_selector("#progress-scope-trigger");
-    };
     let note = tf(
         format!("已完成 {done} / {total} 项任务"),
         format!(
@@ -537,37 +548,10 @@ fn ProgressCard(lists: Vec<TodoList>, todos: Vec<Todo>, default_project: Option<
     );
 
     rsx! {
-        div { class: if is_open { "progress-card menu-open" } else { "progress-card" },
+        div { class: "progress-card",
             div { class: "progress-top",
-                button {
-                    id: "progress-scope-trigger",
-                    class: "progress-label",
-                    r#type: "button",
-                    aria_label: tf(
-                        format!("选择进度范围，当前：{scope_name}"),
-                        format!("Choose progress scope, current: {scope_name}"),
-                    ),
-                    aria_haspopup: "menu",
-                    aria_expanded: if is_open { "true" } else { "false" },
-                    aria_controls: "progress-scope-menu",
-                    "data-project-menu-trigger": "",
-                    onclick: move |_| menu_open.set(!is_open),
-                    span { class: "progress-scope-name", "{scope_name}" }
-                    span { class: "progress-chevron", aria_hidden: "true",
-                        Icon { name: "chevron-down", size: 13 }
-                    }
-                }
+                span { class: "progress-label", "{scope_name}" }
                 span { class: "progress-percent", aria_hidden: "true", "{percent}%" }
-            }
-            if is_open {
-                ProjectMenu {
-                    id: "progress-scope-menu".to_string(),
-                    label: tr("进度范围", "Progress scope").to_string(),
-                    lists: lists.clone(),
-                    selected: project,
-                    include_all: true,
-                    on_select: move |id| choose(id),
-                }
             }
             div {
                 class: "progress-track",

@@ -7,6 +7,7 @@
   const LANG_KEY = "__super_todo_lang_v1";
   const SIDEBAR_KEY = "__super_todo_sidebar_collapsed";
   const SIDEBAR_WIDTH_KEY = "__super_todo_sidebar_width_v1";
+  const PINNED_PROJECTS_KEY = "__super_todo_pinned_projects_v1";
   const GRAPH_POSITIONS_KEY = "__super_todo_graph_positions_v1";
   const GRAPH_LAYOUT_KEY = "__super_todo_graph_layout_v1";
   const THEMES = {
@@ -85,6 +86,31 @@
   window.__superTodoSetSidebarWidth = function (width) {
     try {
       localStorage.setItem(SIDEBAR_WIDTH_KEY, String(width));
+    } catch (_) {}
+  };
+
+  // Project ids pinned to the sidebar project list. An empty string means the
+  // user has never picked any, so the UI falls back to the default project.
+  window.__superTodoPinnedProjects = function () {
+    try {
+      const raw = localStorage.getItem(PINNED_PROJECTS_KEY);
+      if (!raw) return "";
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return "";
+      return JSON.stringify(
+        parsed.filter((id) => Number.isInteger(id) && id > 0)
+      );
+    } catch (_) {
+      return "";
+    }
+  };
+
+  window.__superTodoSetPinnedProjects = function (json) {
+    try {
+      const parsed = JSON.parse(json);
+      if (!Array.isArray(parsed)) return;
+      const ids = parsed.filter((id) => Number.isInteger(id) && id > 0);
+      localStorage.setItem(PINNED_PROJECTS_KEY, JSON.stringify(ids));
     } catch (_) {}
   };
 
