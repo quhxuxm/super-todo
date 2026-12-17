@@ -110,6 +110,45 @@ pub struct Todo {
     pub completed_at: Option<i64>,
 }
 
+/// Direction in which dependency arrows are drawn in the graph.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GraphArrowDirection {
+    /// `a -> b` means "a is b's prerequisite": arrows point from a task to the
+    /// one that waits on it. This is the default and the historical behaviour.
+    #[default]
+    Forward,
+    /// `a <- b` means "a is b's prerequisite": arrows point from a task back
+    /// to the prerequisite it waits on.
+    Reverse,
+}
+
+impl GraphArrowDirection {
+    /// Stable identifier persisted in SQLite and used over the IPC boundary.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::Reverse => "reverse",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "forward" => Some(Self::Forward),
+            "reverse" => Some(Self::Reverse),
+            _ => None,
+        }
+    }
+
+    /// The other direction, used by the graph's toggle button.
+    pub fn reversed(self) -> Self {
+        match self {
+            Self::Forward => Self::Reverse,
+            Self::Reverse => Self::Forward,
+        }
+    }
+}
+
 /// A complete view of persisted state. Every mutating command returns a fresh
 /// snapshot so the UI never has to reconcile partial updates.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +159,9 @@ pub struct AppSnapshot {
     /// Directed edges `todo_id -> depends_on_id`; always acyclic.
     #[serde(default)]
     pub dependencies: Vec<TodoDependency>,
+    /// How dependency arrows are drawn in the graph. Persisted in SQLite.
+    #[serde(default)]
+    pub arrow_direction: GraphArrowDirection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -567,6 +609,19 @@ mod tests {
         assert_eq!(Priority::from_str("urgent"), None);
         assert!(Priority::High.rank() > Priority::Medium.rank());
         assert!(Priority::Medium.rank() > Priority::Low.rank());
+    }
+
+    #[test]
+    fn arrow_direction_round_trips_and_defaults_to_forward() {
+        assert_eq!(GraphArrowDirection::default(), GraphArrowDirection::Forward);
+        for direction in [GraphArrowDirection::Forward, GraphArrowDirection::Reverse] {
+            assert_eq!(
+                GraphArrowDirection::from_str(direction.as_str()),
+                Some(direction)
+            );
+            assert_eq!(direction.reversed().reversed(), direction);
+        }
+        assert_eq!(GraphArrowDirection::from_str("sideways"), None);
     }
 
     #[test]

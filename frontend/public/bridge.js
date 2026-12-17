@@ -309,6 +309,7 @@
         ],
         todos: [],
         dependencies: [],
+        arrowDirection: "forward",
       };
     }
 
@@ -320,6 +321,10 @@
           if (parsed && Array.isArray(parsed.lists) && Array.isArray(parsed.todos)) {
             if (!Array.isArray(parsed.dependencies)) parsed.dependencies = [];
             let changed = false;
+            if (parsed.arrowDirection !== "forward" && parsed.arrowDirection !== "reverse") {
+              parsed.arrowDirection = "forward";
+              changed = true;
+            }
             parsed.todos.forEach((todo) => {
               if (todo.riskDate === undefined && todo.dueDate) {
                 todo.riskDate = todo.dueDate;
@@ -495,6 +500,7 @@
           .sort((a, b) => a.position - b.position || a.id - b.id),
         todos,
         dependencies,
+        arrowDirection: db.arrowDirection === "reverse" ? "reverse" : "forward",
       };
     }
 
@@ -887,6 +893,12 @@
             }
           });
           db.lists = db.lists.filter((list) => list.id !== args.id);
+          break;
+        }
+        case "set_graph_arrow_direction": {
+          const direction = args.direction;
+          if (direction !== "forward" && direction !== "reverse") throw "无效的箭头方向";
+          db.arrowDirection = direction;
           break;
         }
         default:

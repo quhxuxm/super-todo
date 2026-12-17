@@ -139,6 +139,15 @@ pub async fn set_ui_language(lang: String) -> Result<String, String> {
     call("set_ui_language", json!({ "lang": lang })).await
 }
 
+/// Persists the direction dependency arrows are drawn in.
+pub async fn set_graph_arrow_direction(direction: &str) -> Result<AppSnapshot, String> {
+    call(
+        "set_graph_arrow_direction",
+        json!({ "direction": direction }),
+    )
+    .await
+}
+
 /// Saves a base64 PNG of the dependency graph and returns the file path.
 pub async fn export_graph_image(data: String, file_name: String) -> Result<String, String> {
     call(

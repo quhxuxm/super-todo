@@ -21,6 +21,7 @@ const PALETTE: [&str; 7] = [
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModalState {
     EditTodo(Todo),
+    ViewNotes(Todo),
     CreateList,
     EditList(TodoList),
     DeleteList(TodoList),
@@ -100,6 +101,7 @@ pub fn ModalHost(
     busy: bool,
     server_error: Option<String>,
     on_close: EventHandler<()>,
+    on_edit_todo: EventHandler<Todo>,
     on_save_todo: EventHandler<UpdateTodoInput>,
     on_delete_todo: EventHandler<i64>,
     on_save_list: EventHandler<ListFormValues>,
@@ -125,6 +127,20 @@ pub fn ModalHost(
                     on_save: on_save_todo,
                     on_delete: on_delete_todo,
                     on_snapshot: on_snapshot,
+                }
+            }
+        }
+        ModalState::ViewNotes(todo) => {
+            let key = format!("view-notes-{}", todo.id);
+            let html = todo.notes.clone();
+            let todo_for_edit = todo.clone();
+            rsx! {
+                NotesViewerModal {
+                    key: "{key}",
+                    html: html,
+                    edit_label: tr("编辑任务", "Edit task").to_string(),
+                    on_close: on_close,
+                    on_edit: move |_| on_edit_todo.call(todo_for_edit.clone()),
                 }
             }
         }
@@ -379,6 +395,121 @@ fn RichTextEditorModal(
     }
 }
 
+/// Preview of a task's rich-text notes. Clicking the text opens a read-only
+/// viewer when there is content; the explicit action opens the editor.
+#[component]
+fn NotesField(
+    id: String,
+    notes: String,
+    on_edit: EventHandler<()>,
+    on_view: EventHandler<()>,
+) -> Element {
+    let empty = notes.trim().is_empty();
+    let html = crate::richtext::sanitize(&notes);
+    let preview_label = if empty {
+        tr("编辑富文本备注", "Edit rich-text notes").to_string()
+    } else {
+        tr("查看完整备注", "View full notes").to_string()
+    };
+    let preview_title = if empty {
+        tr("添加备注", "Add notes")
+    } else {
+        tr("点击查看只读全文", "Click to view read-only notes")
+    };
+    let edit_label = tr("编辑富文本备注", "Edit rich-text notes");
+    rsx! {
+        div { class: "notes-field",
+            div {
+                class: "notes-field-preview",
+                id: "{id}",
+                role: "button",
+                tabindex: "0",
+                aria_label: "{preview_label}",
+                title: preview_title,
+                onclick: move |_| {
+                    if empty {
+                        on_edit.call(());
+                    } else {
+                        on_view.call(());
+                    }
+                },
+                onkeydown: move |event| {
+                    if event.key() == Key::Enter {
+                        event.prevent_default();
+                        if empty {
+                            on_edit.call(());
+                        } else {
+                            on_view.call(());
+                        }
+                    }
+                },
+                if empty {
+                    span { class: "notes-field-placeholder", {tr("补充细节、链接或下一步行动…", "Add details, links or next steps…")} }
+                } else {
+                    div { class: "notes-rich notes-field-rich", dangerous_inner_html: "{html}" }
+                }
+            }
+            button {
+                r#type: "button",
+                class: "notes-field-action",
+                title: "{edit_label}",
+                aria_label: "{edit_label}",
+                onclick: move |_| on_edit.call(()),
+                Icon { name: "edit", size: 14 }
+                {tr("编辑", "Edit")}
+            }
+        }
+    }
+}
+
+/// Read-only rich-text view of the full notes, opened when the inline preview
+/// in the task dialog is too small to show everything comfortably.
+#[component]
+fn NotesViewerModal(
+    html: String,
+    edit_label: String,
+    on_close: EventHandler<()>,
+    on_edit: EventHandler<()>,
+) -> Element {
+    let clean = crate::richtext::sanitize(&html);
+    let close = move |_| on_close.call(());
+    rsx! {
+        div { class: "modal-overlay notes-editor-overlay",
+            div { class: "modal-backdrop", onclick: close }
+            div { class: "modal-card notes-viewer-card", role: "dialog", aria_label: tr("备注", "Notes"),
+                div { class: "modal-head",
+                    div {
+                        div { class: "modal-eyebrow", "NOTES" }
+                        h2 { class: "modal-title", {tr("备注", "Notes")} }
+                    }
+                    button {
+                        class: "icon-btn modal-close",
+                        title: tr("关闭", "Close"),
+                        aria_label: tr("关闭", "Close"),
+                        onclick: close,
+                        Icon { name: "close", size: 18 }
+                    }
+                }
+
+                div {
+                    class: "rich-surface notes-viewer-surface",
+                    dangerous_inner_html: "{clean}",
+                }
+
+                div { class: "rich-footer",
+                    span { class: "rich-count-wrap", {tr("只读预览", "Read-only preview")} }
+                    div { class: "rich-footer-actions",
+                        button { r#type: "button", class: "btn-secondary", onclick: close,
+                            {tr("关闭", "Close")} }
+                        button { r#type: "button", class: "btn-primary", onclick: move |_| on_edit.call(()),
+                            "{edit_label}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn EditTodoModal(
     todo: Todo,
@@ -398,6 +529,7 @@ fn EditTodoModal(
     let mut title = use_signal(|| todo.title.clone());
     let mut notes = use_signal(|| todo.notes.clone());
     let mut editing_notes = use_signal(|| false);
+    let mut viewing_notes = use_signal(|| false);
     let mut priority = use_signal(|| todo.priority);
     let mut external = use_signal(|| todo.external);
     let mut due_date = use_signal(|| todo.due_date.clone().unwrap_or_default());
@@ -618,23 +750,11 @@ fn EditTodoModal(
 
                     div { class: "field",
                         span { class: "field-label", {tr("备注", "Notes")} }
-                        button {
-                            r#type: "button",
-                            id: "edit-notes",
-                            class: "notes-field",
-                            aria_label: tr("编辑富文本备注", "Edit rich-text notes"),
-                            onclick: move |_| editing_notes.set(true),
-                            span { class: "notes-field-body",
-                                if current_notes.trim().is_empty() {
-                                    span { class: "notes-field-placeholder", {tr("补充细节、链接或下一步行动…", "Add details, links or next steps…")} }
-                                } else {
-                                    span { class: "notes-field-text", {crate::richtext::plain_text(&current_notes)} }
-                                }
-                            }
-                            span { class: "notes-field-action",
-                                Icon { name: "edit", size: 14 }
-                                {tr("编辑", "Edit")}
-                            }
+                        NotesField {
+                            id: "edit-notes".to_string(),
+                            notes: current_notes.clone(),
+                            on_edit: move |_| editing_notes.set(true),
+                            on_view: move |_| viewing_notes.set(true),
                         }
                     }
 
@@ -971,6 +1091,18 @@ fn EditTodoModal(
             }
         }
 
+        if viewing_notes() {
+            NotesViewerModal {
+                html: notes(),
+                edit_label: tr("编辑备注", "Edit notes").to_string(),
+                on_close: move |_| viewing_notes.set(false),
+                on_edit: move |_| {
+                    viewing_notes.set(false);
+                    editing_notes.set(true);
+                },
+            }
+        }
+
         if creating_task() {
             CreateTaskModal {
                 lists: lists_for_child,
@@ -1004,6 +1136,7 @@ fn CreateTaskModal(
     let mut title = use_signal(String::new);
     let mut notes = use_signal(String::new);
     let mut editing_notes = use_signal(|| false);
+    let mut viewing_notes = use_signal(|| false);
     let mut priority = use_signal(|| Priority::Medium);
     let mut external = use_signal(|| false);
     let mut due_date = use_signal(String::new);
@@ -1139,23 +1272,11 @@ fn CreateTaskModal(
 
                     div { class: "field",
                         span { class: "field-label", {tr("备注", "Notes")} }
-                        button {
-                            r#type: "button",
-                            id: "create-notes",
-                            class: "notes-field",
-                            aria_label: tr("编辑富文本备注", "Edit rich-text notes"),
-                            onclick: move |_| editing_notes.set(true),
-                            span { class: "notes-field-body",
-                                if current_notes.trim().is_empty() {
-                                    span { class: "notes-field-placeholder", {tr("补充细节、链接或下一步行动…", "Add details, links or next steps…")} }
-                                } else {
-                                    span { class: "notes-field-text", {crate::richtext::plain_text(&current_notes)} }
-                                }
-                            }
-                            span { class: "notes-field-action",
-                                Icon { name: "edit", size: 14 }
-                                {tr("编辑", "Edit")}
-                            }
+                        NotesField {
+                            id: "create-notes".to_string(),
+                            notes: current_notes.clone(),
+                            on_edit: move |_| editing_notes.set(true),
+                            on_view: move |_| viewing_notes.set(true),
                         }
                     }
 
@@ -1311,6 +1432,18 @@ fn CreateTaskModal(
                     editing_notes.set(false);
                 },
                 on_cancel: move |_| editing_notes.set(false),
+            }
+        }
+
+        if viewing_notes() {
+            NotesViewerModal {
+                html: notes(),
+                edit_label: tr("编辑备注", "Edit notes").to_string(),
+                on_close: move |_| viewing_notes.set(false),
+                on_edit: move |_| {
+                    viewing_notes.set(false);
+                    editing_notes.set(true);
+                },
             }
         }
     }

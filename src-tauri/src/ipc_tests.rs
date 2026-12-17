@@ -89,6 +89,7 @@ fn tauri_ipc_smoke_test() {
         "github_sync_get_settings",
         "github_sync_save_settings",
         "github_sync_now",
+        "set_graph_arrow_direction",
     ] {
         context
             .runtime_authority_mut()
@@ -111,7 +112,8 @@ fn tauri_ipc_smoke_test() {
             delete_list,
             github_sync_get_settings,
             github_sync_save_settings,
-            github_sync_now
+            github_sync_now,
+            set_graph_arrow_direction
         ])
         .build(context)
         .expect("mock app builds");
@@ -137,6 +139,30 @@ fn tauri_ipc_smoke_test() {
     assert_eq!(snapshot["lists"].as_array().unwrap().len(), 3);
     assert_eq!(snapshot["todos"].as_array().unwrap().len(), 0);
     assert_eq!(snapshot["dependencies"].as_array().unwrap().len(), 0);
+    assert_eq!(snapshot["arrowDirection"], json!("forward"));
+    let changed = ipc(
+        &webview,
+        "set_graph_arrow_direction",
+        json!({ "direction": "reverse" }),
+    )
+    .expect("set arrow direction");
+    assert_eq!(changed["arrowDirection"], json!("reverse"));
+    assert_eq!(
+        ipc(&webview, "bootstrap", Value::Null).unwrap()["arrowDirection"],
+        json!("reverse")
+    );
+    assert!(ipc(
+        &webview,
+        "set_graph_arrow_direction",
+        json!({ "direction": "diagonal" })
+    )
+    .is_err());
+    ipc(
+        &webview,
+        "set_graph_arrow_direction",
+        json!({ "direction": "forward" }),
+    )
+    .expect("restore default arrow direction");
 
     // 2. create_todo trims input and returns a full snapshot.
     let created = ipc(

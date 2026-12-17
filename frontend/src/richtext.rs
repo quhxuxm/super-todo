@@ -3,8 +3,8 @@
 //! Notes are stored as a compact HTML fragment, but nothing that leaves the
 //! editor should be trusted blindly: notes can arrive from a GitHub sync or be
 //! pasted into the editor. `sanitize` keeps a small set of formatting tags and
-//! drops everything else, and `plain_text` produces the short preview shown in
-//! task rows and in the edit dialog.
+//! drops everything else, and `plain_text` gives an unformatted representation
+//! for emptiness checks, searching and accessibility labels.
 
 const ALLOWED_TAGS: [&str; 22] = [
     "p",
@@ -234,8 +234,8 @@ fn decode_entity(entity: &str) -> Option<char> {
     }
 }
 
-/// Flattens a note to a single-line-ish preview. Used wherever the formatted
-/// content is not available, such as task rows and the edit dialog button.
+/// Flattens a note to plain text, e.g. to check whether it has visible
+/// content.
 pub fn plain_text(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());

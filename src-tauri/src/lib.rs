@@ -4,8 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super_todo_core::{
     AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncResult,
-    GithubSyncSettingsInput, RestoreTodoInput, SyncDirection, ToggleTodoResult, UpdateListInput,
-    UpdateTodoInput,
+    GithubSyncSettingsInput, GraphArrowDirection, RestoreTodoInput, SyncDirection, ToggleTodoResult,
+    UpdateListInput, UpdateTodoInput,
 };
 use tauri::{AppHandle, Manager, State};
 
@@ -195,6 +195,18 @@ fn delete_list(state: State<'_, AppState>, id: i64) -> Result<AppSnapshot, Strin
 #[tauri::command]
 fn set_ui_language(lang: String) -> String {
     super_todo_core::set_language(&lang).to_string()
+}
+
+/// Changes how dependency arrows are drawn. Visual-only, so reminders do not
+/// need to be rescheduled.
+#[tauri::command]
+fn set_graph_arrow_direction(
+    state: State<'_, AppState>,
+    direction: String,
+) -> Result<AppSnapshot, String> {
+    let direction = GraphArrowDirection::from_str(&direction)
+        .ok_or_else(|| super_todo_core::t("error.graph.arrow_direction").to_string())?;
+    with_db(&state, |db| db.set_graph_arrow_direction(direction))
 }
 
 // -------------------------------------------------------- graph image export
@@ -475,7 +487,8 @@ pub fn run() {
             github_sync_save_settings,
             github_sync_now,
             export_graph_image,
-            set_ui_language
+            set_ui_language,
+            set_graph_arrow_direction
         ])
         .build(tauri::generate_context!())
         .expect("error while building Super Todo")

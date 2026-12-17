@@ -309,6 +309,7 @@ mod tests {
             }],
             todos,
             dependencies: Vec::new(),
+            arrow_direction: Default::default(),
         }
     }
 

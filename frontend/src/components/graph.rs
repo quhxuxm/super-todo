@@ -13,8 +13,8 @@ use dioxus::web::WebEventExt;
 use super_todo_core::{
     critical_path, dependency_ancestors, dependency_descendants, direct_dependencies,
     direct_dependents, external_project_links, is_at_risk, layout_graph_positions,
-    project_graph_scope, GraphMode, GraphPoint, Todo, TodoDependency, TodoList, NODE_HEIGHT,
-    NODE_WIDTH, ROW_GAP,
+    project_graph_scope, GraphArrowDirection, GraphMode, GraphPoint, Todo, TodoDependency,
+    TodoList, NODE_HEIGHT, NODE_WIDTH, ROW_GAP,
 };
 
 use crate::api;
@@ -64,25 +64,33 @@ struct NodeDrag {
 }
 
 /// A dependency change produced by dragging a connection on the canvas.
-/// `prerequisite_id` is the source of the arrow (the task that must be done
-/// first). `previous_dependent_id`, when set, loses that prerequisite;
-/// `next_dependent_id` gains it.
+/// Edges are stored as `(prerequisite_id, dependent_id)`; both directions work
+/// the same way, the display direction only decides which end of the arrow is
+/// anchored while dragging.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DependencyChange {
-    pub prerequisite_id: i64,
-    pub previous_dependent_id: Option<i64>,
-    pub next_dependent_id: i64,
+    pub removed: Option<(i64, i64)>,
+    pub added: Option<(i64, i64)>,
 }
 
 #[derive(Clone, Copy)]
 struct LinkDrag {
-    source_id: i64,
-    /// Some when an existing edge is being moved to a different dependent.
-    previous_dependent_id: Option<i64>,
+    /// Node that stays anchored during the drag: the prerequisite in forward
+    /// mode, the dependent in reverse mode, or the handle's node for a new link.
+    anchor_id: i64,
+    /// Some when an existing edge is being moved or removed: the endpoint that
+    /// is being retargeted (dependent in forward mode, prerequisite in reverse).
+    previous_partner_id: Option<i64>,
     pointer: (f64, f64),
+    /// Pointer-down position, used to tell a click from a real drag.
+    start: (f64, f64),
+    moved: bool,
     origin: (f32, f32),
     canvas: (f32, f32),
     target: Option<i64>,
+    /// Whether the pointer is over any node, including ones excluded from
+    /// `target` (the anchor and the edge's current relay partner).
+    over_node: bool,
 }
 
 /// Resolves on the next animation frame.
@@ -150,6 +158,24 @@ fn mode_label(mode: GraphMode) -> &'static str {
     }
 }
 
+/// Triangle arrowhead with its tip at `tip`. `back` points from the tip
+/// towards the tail, so the arrow itself points the other way.
+fn arrowhead(tip: (f32, f32), back: (f32, f32)) -> String {
+    let length = (back.0 * back.0 + back.1 * back.1).sqrt().max(1e-3);
+    let (ux, uy) = (back.0 / length, back.1 / length);
+    let base = (tip.0 + ux * 9.0, tip.1 + uy * 9.0);
+    let (px, py) = (-uy * 4.2, ux * 4.2);
+    format!(
+        "M {:.1} {:.1} L {:.1} {:.1} L {:.1} {:.1} Z",
+        tip.0,
+        tip.1,
+        base.0 + px,
+        base.1 + py,
+        base.0 - px,
+        base.1 - py
+    )
+}
+
 #[derive(Clone)]
 struct GraphNodeView {
     id: i64,
@@ -214,6 +240,7 @@ struct GraphEdgeView {
     dependent_id: i64,
     draggable: bool,
     start: (f32, f32),
+    end: (f32, f32),
     tip: (f32, f32),
 }
 
@@ -231,6 +258,8 @@ pub fn GraphView(
     dependencies: Vec<TodoDependency>,
     project_id: i64,
     today: String,
+    arrow_direction: GraphArrowDirection,
+    on_toggle_arrow: EventHandler<()>,
     on_edit: EventHandler<Todo>,
     on_toggle: EventHandler<i64>,
     on_open_all: EventHandler<()>,
@@ -783,47 +812,44 @@ pub fn GraphView(
         ) else {
             continue;
         };
-        let (path, arrow_path, start, tip) = match mode {
+        // The curve always runs prerequisite -> dependent; the arrowhead may
+        // sit at either end depending on the persisted direction setting.
+        // `forward` is the curve's tangent at the node border, NOT the plain
+        // start->tip direction: with curved layouts the two differ, and using
+        // the latter would draw skewed arrowheads.
+        let reverse = arrow_direction == GraphArrowDirection::Reverse;
+        // Leave the small 3px gap at whichever end carries the arrowhead so
+        // both directions look identical (and the curve ends at the arrow).
+        let (start_gap, tip_gap) = if reverse { (3.0, 0.0) } else { (0.0, 3.0) };
+        let (path, start, tip, forward) = match mode {
             GraphMode::Horizontal => {
-                let start_x = source_x + NODE_WIDTH;
+                let start_x = source_x + NODE_WIDTH + start_gap;
                 let start_y = source_y + NODE_HEIGHT / 2.0;
-                let tip_x = target_x - 3.0;
+                let tip_x = target_x - tip_gap;
                 let tip_y = target_y + NODE_HEIGHT / 2.0;
-                let base_x = tip_x - 9.0;
-                let control = ((base_x - start_x) * 0.5).max(36.0);
+                let control = ((tip_x - start_x) * 0.5).max(36.0);
                 let path = format!(
-                    "M {start_x:.1} {start_y:.1} C {:.1} {start_y:.1}, {:.1} {tip_y:.1}, {base_x:.1} {tip_y:.1}",
+                    "M {start_x:.1} {start_y:.1} C {:.1} {start_y:.1}, {:.1} {tip_y:.1}, {tip_x:.1} {tip_y:.1}",
                     start_x + control,
-                    base_x - control
+                    tip_x - control
                 );
-                let arrow_path = format!(
-                    "M {tip_x:.1} {tip_y:.1} L {base_x:.1} {:.1} L {base_x:.1} {:.1} Z",
-                    tip_y - 4.2,
-                    tip_y + 4.2
-                );
-                (path, arrow_path, (start_x, start_y), (tip_x, tip_y))
+                (path, (start_x, start_y), (tip_x, tip_y), (1.0, 0.0))
             }
             GraphMode::Vertical | GraphMode::Tree => {
                 let start_x = source_x + NODE_WIDTH / 2.0;
-                let start_y = source_y + NODE_HEIGHT;
-                let tip_y = target_y - 3.0;
+                let start_y = source_y + NODE_HEIGHT + start_gap;
+                let tip_y = target_y - tip_gap;
                 let tip_x = target_x + NODE_WIDTH / 2.0;
-                let base_y = tip_y - 9.0;
-                let control = ((base_y - start_y) * 0.5).max(28.0);
+                let control = ((tip_y - start_y) * 0.5).max(28.0);
                 let path = format!(
-                    "M {start_x:.1} {start_y:.1} C {start_x:.1} {:.1}, {tip_x:.1} {:.1}, {tip_x:.1} {base_y:.1}",
+                    "M {start_x:.1} {start_y:.1} C {start_x:.1} {:.1}, {tip_x:.1} {:.1}, {tip_x:.1} {tip_y:.1}",
                     start_y + control,
-                    base_y - control
+                    tip_y - control
                 );
-                let arrow_path = format!(
-                    "M {tip_x:.1} {tip_y:.1} L {:.1} {base_y:.1} L {:.1} {base_y:.1} Z",
-                    tip_x - 4.2,
-                    tip_x + 4.2
-                );
-                (path, arrow_path, (start_x, start_y), (tip_x, tip_y))
+                (path, (start_x, start_y), (tip_x, tip_y), (0.0, 1.0))
             }
             GraphMode::Star => {
-                // Straight edge between node borders with an arrow at the target.
+                // Straight edge between node borders, arrow at one end.
                 let sx = source_x + NODE_WIDTH / 2.0;
                 let sy = source_y + NODE_HEIGHT / 2.0;
                 let tx = target_x + NODE_WIDTH / 2.0;
@@ -845,26 +871,31 @@ pub fn GraphView(
                     };
                     along_x.min(along_y) + distance
                 };
-                let start = (sx + ux * reach(4.0), sy + uy * reach(4.0));
-                let tip = (tx - ux * reach(3.0), ty - uy * reach(3.0));
-                let base = (tip.0 - ux * 9.0, tip.1 - uy * 9.0);
-                let perp = (-uy, ux);
+                let start = (
+                    sx + ux * reach(start_gap.max(3.0)),
+                    sy + uy * reach(start_gap.max(3.0)),
+                );
+                let tip = (
+                    tx - ux * reach(tip_gap.max(3.0)),
+                    ty - uy * reach(tip_gap.max(3.0)),
+                );
                 let path = format!(
                     "M {:.1} {:.1} L {:.1} {:.1}",
-                    start.0, start.1, base.0, base.1
+                    start.0, start.1, tip.0, tip.1
                 );
-                let arrow_path = format!(
-                    "M {:.1} {:.1} L {:.1} {:.1} L {:.1} {:.1} Z",
-                    tip.0,
-                    tip.1,
-                    base.0 + perp.0 * 4.2,
-                    base.1 + perp.1 * 4.2,
-                    base.0 - perp.0 * 4.2,
-                    base.1 - perp.1 * 4.2
-                );
-                (path, arrow_path, start, tip)
+                (path, start, tip, (ux, uy))
             }
         };
+
+        let (arrow_tip, arrow_back) = if reverse {
+            // `a <- b` means a is b's prerequisite: the arrow points back at
+            // the prerequisite. `start` already sits 3px off its border, and
+            // the curve begins there, mirroring the forward arrowhead exactly.
+            (start, forward)
+        } else {
+            (tip, (-forward.0, -forward.1))
+        };
+        let arrow_path = arrowhead(arrow_tip, arrow_back);
 
         let base_class = if edge.done {
             "edge-done"
@@ -913,7 +944,8 @@ pub fn GraphView(
             dependent_id: edge.todo_id,
             draggable: !edge.project,
             start,
-            tip,
+            end: tip,
+            tip: arrow_tip,
         });
     }
     let focus_edges: Vec<GraphEdgeView> =
@@ -1033,7 +1065,14 @@ pub fn GraphView(
             return;
         };
         drag.pointer = point;
+        if !drag.moved {
+            let dx = point.0 - drag.start.0;
+            let dy = point.1 - drag.start.1;
+            // A plain click on a line must not remove the dependency.
+            drag.moved = dx * dx + dy * dy > 36.0;
+        }
         drag.target = None;
+        drag.over_node = false;
         drag.canvas = (0.0, 0.0);
         if let Some(element) = mounted().and_then(|data| data.try_as_web_event()) {
             let rect = element.get_bounding_client_rect();
@@ -1046,17 +1085,17 @@ pub fn GraphView(
             );
             drag.canvas = canvas;
             for node in hit_nodes.iter().rev() {
-                if node.id == drag.source_id
-                    || node.id == drag.previous_dependent_id.unwrap_or_default()
-                {
-                    continue;
-                }
                 if canvas.0 >= node.x
                     && canvas.0 <= node.x + NODE_WIDTH
                     && canvas.1 >= node.y
                     && canvas.1 <= node.y + NODE_HEIGHT
                 {
-                    drag.target = Some(node.id);
+                    drag.over_node = true;
+                    // Dropping on the anchor or on the edge's current partner
+                    // is a no-op, not a removal.
+                    if node.id != drag.anchor_id && Some(node.id) != drag.previous_partner_id {
+                        drag.target = Some(node.id);
+                    }
                     break;
                 }
             }
@@ -1521,6 +1560,25 @@ pub fn GraphView(
         }
     };
 
+    let (arrow_icon, arrow_label, arrow_title) = match arrow_direction {
+        GraphArrowDirection::Forward => (
+            "arrow-right",
+            tr("前置→后续", "Prereq → Dependent"),
+            tr(
+                "箭头从前置任务指向后续任务；点击反转",
+                "Arrows point from a prerequisite to its dependent; click to reverse",
+            ),
+        ),
+        GraphArrowDirection::Reverse => (
+            "arrow-left",
+            tr("后续→前置", "Dependent → Prereq"),
+            tr(
+                "箭头从后续任务指向前置任务；点击反转",
+                "Arrows point from a dependent to its prerequisite; click to reverse",
+            ),
+        ),
+    };
+
     rsx! {
         if has_graph {
             if link_count > 0 {
@@ -1615,6 +1673,15 @@ pub fn GraphView(
                         disabled: zoom_value >= MAX_ZOOM,
                         onclick: move |_| zoom.set((zoom() + 0.1).min(MAX_ZOOM)),
                         Icon { name: "plus", size: 14 }
+                    }
+                    button {
+                        class: "graph-arrow-toggle",
+                        r#type: "button",
+                        title: arrow_title,
+                        aria_label: tr("切换箭头方向", "Toggle arrow direction"),
+                        onclick: move |_| on_toggle_arrow.call(()),
+                        Icon { name: arrow_icon, size: 13 }
+                        {arrow_label}
                     }
                     if link_count > 0 {
                         button {
@@ -1798,15 +1865,39 @@ pub fn GraphView(
                 onpointerup: move |event| {
                     if let Some(drag) = link_drag() {
                         link_drag.set(None);
+                        let reverse = arrow_direction == GraphArrowDirection::Reverse;
+                        let removed = drag.previous_partner_id.map(|partner| {
+                            if reverse {
+                                (partner, drag.anchor_id)
+                            } else {
+                                (drag.anchor_id, partner)
+                            }
+                        });
                         if let Some(target_id) = drag.target {
+                            // Forward: keep the prerequisite and retarget the
+                            // dependent. Reverse: keep the dependent and
+                            // retarget the prerequisite.
+                            let added = if reverse {
+                                (target_id, drag.anchor_id)
+                            } else {
+                                (drag.anchor_id, target_id)
+                            };
                             let already_linked = dependencies.iter().any(|edge| {
-                                edge.todo_id == target_id && edge.depends_on_id == drag.source_id
+                                edge.todo_id == added.1 && edge.depends_on_id == added.0
                             });
-                            if !already_linked && drag.previous_dependent_id != Some(target_id) {
+                            if !already_linked && removed != Some(added) {
                                 on_relink.call(DependencyChange {
-                                    prerequisite_id: drag.source_id,
-                                    previous_dependent_id: drag.previous_dependent_id,
-                                    next_dependent_id: target_id,
+                                    removed,
+                                    added: Some(added),
+                                });
+                            }
+                        } else if drag.moved && !drag.over_node {
+                            // Dropped on empty canvas: remove the dependency
+                            // this arrow stood for.
+                            if removed.is_some() {
+                                on_relink.call(DependencyChange {
+                                    removed,
+                                    added: None,
                                 });
                             }
                         }
@@ -1899,9 +1990,12 @@ pub fn GraphView(
                         view_box: "0 0 {canvas_w} {canvas_h}",
                         for edge in edges.iter().filter(|edge| edge.draggable) {
                             {
-                                let prerequisite_id = edge.prerequisite_id;
-                                let previous_dependent_id = edge.dependent_id;
-                                let origin = edge.start;
+                                let reverse = arrow_direction == GraphArrowDirection::Reverse;
+                                let (anchor_id, previous_partner_id, origin) = if reverse {
+                                    (edge.dependent_id, Some(edge.prerequisite_id), edge.end)
+                                } else {
+                                    (edge.prerequisite_id, Some(edge.dependent_id), edge.start)
+                                };
                                 let tip = edge.tip;
                                 let path = edge.path.clone();
                                 let edge_key = edge.key.clone();
@@ -1914,12 +2008,15 @@ pub fn GraphView(
                                     event.prevent_default();
                                     let point = event.client_coordinates();
                                     link_drag.set(Some(LinkDrag {
-                                        source_id: prerequisite_id,
-                                        previous_dependent_id: Some(previous_dependent_id),
+                                        anchor_id,
+                                        previous_partner_id,
                                         pointer: (point.x, point.y),
+                                        start: (point.x, point.y),
+                                        moved: false,
                                         origin,
                                         canvas: origin,
                                         target: None,
+                                        over_node: false,
                                     }));
                                     move_update.borrow_mut()((point.x, point.y));
                                 };
@@ -2092,16 +2189,19 @@ pub fn GraphView(
                             } else {
                                 "node-link-handle"
                             };
-                            let handle_origin = if vertical {
-                                (node.x + NODE_WIDTH / 2.0, node.y + NODE_HEIGHT)
-                            } else {
-                                (node.x + NODE_WIDTH, node.y + NODE_HEIGHT / 2.0)
-                            };
+                            let handle_origin = (node.x + NODE_WIDTH, node.y + NODE_HEIGHT);
                             let node_update = update_link_drag.clone();
-                            let handle_tip = tf(
-                                format!("拖拽到其他任务，添加「{}」为前置", node.title),
-                                format!("Drag to another task to make \"{}\" its prerequisite", node.title),
-                            );
+                            let handle_tip = if arrow_direction == GraphArrowDirection::Reverse {
+                                tf(
+                                    format!("拖拽到其他任务，将其设为「{}」的前置", node.title),
+                                    format!("Drag to another task to make it a prerequisite of \"{}\"", node.title),
+                                )
+                            } else {
+                                tf(
+                                    format!("拖拽到其他任务，添加「{}」为前置", node.title),
+                                    format!("Drag to another task to make \"{}\" its prerequisite", node.title),
+                                )
+                            };
                             rsx! {
                                 button {
                                     key: "graph-node-{node_id}",
@@ -2203,12 +2303,15 @@ pub fn GraphView(
                                             event.prevent_default();
                                             let point = event.client_coordinates();
                                             link_drag.set(Some(LinkDrag {
-                                                source_id: node_id,
-                                                previous_dependent_id: None,
-                                                        pointer: (point.x, point.y),
+                                                anchor_id: node_id,
+                                                previous_partner_id: None,
+                                                pointer: (point.x, point.y),
+                                                start: (point.x, point.y),
+                                                moved: false,
                                                 origin: handle_origin,
                                                 canvas: handle_origin,
                                                 target: None,
+                                                over_node: false,
                                             }));
                                             node_update.borrow_mut()((point.x, point.y));
                                         },

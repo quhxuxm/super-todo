@@ -1,4 +1,5 @@
 use dioxus::prelude::*;
+use gloo_timers::future::TimeoutFuture;
 use super_todo_core::{is_at_risk, Priority, Todo, TodoList};
 
 use crate::components::icons::Icon;
@@ -16,14 +17,16 @@ pub fn TaskRow(
     dependent_count: usize,
     on_toggle: EventHandler<i64>,
     on_edit: EventHandler<Todo>,
+    on_view_notes: EventHandler<Todo>,
     on_delete: EventHandler<i64>,
 ) -> Element {
     let id = todo.id;
     let title = todo.title.clone();
-    let notes = crate::richtext::plain_text(&todo.notes);
+    let notes_html = crate::richtext::sanitize(&todo.notes);
     let completed = todo.completed;
     let priority = todo.priority;
-    let has_notes = !notes.is_empty();
+    let has_notes = !crate::richtext::plain_text(&todo.notes).trim().is_empty();
+    let mut click_token = use_signal(|| 0u64);
     let at_risk = is_at_risk(&todo, &today);
     let risk_date = todo.risk_date.clone();
     let risk_label = risk_date
@@ -83,8 +86,17 @@ pub fn TaskRow(
         || prerequisite_count > 0
         || dependent_count > 0;
 
-    let todo_for_main = todo.clone();
+    let todo_for_click = todo.clone();
     let todo_for_edit = todo.clone();
+    let todo_for_double_click = todo.clone();
+    let row_tip = if has_notes {
+        tr(
+            "单击查看富文本备注，双击编辑任务",
+            "Click to view rich-text notes, double-click to edit the task",
+        )
+    } else {
+        tr("单击编辑任务", "Click to edit the task")
+    };
     let mut row_class = if completed {
         "task-row completed"
     } else if at_risk {
@@ -123,7 +135,28 @@ pub fn TaskRow(
                 class: "task-main",
                 role: "button",
                 tabindex: "0",
-                onclick: move |_| on_edit.call(todo_for_main.clone()),
+                title: "{row_tip}",
+                onclick: move |_| {
+                    if !has_notes {
+                        on_edit.call(todo_for_click.clone());
+                        return;
+                    }
+                    let token = click_token() + 1;
+                    click_token.set(token);
+                    let todo_for_view = todo_for_click.clone();
+                    spawn(async move {
+                        TimeoutFuture::new(220).await;
+                        if click_token() == token {
+                            on_view_notes.call(todo_for_view);
+                        }
+                    });
+                },
+                ondoubleclick: move |event| {
+                    event.stop_propagation();
+                    event.prevent_default();
+                    click_token.set(click_token() + 1);
+                    on_edit.call(todo_for_double_click.clone());
+                },
                 onkeydown: move |event| {
                     if event.key() == Key::Enter {
                         on_edit.call(todo_for_edit.clone());
@@ -131,7 +164,7 @@ pub fn TaskRow(
                 },
                 div { class: "task-title", "{title}" }
                 if has_notes {
-                    p { class: "task-notes", "{notes}" }
+                    div { class: "task-notes notes-rich", dangerous_inner_html: "{notes_html}" }
                 }
                 if show_meta {
                     div { class: "task-meta",

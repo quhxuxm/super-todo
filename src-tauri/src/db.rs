@@ -6,8 +6,8 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use super_todo_core::{
     clean_color, clean_list_name, clean_todo_fields, normalize_datetime, sort_todos, t, t_args,
     validate_dependency_ids, would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput,
-    Priority, RestoreTodoInput, Todo, TodoDependency, TodoList, ToggleTodoResult, UpdateListInput,
-    UpdateTodoInput, INBOX_LIST_ID,
+    GraphArrowDirection, Priority, RestoreTodoInput, Todo, TodoDependency, TodoList,
+    ToggleTodoResult, UpdateListInput, UpdateTodoInput, INBOX_LIST_ID,
 };
 
 const DEFAULT_LISTS: [(i64, &str, &str, i64); 3] = [
@@ -56,9 +56,14 @@ CREATE TABLE IF NOT EXISTS sync_revision (
     id          INTEGER PRIMARY KEY CHECK (id = 1),
     modified_at INTEGER NOT NULL CHECK (modified_at >= 0)
 );
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 "#;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const TODO_COLUMNS: &str =
     "id, title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date, external";
@@ -228,11 +233,17 @@ impl Database {
         sort_todos(&mut todos);
 
         let dependencies = self.load_dependencies()?;
+        let arrow_direction = self
+            .setting("arrowDirection")?
+            .as_deref()
+            .and_then(GraphArrowDirection::from_str)
+            .unwrap_or_default();
 
         Ok(AppSnapshot {
             lists,
             todos,
             dependencies,
+            arrow_direction,
         })
     }
 
@@ -851,7 +862,37 @@ impl Database {
         self.snapshot()
     }
 
+    /// Changes the direction dependency arrows are drawn in. A visual-only
+    /// preference, but stored alongside the rest of the app state so it
+    /// survives restarts and travels with GitHub backups.
+    pub fn set_graph_arrow_direction(
+        &mut self,
+        direction: GraphArrowDirection,
+    ) -> Result<AppSnapshot, String> {
+        if self.setting("arrowDirection")?.as_deref() == Some(direction.as_str()) {
+            return self.snapshot();
+        }
+        let tx = self.conn.transaction().map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('arrowDirection', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [direction.as_str()],
+        )
+        .map_err(db_error)?;
+        Self::commit_change(tx, true)?;
+        self.snapshot()
+    }
+
     // --------------------------------------------------------------- helpers
+
+    fn setting(&self, key: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row("SELECT value FROM app_settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(db_error)
+    }
 
     fn load_dependencies(&self) -> Result<Vec<TodoDependency>, String> {
         let mut stmt = self
@@ -1943,6 +1984,43 @@ mod tests {
         assert_eq!(edge_pairs(&snapshot.dependencies), vec![(dependent, base)]);
         drop(db);
 
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn graph_arrow_direction_defaults_and_persists_across_reopen() {
+        let path = temp_db_path("arrow-direction");
+        {
+            let mut db = Database::open(&path).unwrap();
+            assert_eq!(
+                db.snapshot().unwrap().arrow_direction,
+                GraphArrowDirection::Forward
+            );
+            let snapshot = db
+                .set_graph_arrow_direction(GraphArrowDirection::Reverse)
+                .unwrap();
+            assert_eq!(snapshot.arrow_direction, GraphArrowDirection::Reverse);
+        }
+        {
+            let mut db = Database::open(&path).unwrap();
+            assert_eq!(
+                db.snapshot().unwrap().arrow_direction,
+                GraphArrowDirection::Reverse
+            );
+            // Re-applying the same value is a no-op that keeps the revision.
+            let revision = db.revision().unwrap();
+            db.set_graph_arrow_direction(GraphArrowDirection::Reverse)
+                .unwrap();
+            assert_eq!(db.revision().unwrap(), revision);
+            // Changing it advances the revision so backups pick it up.
+            let snapshot = db
+                .set_graph_arrow_direction(GraphArrowDirection::Forward)
+                .unwrap();
+            assert_eq!(snapshot.arrow_direction, GraphArrowDirection::Forward);
+            assert!(db.revision().unwrap() > revision);
+        }
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
