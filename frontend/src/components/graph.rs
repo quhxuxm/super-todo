@@ -63,6 +63,114 @@ struct NodeDrag {
     view_origin: (f32, f32),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnchorSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl AnchorSide {
+    fn normal(self) -> (f32, f32) {
+        match self {
+            AnchorSide::Left => (-1.0, 0.0),
+            AnchorSide::Right => (1.0, 0.0),
+            AnchorSide::Top => (0.0, -1.0),
+            AnchorSide::Bottom => (0.0, 1.0),
+        }
+    }
+
+    fn anchor(self, x: f32, y: f32) -> (f32, f32) {
+        match self {
+            AnchorSide::Left => (x, y + NODE_HEIGHT / 2.0),
+            AnchorSide::Right => (x + NODE_WIDTH, y + NODE_HEIGHT / 2.0),
+            AnchorSide::Top => (x + NODE_WIDTH / 2.0, y),
+            AnchorSide::Bottom => (x + NODE_WIDTH / 2.0, y + NODE_HEIGHT),
+        }
+    }
+}
+
+/// Picks the pair of node borders that gives the shortest, cleanest route
+/// between two cards. Comparing the center delta in node-sized units keeps the
+/// choice stable during a drag while still switching sides when one card is
+/// moved past another.
+fn dynamic_edge_sides(
+    source: (f32, f32),
+    target: (f32, f32),
+    mode: GraphMode,
+) -> (AnchorSide, AnchorSide) {
+    let dx = (target.0 + NODE_WIDTH / 2.0) - (source.0 + NODE_WIDTH / 2.0);
+    let dy = (target.1 + NODE_HEIGHT / 2.0) - (source.1 + NODE_HEIGHT / 2.0);
+    if dx.abs() < 0.5 && dy.abs() < 0.5 {
+        return match mode {
+            GraphMode::Vertical | GraphMode::Tree => (AnchorSide::Bottom, AnchorSide::Top),
+            GraphMode::Horizontal | GraphMode::Star => (AnchorSide::Right, AnchorSide::Left),
+        };
+    }
+    if dx.abs() * NODE_HEIGHT >= dy.abs() * NODE_WIDTH {
+        if dx >= 0.0 {
+            (AnchorSide::Right, AnchorSide::Left)
+        } else {
+            (AnchorSide::Left, AnchorSide::Right)
+        }
+    } else if dy >= 0.0 {
+        (AnchorSide::Bottom, AnchorSide::Top)
+    } else {
+        (AnchorSide::Top, AnchorSide::Bottom)
+    }
+}
+
+fn side_toward_point(node: (f32, f32), point: (f32, f32)) -> AnchorSide {
+    let dx = point.0 - (node.0 + NODE_WIDTH / 2.0);
+    let dy = point.1 - (node.1 + NODE_HEIGHT / 2.0);
+    if dx.abs() * NODE_HEIGHT >= dy.abs() * NODE_WIDTH {
+        if dx >= 0.0 {
+            AnchorSide::Right
+        } else {
+            AnchorSide::Left
+        }
+    } else if dy >= 0.0 {
+        AnchorSide::Bottom
+    } else {
+        AnchorSide::Top
+    }
+}
+
+/// Builds a cubic curve leaving `source_side` and entering `target_side`.
+/// Returned `forward` is the outward normal at the source, used to orient the
+/// arrowhead at either end of the reversed arrow.
+fn curved_edge(
+    source: (f32, f32),
+    target: (f32, f32),
+    source_side: AnchorSide,
+    target_side: AnchorSide,
+    start_gap: f32,
+    tip_gap: f32,
+) -> (String, (f32, f32), (f32, f32), (f32, f32)) {
+    let (sx, sy) = source_side.anchor(source.0, source.1);
+    let (tx, ty) = target_side.anchor(target.0, target.1);
+    let (snx, sny) = source_side.normal();
+    let (tnx, tny) = target_side.normal();
+    let start = (sx + snx * start_gap, sy + sny * start_gap);
+    let tip = (tx + tnx * tip_gap, ty + tny * tip_gap);
+    let horizontal = matches!(source_side, AnchorSide::Left | AnchorSide::Right);
+    let span = if horizontal {
+        (tx - sx).abs()
+    } else {
+        (ty - sy).abs()
+    };
+    let min_control = if horizontal { 36.0 } else { 28.0 };
+    let control = (span * 0.5).max(min_control);
+    let c1 = (start.0 + snx * control, start.1 + sny * control);
+    let c2 = (tip.0 + tnx * control, tip.1 + tny * control);
+    let path = format!(
+        "M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}",
+        start.0, start.1, c1.0, c1.1, c2.0, c2.1, tip.0, tip.1
+    );
+    (path, start, tip, (snx, sny))
+}
+
 /// A dependency change produced by dragging a connection on the canvas.
 /// Edges are stored as `(prerequisite_id, dependent_id)`; both directions work
 /// the same way, the display direction only decides which end of the arrow is
@@ -86,6 +194,7 @@ struct LinkDrag {
     start: (f64, f64),
     moved: bool,
     origin: (f32, f32),
+    origin_side: AnchorSide,
     canvas: (f32, f32),
     target: Option<i64>,
     /// Whether the pointer is over any node, including ones excluded from
@@ -820,34 +929,8 @@ pub fn GraphView(
         let reverse = arrow_direction == GraphArrowDirection::Reverse;
         // Leave the small 3px gap at whichever end carries the arrowhead so
         // both directions look identical (and the curve ends at the arrow).
-        let (start_gap, tip_gap) = if reverse { (3.0, 0.0) } else { (0.0, 3.0) };
+        let (start_gap, tip_gap): (f32, f32) = if reverse { (3.0, 0.0) } else { (0.0, 3.0) };
         let (path, start, tip, forward) = match mode {
-            GraphMode::Horizontal => {
-                let start_x = source_x + NODE_WIDTH + start_gap;
-                let start_y = source_y + NODE_HEIGHT / 2.0;
-                let tip_x = target_x - tip_gap;
-                let tip_y = target_y + NODE_HEIGHT / 2.0;
-                let control = ((tip_x - start_x) * 0.5).max(36.0);
-                let path = format!(
-                    "M {start_x:.1} {start_y:.1} C {:.1} {start_y:.1}, {:.1} {tip_y:.1}, {tip_x:.1} {tip_y:.1}",
-                    start_x + control,
-                    tip_x - control
-                );
-                (path, (start_x, start_y), (tip_x, tip_y), (1.0, 0.0))
-            }
-            GraphMode::Vertical | GraphMode::Tree => {
-                let start_x = source_x + NODE_WIDTH / 2.0;
-                let start_y = source_y + NODE_HEIGHT + start_gap;
-                let tip_y = target_y - tip_gap;
-                let tip_x = target_x + NODE_WIDTH / 2.0;
-                let control = ((tip_y - start_y) * 0.5).max(28.0);
-                let path = format!(
-                    "M {start_x:.1} {start_y:.1} C {start_x:.1} {:.1}, {tip_x:.1} {:.1}, {tip_x:.1} {tip_y:.1}",
-                    start_y + control,
-                    tip_y - control
-                );
-                (path, (start_x, start_y), (tip_x, tip_y), (0.0, 1.0))
-            }
             GraphMode::Star => {
                 // Straight edge between node borders, arrow at one end.
                 let sx = source_x + NODE_WIDTH / 2.0;
@@ -884,6 +967,18 @@ pub fn GraphView(
                     start.0, start.1, tip.0, tip.1
                 );
                 (path, start, tip, (ux, uy))
+            }
+            GraphMode::Horizontal | GraphMode::Vertical | GraphMode::Tree => {
+                let (source_side, target_side) =
+                    dynamic_edge_sides((source_x, source_y), (target_x, target_y), mode);
+                curved_edge(
+                    (source_x, source_y),
+                    (target_x, target_y),
+                    source_side,
+                    target_side,
+                    start_gap,
+                    tip_gap,
+                )
             }
         };
 
@@ -1083,7 +1178,7 @@ pub fn GraphView(
                 ((point.1 - rect.top() + element.scroll_top() as f64) / zoom_value as f64) as f32
                     + origin_y,
             );
-            drag.canvas = canvas;
+            let mut target_rect: Option<(f32, f32)> = None;
             for node in hit_nodes.iter().rev() {
                 if canvas.0 >= node.x
                     && canvas.0 <= node.x + NODE_WIDTH
@@ -1095,9 +1190,35 @@ pub fn GraphView(
                     // is a no-op, not a removal.
                     if node.id != drag.anchor_id && Some(node.id) != drag.previous_partner_id {
                         drag.target = Some(node.id);
+                        target_rect = Some((node.x, node.y));
                     }
                     break;
                 }
+            }
+            let anchor_rect = hit_nodes
+                .iter()
+                .find(|node| node.id == drag.anchor_id)
+                .map(|node| (node.x, node.y));
+            if let Some(anchor) = anchor_rect {
+                if let Some(target) = target_rect {
+                    let (source_side, target_side) = dynamic_edge_sides(anchor, target, mode);
+                    let (ox, oy) = source_side.anchor(anchor.0, anchor.1);
+                    let (onx, ony) = source_side.normal();
+                    drag.origin_side = source_side;
+                    drag.origin = (ox + onx * 3.0, oy + ony * 3.0);
+                    let (tx, ty) = target_side.anchor(target.0, target.1);
+                    let (tnx, tny) = target_side.normal();
+                    drag.canvas = (tx + tnx * 3.0, ty + tny * 3.0);
+                } else {
+                    let side = side_toward_point(anchor, canvas);
+                    let (ox, oy) = side.anchor(anchor.0, anchor.1);
+                    let (nx, ny) = side.normal();
+                    drag.origin_side = side;
+                    drag.origin = (ox + nx * 3.0, oy + ny * 3.0);
+                    drag.canvas = canvas;
+                }
+            } else {
+                drag.canvas = canvas;
             }
         }
         link_drag.set(Some(drag));
@@ -2014,6 +2135,7 @@ pub fn GraphView(
                                         start: (point.x, point.y),
                                         moved: false,
                                         origin,
+                                        origin_side: AnchorSide::Right,
                                         canvas: origin,
                                         target: None,
                                         over_node: false,
@@ -2039,19 +2161,26 @@ pub fn GraphView(
                         {
                             let (sx, sy) = drag.origin;
                             let (tx, ty) = drag.canvas;
-                            let control_x = (tx - sx) * 0.5;
-                            let control_y = (ty - sy) * 0.5;
-                            let preview_path = if matches!(mode, GraphMode::Vertical | GraphMode::Tree) {
-                                format!(
-                                    "M {sx:.1} {sy:.1} C {sx:.1} {:.1}, {tx:.1} {:.1}, {tx:.1} {ty:.1}",
-                                    sy + control_y,
-                                    ty - control_y
-                                )
+                            let preview_path = if mode == GraphMode::Star {
+                                format!("M {sx:.1} {sy:.1} L {tx:.1} {ty:.1}")
                             } else {
+                                let (nx, ny) = drag.origin_side.normal();
+                                let horizontal = matches!(
+                                    drag.origin_side,
+                                    AnchorSide::Left | AnchorSide::Right
+                                );
+                                let span = if horizontal {
+                                    (tx - sx).abs()
+                                } else {
+                                    (ty - sy).abs()
+                                };
+                                let min_control = if horizontal { 36.0 } else { 28.0 };
+                                let control = (span * 0.5).max(min_control);
+                                let c1 = (sx + nx * control, sy + ny * control);
+                                let c2 = (tx - nx * control, ty - ny * control);
                                 format!(
-                                    "M {sx:.1} {sy:.1} C {:.1} {sy:.1}, {:.1} {ty:.1}, {tx:.1} {ty:.1}",
-                                    sx + control_x,
-                                    tx - control_x
+                                    "M {sx:.1} {sy:.1} C {:.1} {:.1}, {:.1} {:.1}, {tx:.1} {ty:.1}",
+                                    c1.0, c1.1, c2.0, c2.1
                                 )
                             };
                             rsx! {
@@ -2309,6 +2438,7 @@ pub fn GraphView(
                                                 start: (point.x, point.y),
                                                 moved: false,
                                                 origin: handle_origin,
+                                                origin_side: AnchorSide::Right,
                                                 canvas: handle_origin,
                                                 target: None,
                                                 over_node: false,
