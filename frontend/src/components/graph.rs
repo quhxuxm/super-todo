@@ -1949,11 +1949,6 @@ pub fn GraphView(
                     event.prevent_default();
                     drag_moved.set(false);
                     tap_target.set(None);
-                    if drag_state().is_none() && link_drag().is_none() {
-                        selected.set(None);
-                        selected_edge.set(None);
-                        focused.set(None);
-                    }
                     let start = event.client_coordinates();
                     panning.set(false);
                     pointer_active.set(true);
@@ -2061,8 +2056,14 @@ pub fn GraphView(
                         return;
                     }
                     pointer_active.set(false);
+                    let was_panning = panning();
                     panning.set(false);
                     drag_origin.set(None);
+                    if !was_panning {
+                        selected.set(None);
+                        selected_edge.set(None);
+                        focused.set(None);
+                    }
                 },
                 onpointercancel: move |_| {
                     if link_drag().is_some() {
@@ -2273,6 +2274,7 @@ pub fn GraphView(
                                         event.prevent_default();
                                         drag_moved.set(false);
                                         tap_target.set(None);
+                                        focused.set(Some(node_id));
                                         selected_edge.set(None);
                                         let point = event.client_coordinates();
                                         if let Some(element) = mounted().and_then(|data| data.try_as_web_event()) {
@@ -2382,6 +2384,7 @@ pub fn GraphView(
                                         event.prevent_default();
                                         drag_moved.set(false);
                                         tap_target.set(None);
+                                        focused.set(Some(node_id));
                                         selected_edge.set(None);
                                         let point = event.client_coordinates();
                                         if let Some(element) = mounted().and_then(|data| data.try_as_web_event()) {
