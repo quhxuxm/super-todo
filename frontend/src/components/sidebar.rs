@@ -1,6 +1,9 @@
 use dioxus::prelude::*;
 use dioxus::web::WebEventExt;
-use super_todo_core::{view_counts, GithubSyncConfigView, Todo, TodoList, View};
+use gloo_timers::future::TimeoutFuture;
+use super_todo_core::{
+    list_open_count, view_counts, GithubSyncConfigView, Todo, TodoList, View,
+};
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::JsCast;
 
@@ -53,6 +56,13 @@ pub fn save_pinned_projects(ids: &[i64]) {
 const DEFAULT_WIDTH: i32 = 320;
 const MIN_WIDTH: i32 = 240;
 const MAX_WIDTH: i32 = 440;
+
+fn project_list_overflows() -> bool {
+    web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.query_selector(".project-list").ok().flatten())
+        .is_some_and(|element| element.scroll_width() > element.client_width() + 1)
+}
 
 #[component]
 fn SidebarResizeHandle(mut width: Signal<i32>) -> Element {
@@ -189,6 +199,37 @@ pub fn Sidebar(
         .collect();
     let lists_for_reorder = lists.clone();
     let pinned_for_reorder = pinned_ids.clone();
+    let mut projects_overflow = use_signal(|| false);
+    let mut projects_menu_open = use_signal(|| false);
+    let overflow_key = pinned_lists
+        .iter()
+        .map(|list| format!("{}:{}", list.id, list.name))
+        .collect::<String>();
+    // The project strip is a single horizontal row on phones. Detect when its
+    // pinned projects no longer fit so the "all projects" button can appear.
+    use_effect(use_reactive!(|(overflow_key, is_collapsed)| {
+        let _ = (&overflow_key, is_collapsed);
+        spawn(async move {
+            TimeoutFuture::new(32).await;
+            let overflow = project_list_overflows();
+            projects_overflow.set(overflow);
+            if !overflow {
+                projects_menu_open.set(false);
+            }
+        });
+    }));
+    // Keep the selected view visible inside the smart-view strip when it is
+    // wider than the screen.
+    let nav_active = active_view.clone();
+    use_effect(use_reactive!(|(nav_active, is_collapsed)| {
+        let _ = (&nav_active, is_collapsed);
+        spawn(async move {
+            let _ = document::eval(
+                "requestAnimationFrame(() => { const item = document.querySelector('.sidebar-scroll > .sidebar-section .nav-item.active'); const box = item && item.closest('.sidebar-section'); if (!box || box.scrollWidth <= box.clientWidth + 1) return; const r = item.getBoundingClientRect(), b = box.getBoundingClientRect(), pad = 8; if (r.left < b.left + pad) box.scrollLeft -= b.left + pad - r.left; else if (r.right > b.right - pad) box.scrollLeft += r.right - b.right + pad; });",
+            )
+            .await;
+        });
+    }));
     // Keep the selected project visible inside its own scroll area, both when
     // it is picked elsewhere (progress, graph) and after the list re-renders.
     use_effect(use_reactive!(|(progress_project, is_collapsed)| {
@@ -284,6 +325,11 @@ pub fn Sidebar(
         (false, true) => "sidebar menu-open",
         (false, false) => "sidebar",
     };
+    let scroll_class = if projects_menu_open() && projects_overflow() {
+        "sidebar-scroll projects-menu-open"
+    } else {
+        "sidebar-scroll"
+    };
     rsx! {
         aside { class: "{sidebar_class}", style: "--sidebar-width: {width}px;",
             div { class: "sidebar-glow" }
@@ -325,7 +371,7 @@ pub fn Sidebar(
                 }
             }
 
-            div { class: "sidebar-scroll",
+            div { class: "{scroll_class}",
                 nav { class: "sidebar-section", aria_label: tr("智能视图", "Smart views"),
                     div { class: "section-caption", {tr("智能视图", "Smart views")} }
                     for item in nav {
@@ -353,6 +399,13 @@ pub fn Sidebar(
                 }
 
                 div { class: "sidebar-section lists-section", id: "sidebar-projects", tabindex: "-1",
+                    onresize: move |_| {
+                        let overflow = project_list_overflows();
+                        projects_overflow.set(overflow);
+                        if !overflow {
+                            projects_menu_open.set(false);
+                        }
+                    },
                     div { class: "section-heading",
                         span { class: "section-title",
                             span { class: "section-caption", {tr("我的项目", "My projects")} }
@@ -371,7 +424,7 @@ pub fn Sidebar(
                     }
 
                     ProjectList {
-                        lists: pinned_lists,
+                        lists: pinned_lists.clone(),
                         todos: todos.clone(),
                         active_id: progress_project,
                         show_task_shortcut: in_graph,
@@ -401,6 +454,67 @@ pub fn Sidebar(
                                 .collect();
                             on_reorder_lists.call(full_order);
                         },
+                    }
+                    if projects_overflow() {
+                        {
+                            let menu_open = projects_menu_open();
+                            rsx! {
+                                button {
+                                    class: if menu_open { "project-overflow-btn open" } else { "project-overflow-btn" },
+                                    r#type: "button",
+                                    title: tr("展开全部项目", "Show all projects"),
+                                    aria_label: tr("展开全部项目", "Show all projects"),
+                                    aria_haspopup: "menu",
+                                    aria_expanded: if menu_open { "true" } else { "false" },
+                                    onclick: move |_| projects_menu_open.set(!projects_menu_open()),
+                                    Icon { name: "chevron-down", size: 16 }
+                                }
+                            }
+                        }
+                    }
+                    if projects_menu_open() && projects_overflow() {
+                        div { class: "config-backdrop", onclick: move |_| projects_menu_open.set(false) }
+                        div {
+                            class: "project-overflow-menu",
+                            role: "menu",
+                            aria_label: tr("全部项目", "All projects"),
+                            for list in pinned_lists.iter() {
+                                {
+                                    let id = list.id;
+                                    let name = list.name.clone();
+                                    let color = list.color.clone();
+                                    let is_active = progress_project == Some(id);
+                                    let open_count = list_open_count(&todos, id);
+                                    let item_class = if is_active {
+                                        "project-overflow-item active"
+                                    } else {
+                                        "project-overflow-item"
+                                    };
+                                    rsx! {
+                                        button {
+                                            key: "project-overflow-{id}",
+                                            class: "{item_class}",
+                                            r#type: "button",
+                                            role: "menuitem",
+                                            title: "{name}",
+                                            onclick: move |_| {
+                                                projects_menu_open.set(false);
+                                                if in_graph {
+                                                    on_select_graph_project.call(id);
+                                                } else {
+                                                    on_select.call(View::List(id));
+                                                }
+                                            },
+                                            span { class: "list-dot", style: "background: {color};" }
+                                            span { class: "project-overflow-name", "{name}" }
+                                            if open_count > 0 {
+                                                span { class: "project-overflow-count", "{open_count}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -597,6 +597,12 @@ pub fn ProjectList(
                                         return;
                                     }
                                     if let Some(web_event) = event.data().try_as_web_event() {
+                                        // On phones the project strip is one horizontal
+                                        // row: leave touch drags to native scrolling
+                                        // instead of starting a reorder gesture.
+                                        if web_event.pointer_type() == "touch" {
+                                            return;
+                                        }
                                         if let Some(target) = web_event
                                             .target()
                                             .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
