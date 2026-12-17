@@ -4188,7 +4188,8 @@ button:focus-visible {
     transition: opacity 0.15s ease;
 }
 
-.graph-edges-links g:hover .graph-edge-grip {
+.graph-edges-links g:hover .graph-edge-grip,
+.graph-edges-links g.is-selected .graph-edge-grip {
     opacity: 1;
 }
 
@@ -4335,6 +4336,17 @@ button:focus-visible {
     opacity: 1;
 }
 
+.graph-edge.selected {
+    stroke-width: 3.6;
+    opacity: 1;
+    filter: drop-shadow(0 0 3px rgba(232, 102, 61, 0.5));
+}
+
+.graph-arrow.selected {
+    opacity: 1;
+    filter: drop-shadow(0 0 3px rgba(232, 102, 61, 0.45));
+}
+
 /* Cross-project links point at a project node instead of a task. */
 .graph-edge.edge-project {
     stroke: #7b6bd6;
@@ -4476,8 +4488,7 @@ button:focus-visible {
     color: #fff;
 }
 
-.graph-node.selected,
-.graph-node.hovered {
+.graph-node.selected {
     z-index: 3;
     border-color: var(--coral);
     box-shadow: 0 0 0 4px rgba(232, 102, 61, 0.15), 0 14px 28px rgba(57, 45, 32, 0.14);
@@ -8116,7 +8127,7 @@ button:focus-visible {
     box-shadow: 0 0 0 3px var(--graph-critical-soft), var(--t-shadow);
 }
 
-:root[data-theme]:not([data-theme="paper"]) .graph-node:is(.selected, .hovered) {
+:root[data-theme]:not([data-theme="paper"]) .graph-node.selected {
     border-color: var(--t-accent);
     box-shadow: 0 0 0 3px var(--t-accent-ring), var(--t-shadow);
 }

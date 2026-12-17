@@ -357,8 +357,8 @@ struct GraphEdgeView {
 /// (prerequisites on the left, dependents on the right), joined by arrows from
 /// prerequisite to dependent. Only edges that stay inside the project are drawn;
 /// cross-project prerequisites are still counted in states and surfaced in the
-/// inspector. Hovering a node highlights its whole upstream/downstream chain;
-/// Double-clicking, tapping, or activating a node with the keyboard opens its inspector.
+/// inspector. Clicking a node focuses its whole upstream/downstream chain;
+/// Double-clicking, double-tapping, or activating a node with the keyboard opens its inspector.
 #[component]
 pub fn GraphView(
     todos: Vec<Todo>,
@@ -377,7 +377,8 @@ pub fn GraphView(
     on_export_image: EventHandler<Result<Option<String>, String>>,
 ) -> Element {
     let mut selected = use_signal(|| None::<i64>);
-    let mut hovered = use_signal(|| None::<i64>);
+    let mut selected_edge = use_signal(|| None::<String>);
+    let mut focused = use_signal(|| None::<i64>);
     let mut mounted = use_signal(|| None::<Rc<MountedData>>);
     let mut viewport = use_signal(|| (0.0f32, 0.0f32));
     let mut drag_origin = use_signal(|| None::<(f64, f64, f64, f64)>);
@@ -422,7 +423,8 @@ pub fn GraphView(
         zoom_frame.set(false);
         critical_mode.set(false);
         selected.set(None);
-        hovered.set(None);
+        selected_edge.set(None);
+        focused.set(None);
         drag_state.set(None);
         drag_moved.set(false);
         link_drag.set(None);
@@ -569,8 +571,9 @@ pub fn GraphView(
 
     let focusable = |id: &i64| visible_ids.contains(id) || project_node_ids.contains(id);
     let selected_id = selected().filter(focusable);
-    let hovered_id = hovered().filter(focusable);
-    let focus_id = hovered_id
+    let selected_edge_key = selected_edge();
+    let focused_id = focused().filter(focusable);
+    let focus_id = focused_id
         .or(selected_id)
         .filter(|id| involved.contains(id) || project_node_ids.contains(id));
     let related: BTreeSet<i64> = match focus_id {
@@ -841,11 +844,8 @@ pub fn GraphView(
             .map(|list| (list.name.clone(), list.color.clone()))
             .unwrap_or_else(|| (tr("未分组", "Ungrouped").to_string(), "#a79e91".to_string()));
         let mut class = String::from("graph-node graph-project");
-        if selected_id == Some(node_id) {
+        if selected_id == Some(node_id) || focused_id == Some(node_id) {
             class.push_str(" selected");
-        }
-        if hovered_id == Some(node_id) {
-            class.push_str(" hovered");
         }
         let dimmed = focus_id.is_some() && !related.contains(&node_id);
         if dimmed {
@@ -1019,15 +1019,20 @@ pub fn GraphView(
         };
         let project_class = if edge.project { " edge-project" } else { "" };
         let risk_class = if edge.risk { " is-risk" } else { "" };
+        let selected_class = if selected_edge_key.as_deref() == Some(edge.key.as_str()) {
+            " selected"
+        } else {
+            ""
+        };
         edges.push(GraphEdgeView {
             key: edge.key.clone(),
             path,
             arrow_path,
             class: format!(
-                "graph-edge {base_class} {relation_class}{critical_class}{project_class}{risk_class}"
+                "graph-edge {base_class} {relation_class}{critical_class}{project_class}{risk_class}{selected_class}"
             ),
             arrow_class: format!(
-                "graph-arrow {base_class} {relation_class}{critical_class}{project_class}{risk_class}"
+                "graph-arrow {base_class} {relation_class}{critical_class}{project_class}{risk_class}{selected_class}"
             ),
             related: edge_is_related,
             done: edge.done,
@@ -1081,11 +1086,8 @@ pub fn GraphView(
                 class.push_str(" critical-dimmed");
             }
         }
-        if selected_id == Some(todo.id) {
+        if selected_id == Some(todo.id) || focused_id == Some(todo.id) {
             class.push_str(" selected");
-        }
-        if hovered_id == Some(todo.id) {
-            class.push_str(" hovered");
         }
         if link_drag().and_then(|drag| drag.target) == Some(todo.id) {
             class.push_str(" link-target");
@@ -1349,7 +1351,10 @@ pub fn GraphView(
                 div { class: "modal-overlay graph-inspector-overlay", role: "presentation",
                     div {
                         class: "modal-backdrop",
-                        onclick: move |_| selected.set(None),
+                        onclick: move |_| {
+                            focused.set(None);
+                            selected.set(None);
+                        },
                     }
                     div {
                         class: "modal-card graph-inspector",
@@ -1393,6 +1398,7 @@ pub fn GraphView(
                             button {
                                 class: "btn-secondary btn-small",
                                 onclick: move |_| {
+                                    focused.set(None);
                                     selected.set(None);
                                     on_edit.call(edit_todo.clone());
                                 },
@@ -1403,7 +1409,10 @@ pub fn GraphView(
                                 class: "icon-btn graph-inspector-close",
                                 title: tr("关闭", "Close"),
                                 aria_label: tr("关闭任务详情", "Close task details"),
-                                onclick: move |_| selected.set(None),
+                                onclick: move |_| {
+                                    focused.set(None);
+                                    selected.set(None);
+                                },
                                 Icon { name: "close", size: 17 }
                             }
                         }
@@ -1444,7 +1453,11 @@ pub fn GraphView(
                                                 key: "pre-{pre_id}",
                                                 class: if pre_done { "relation-chip done" } else { "relation-chip blocked" },
                                                 title: "{pre.title}",
-                                                onclick: move |_| selected.set(Some(pre_id)),
+                                                onclick: move |_| {
+                                                    selected_edge.set(None);
+                                                    focused.set(Some(pre_id));
+                                                    selected.set(Some(pre_id));
+                                                },
                                                 if pre_done {
                                                     Icon { name: "check", size: 11 }
                                                 } else {
@@ -1494,7 +1507,11 @@ pub fn GraphView(
                                                 key: "dep-{dep_id}",
                                                 class: if dep_done { "relation-chip done" } else { "relation-chip" },
                                                 title: "{dep.title}",
-                                                onclick: move |_| selected.set(Some(dep_id)),
+                                                onclick: move |_| {
+                                                    selected_edge.set(None);
+                                                    focused.set(Some(dep_id));
+                                                    selected.set(Some(dep_id));
+                                                },
                                                 if dep_done {
                                                     Icon { name: "check", size: 11 }
                                                 } else {
@@ -1932,7 +1949,11 @@ pub fn GraphView(
                     event.prevent_default();
                     drag_moved.set(false);
                     tap_target.set(None);
-                    selected.set(None);
+                    if drag_state().is_none() && link_drag().is_none() {
+                        selected.set(None);
+                        selected_edge.set(None);
+                        focused.set(None);
+                    }
                     let start = event.client_coordinates();
                     panning.set(false);
                     pointer_active.set(true);
@@ -1985,7 +2006,13 @@ pub fn GraphView(
                 },
                 onpointerup: move |event| {
                     if let Some(drag) = link_drag() {
+                        let was_drag = drag.moved;
                         link_drag.set(None);
+                        if !was_drag {
+                            focused.set(None);
+                            return;
+                        }
+                        selected_edge.set(None);
                         let reverse = arrow_direction == GraphArrowDirection::Reverse;
                         let removed = drag.previous_partner_id.map(|partner| {
                             if reverse {
@@ -2120,6 +2147,9 @@ pub fn GraphView(
                                 let tip = edge.tip;
                                 let path = edge.path.clone();
                                 let edge_key = edge.key.clone();
+                                let select_key = edge_key.clone();
+                                let selected_hit =
+                                    selected_edge_key.as_deref() == Some(edge.key.as_str());
                                 let move_update = update_link_drag.clone();
                                 let mut start_link = move |event: Event<dioxus::html::events::PointerData>| {
                                     event.stop_propagation();
@@ -2127,6 +2157,8 @@ pub fn GraphView(
                                         return;
                                     }
                                     event.prevent_default();
+                                    selected.set(None);
+                                    selected_edge.set(Some(select_key.clone()));
                                     let point = event.client_coordinates();
                                     link_drag.set(Some(LinkDrag {
                                         anchor_id,
@@ -2143,7 +2175,10 @@ pub fn GraphView(
                                     move_update.borrow_mut()((point.x, point.y));
                                 };
                                 rsx! {
-                                    g { key: "hit-{edge_key}", onpointerdown: move |event| start_link(event),
+                                    g {
+                                        key: "hit-{edge_key}",
+                                        class: if selected_hit { "is-selected" } else { "" },
+                                        onpointerdown: move |event| start_link(event),
                                         path { class: "graph-edge-hit", d: "{path}" }
                                         circle {
                                             class: "graph-edge-grip",
@@ -2157,7 +2192,7 @@ pub fn GraphView(
                         }
                     }
 
-                    if let Some(drag) = link_drag() {
+                    if let Some(drag) = link_drag().filter(|drag| drag.moved) {
                         {
                             let (sx, sy) = drag.origin;
                             let (tx, ty) = drag.canvas;
@@ -2238,6 +2273,7 @@ pub fn GraphView(
                                         event.prevent_default();
                                         drag_moved.set(false);
                                         tap_target.set(None);
+                                        selected_edge.set(None);
                                         let point = event.client_coordinates();
                                         if let Some(element) = mounted().and_then(|data| data.try_as_web_event()) {
                                             drag_state.set(Some(NodeDrag {
@@ -2253,8 +2289,6 @@ pub fn GraphView(
                                         drag_pointer.set((point.x, point.y));
                                         start_autoscroll();
                                     },
-                                    onmouseenter: move |_| hovered.set(Some(node_id)),
-                                    onmouseleave: move |_| hovered.set(None),
                                     onclick: move |event| {
                                         event.stop_propagation();
                                         if drag_moved() {
@@ -2271,7 +2305,9 @@ pub fn GraphView(
                                         } else {
                                             tap_target.set(Some(node_id));
                                             tap_at.set(now);
-                                            selected.set(Some(node_id));
+                                            focused.set(Some(node_id));
+                                            selected_edge.set(None);
+                                            selected.set(None);
                                         }
                                     },
                                     ondoubleclick: move |event| {
@@ -2346,6 +2382,7 @@ pub fn GraphView(
                                         event.prevent_default();
                                         drag_moved.set(false);
                                         tap_target.set(None);
+                                        selected_edge.set(None);
                                         let point = event.client_coordinates();
                                         if let Some(element) = mounted().and_then(|data| data.try_as_web_event()) {
                                             drag_state.set(Some(NodeDrag {
@@ -2361,21 +2398,35 @@ pub fn GraphView(
                                         drag_pointer.set((point.x, point.y));
                                         start_autoscroll();
                                     },
-                                    onmouseenter: move |_| hovered.set(Some(node_id)),
-                                    onmouseleave: move |_| hovered.set(None),
                                     onclick: move |event| {
                                         event.stop_propagation();
+                                        if drag_moved() {
+                                            return;
+                                        }
                                         // Keyboard and assistive technology activate buttons
                                         // with a click that has no pointer click count.
                                         let from_keyboard = event.data().try_as_web_event().is_some_and(|event| event.detail() == 0);
-                                        if from_keyboard || tap_target() == Some(node_id) {
+                                        let now = js_sys::Date::now();
+                                        let second_tap = tap_target() == Some(node_id) && now - tap_at() < 450.0;
+                                        if from_keyboard || second_tap {
                                             tap_target.set(None);
+                                            focused.set(Some(node_id));
+                                            selected_edge.set(None);
                                             selected.set(Some(node_id));
+                                        } else {
+                                            tap_target.set(Some(node_id));
+                                            tap_at.set(now);
+                                            focused.set(Some(node_id));
+                                            selected_edge.set(None);
+                                            selected.set(None);
                                         }
                                     },
                                     ondoubleclick: move |event| {
                                         event.stop_propagation();
                                         if !drag_moved() {
+                                            tap_target.set(None);
+                                            focused.set(Some(node_id));
+                                            selected_edge.set(None);
                                             selected.set(Some(node_id));
                                         }
                                     },
@@ -2430,6 +2481,7 @@ pub fn GraphView(
                                                 return;
                                             }
                                             event.prevent_default();
+                                            selected_edge.set(None);
                                             let point = event.client_coordinates();
                                             link_drag.set(Some(LinkDrag {
                                                 anchor_id: node_id,
