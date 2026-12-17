@@ -3,12 +3,14 @@ use std::collections::HashMap;
 
 use super_todo_core::{
     clean_color, clean_list_name, clean_todo_fields, direct_dependents, would_create_cycle,
-    AppSnapshot, CreateTodoInput, Priority, RestoreTodoInput, Todo, TodoDependency, TodoList,
-    UpdateTodoInput, LIST_NAME_MAX_CHARS, NOTES_MAX_CHARS, TITLE_MAX_CHARS,
+    AppSnapshot, CreateTodoInput, GraphArrowDirection, Priority, RestoreTodoInput, Todo,
+    TodoCompletionState, TodoDependency, TodoList, UpdateTodoInput, LIST_NAME_MAX_CHARS,
+    NOTES_MAX_CHARS, TITLE_MAX_CHARS,
 };
 
 use crate::api;
 use crate::components::date_field::DateField;
+use crate::components::graph::DependencyChange;
 use crate::components::icons::Icon;
 use crate::components::project_menu::{ProjectField, ProjectFilter};
 use crate::i18n::{priority_label, tf, tr};
@@ -43,19 +45,38 @@ pub enum ToastTone {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum UndoAction {
+    /// Restores a deleted task together with its removed dependency edges.
+    RestoreTodo(RestoreTodoInput),
+    /// Applies the inverse dependency change after dragging a connection.
+    Dependency(DependencyChange),
+    /// Restores task fields and prerequisites before an edit.
+    EditTodo(UpdateTodoInput),
+    /// Restores completion flags captured before a toggle.
+    ToggleCompletion(Vec<TodoCompletionState>),
+    /// Restores the arrow direction before it was reversed.
+    ArrowDirection(GraphArrowDirection),
+    /// Restores manually dragged node positions and optionally the layout mode.
+    GraphState {
+        project_id: i64,
+        positions: HashMap<i64, (f32, f32)>,
+        layout_mode: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Toast {
     pub id: u64,
     pub message: String,
     pub tone: ToastTone,
-    /// Restores the deleted task together with its removed dependency edges.
-    pub undo: Option<RestoreTodoInput>,
+    pub undo: Option<UndoAction>,
 }
 
 #[component]
 pub fn ToastView(
     toast: Toast,
     on_dismiss: EventHandler<()>,
-    on_undo: EventHandler<RestoreTodoInput>,
+    on_undo: EventHandler<UndoAction>,
 ) -> Element {
     let tone_class = match toast.tone {
         ToastTone::Success => "toast toast-success",

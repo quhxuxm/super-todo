@@ -223,6 +223,24 @@ pub struct RestoreTodoInput {
     pub dependent_ids: Vec<i64>,
 }
 
+/// Completion snapshot used to undo a completion toggle. Reopening a task
+/// cascades to its completed dependents, so undo restores every affected task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoCompletionState {
+    pub id: i64,
+    pub completed: bool,
+    #[serde(default)]
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreCompletionInput {
+    #[serde(default)]
+    pub states: Vec<TodoCompletionState>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateListInput {

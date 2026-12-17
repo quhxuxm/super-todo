@@ -766,6 +766,27 @@
           schedulePreviewNotifications(db);
           return { ...snapshot(db), reopenedDependents };
         }
+        case "restore_todo_completion": {
+          const states = (args.input && args.input.states) || [];
+          const target = new Map(db.todos.map((item) => [item.id, item.completed]));
+          for (const state of states) {
+            if (target.has(state.id)) target.set(state.id, !!state.completed);
+          }
+          for (const edge of db.dependencies) {
+            if (target.get(edge.todoId) === true && target.get(edge.dependsOnId) === false) {
+              const name = (db.todos.find((item) => item.id === edge.todoId) || {}).title || "";
+              throw `已完成的任务不能依赖未完成的任务：${name}`;
+            }
+          }
+          for (const state of states) {
+            const todo = db.todos.find((item) => item.id === state.id);
+            if (!todo) continue;
+            todo.completed = !!state.completed;
+            todo.completedAt = todo.completed ? (state.completedAt || ts) : null;
+            todo.updatedAt = ts;
+          }
+          break;
+        }
         case "delete_todo":
           db.todos = db.todos.filter((item) => item.id !== args.id);
           db.dependencies = db.dependencies.filter(

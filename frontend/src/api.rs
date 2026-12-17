@@ -5,7 +5,8 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use super_todo_core::{
     AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncResult,
-    GithubSyncSettingsInput, RestoreTodoInput, ToggleTodoResult, UpdateListInput, UpdateTodoInput,
+    GithubSyncSettingsInput, RestoreCompletionInput, RestoreTodoInput, ToggleTodoResult,
+    UpdateListInput, UpdateTodoInput,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -94,6 +95,10 @@ pub async fn delete_todo(id: i64) -> Result<AppSnapshot, String> {
 
 pub async fn restore_todo(input: RestoreTodoInput) -> Result<AppSnapshot, String> {
     call("restore_todo", json!({ "input": input })).await
+}
+
+pub async fn restore_todo_completion(input: RestoreCompletionInput) -> Result<AppSnapshot, String> {
+    call("restore_todo_completion", json!({ "input": input })).await
 }
 
 pub async fn clear_completed() -> Result<AppSnapshot, String> {

@@ -4791,6 +4791,12 @@ button:focus-visible {
     width: 25px;
 }
 
+.graph-undo {
+    width: auto;
+    padding: 0 7px;
+    white-space: nowrap;
+}
+
 .graph-control:hover:not(:disabled),
 .graph-zoom-value:hover,
 .graph-arrow-toggle:hover:not(:disabled),

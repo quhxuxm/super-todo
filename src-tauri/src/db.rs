@@ -6,8 +6,8 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use super_todo_core::{
     clean_color, clean_list_name, clean_todo_fields, normalize_datetime, sort_todos, t, t_args,
     validate_dependency_ids, would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput,
-    GraphArrowDirection, Priority, RestoreTodoInput, Todo, TodoDependency, TodoList,
-    ToggleTodoResult, UpdateListInput, UpdateTodoInput, INBOX_LIST_ID,
+    GraphArrowDirection, Priority, RestoreCompletionInput, RestoreTodoInput, Todo, TodoDependency,
+    TodoList, ToggleTodoResult, UpdateListInput, UpdateTodoInput, INBOX_LIST_ID,
 };
 
 const DEFAULT_LISTS: [(i64, &str, &str, i64); 3] = [
@@ -599,6 +599,78 @@ impl Database {
         })
     }
 
+    /// Restores completion flags captured before a toggle, used by the undo
+    /// action. Reopening cascades to dependents, so every affected task is
+    /// restored together while preserving dependency invariants.
+    pub fn restore_todo_completion(
+        &mut self,
+        input: RestoreCompletionInput,
+    ) -> Result<AppSnapshot, String> {
+        if input.states.is_empty() {
+            return self.snapshot();
+        }
+        let mut target = self.load_completion_map()?;
+        for state in &input.states {
+            if target.contains_key(&state.id) {
+                target.insert(state.id, state.completed);
+            }
+        }
+        let dependencies = self.load_dependencies()?;
+        let invalid_ids: Vec<i64> = dependencies
+            .iter()
+            .filter(|edge| {
+                target.get(&edge.todo_id) == Some(&true)
+                    && target.get(&edge.depends_on_id) == Some(&false)
+            })
+            .map(|edge| edge.todo_id)
+            .collect();
+        let mut unfinished_titles = Vec::new();
+        for id in invalid_ids {
+            let row: Option<(String, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT title, completed FROM todos WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if let Some((title, _)) = row {
+                unfinished_titles.push(title);
+            }
+        }
+        if !unfinished_titles.is_empty() {
+            unfinished_titles.sort();
+            unfinished_titles.dedup();
+            return Err(t_args(
+                "db.completed_dep.unfinished",
+                &[unfinished_titles.join(t("list.separator"))],
+            ));
+        }
+
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let mut changed = false;
+        for state in input.states {
+            let completed_at = if state.completed {
+                Some(state.completed_at.unwrap_or(now))
+            } else {
+                None
+            };
+            let updated = tx
+                .execute(
+                    "UPDATE todos
+                     SET completed = ?1, completed_at = ?2, updated_at = ?3
+                     WHERE id = ?4",
+                    params![i64::from(state.completed), completed_at, now, state.id],
+                )
+                .map_err(db_error)?;
+            changed |= updated > 0;
+        }
+        Self::commit_change(tx, changed)?;
+        self.snapshot()
+    }
+
     pub fn delete_todo(&mut self, id: i64) -> Result<AppSnapshot, String> {
         let tx = self.conn.transaction().map_err(db_error)?;
         let changed = tx
@@ -887,9 +959,11 @@ impl Database {
 
     fn setting(&self, key: &str) -> Result<Option<String>, String> {
         self.conn
-            .query_row("SELECT value FROM app_settings WHERE key = ?1", [key], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
             .optional()
             .map_err(db_error)
     }
@@ -1051,6 +1125,7 @@ fn db_error(error: rusqlite::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super_todo_core::TodoCompletionState;
 
     fn create_input(title: &str) -> CreateTodoInput {
         CreateTodoInput {
@@ -1820,6 +1895,80 @@ mod tests {
             assert_eq!(current, previous);
         }
         assert!(db.toggle_todo(top).unwrap_err().contains("完成测试"));
+    }
+
+    #[test]
+    fn undo_restores_exact_completion_states() {
+        let mut db = Database::open_in_memory().unwrap();
+        let base = create_task(&mut db, "修复登录");
+        let middle = create_task(&mut db, "完成测试");
+        let top = create_task(&mut db, "发布版本");
+        set_dependencies(&mut db, middle, vec![base]).unwrap();
+        set_dependencies(&mut db, top, vec![middle]).unwrap();
+        for id in [base, middle, top] {
+            db.toggle_todo(id).unwrap();
+        }
+        let before = db.snapshot().unwrap();
+        let reopened = db.toggle_todo(base).unwrap();
+        assert_eq!(reopened.reopened_dependents, 2);
+        assert!(
+            !reopened
+                .snapshot
+                .todos
+                .iter()
+                .find(|t| t.id == base)
+                .unwrap()
+                .completed
+        );
+
+        let states: Vec<TodoCompletionState> = before
+            .todos
+            .iter()
+            .map(|todo| TodoCompletionState {
+                id: todo.id,
+                completed: todo.completed,
+                completed_at: todo.completed_at,
+            })
+            .collect();
+        let restored = db
+            .restore_todo_completion(RestoreCompletionInput { states })
+            .unwrap();
+        for id in [base, middle, top] {
+            let old = before.todos.iter().find(|t| t.id == id).unwrap();
+            let new = restored.todos.iter().find(|t| t.id == id).unwrap();
+            assert!(new.completed);
+            assert_eq!(new.completed_at, old.completed_at);
+        }
+
+        // Restoring an invalid combination is rejected atomically.
+        let invalid = RestoreCompletionInput {
+            states: vec![
+                TodoCompletionState {
+                    id: base,
+                    completed: false,
+                    completed_at: None,
+                },
+                TodoCompletionState {
+                    id: middle,
+                    completed: true,
+                    completed_at: Some(1),
+                },
+            ],
+        };
+        let err = db.restore_todo_completion(invalid).unwrap_err();
+        assert!(
+            err.contains("已完成的任务不能依赖未完成的任务：完成测试"),
+            "{err}"
+        );
+        let unchanged = db.snapshot().unwrap();
+        assert!(
+            unchanged
+                .todos
+                .iter()
+                .find(|t| t.id == base)
+                .unwrap()
+                .completed
+        );
     }
 
     #[test]

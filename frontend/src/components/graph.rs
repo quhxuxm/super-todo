@@ -181,6 +181,44 @@ pub struct DependencyChange {
     pub added: Option<(i64, i64)>,
 }
 
+/// A graph change recorded after a node drag, layout reset, or layout switch
+/// so the user can undo it from the toast.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphHistoryChange {
+    pub project_id: i64,
+    pub before_positions: HashMap<i64, (f32, f32)>,
+    pub before_layout_mode: Option<String>,
+    pub message: String,
+}
+
+/// Persists manually dragged node positions for a project.
+pub fn store_graph_positions(project_id: i64, positions: &HashMap<i64, (f32, f32)>) {
+    let map: HashMap<String, (f32, f32)> = positions
+        .iter()
+        .map(|(&id, &point)| (id.to_string(), point))
+        .collect();
+    let json = serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string());
+    save_graph_positions(project_id, &json);
+}
+
+/// Persists the chosen automatic layout mode.
+pub fn store_graph_layout(mode: &str) {
+    save_graph_layout(mode);
+}
+
+fn load_stored_positions(project_id: i64) -> HashMap<i64, (f32, f32)> {
+    let mut loaded = HashMap::new();
+    let raw = graph_positions(project_id);
+    if let Ok(stored) = serde_json::from_str::<HashMap<String, (f32, f32)>>(&raw) {
+        for (key, point) in stored {
+            if let Ok(id) = key.parse::<i64>() {
+                loaded.insert(id, point);
+            }
+        }
+    }
+    loaded
+}
+
 #[derive(Clone, Copy)]
 struct LinkDrag {
     /// Node that stays anchored during the drag: the prerequisite in forward
@@ -368,6 +406,10 @@ pub fn GraphView(
     project_id: i64,
     today: String,
     arrow_direction: GraphArrowDirection,
+    history_version: u64,
+    can_undo: bool,
+    on_history: EventHandler<GraphHistoryChange>,
+    on_undo: EventHandler<()>,
     on_toggle_arrow: EventHandler<()>,
     on_edit: EventHandler<Todo>,
     on_toggle: EventHandler<i64>,
@@ -397,6 +439,7 @@ pub fn GraphView(
     // Node positions the user has dragged, persisted per project in the browser.
     let mut manual_positions = use_signal(|| HashMap::<i64, (f32, f32)>::new());
     let mut drag_state = use_signal(|| None::<NodeDrag>);
+    let mut drag_before_positions = use_signal(|| None::<HashMap<i64, (f32, f32)>>);
     let mut drag_pointer = use_signal(|| (0.0f64, 0.0f64));
     // Furthest canvas edges reached by drags in this view, in canvas units:
     // (left, top, right, bottom). The canvas only grows, so moving a node
@@ -426,32 +469,41 @@ pub fn GraphView(
         selected_edge.set(None);
         focused.set(None);
         drag_state.set(None);
+        drag_before_positions.set(None);
         drag_moved.set(false);
         link_drag.set(None);
         tap_target.set(None);
         drag_bounds.set((0.0, 0.0, 0.0, 0.0));
-        let mut loaded = HashMap::new();
-        let raw = graph_positions(project_id);
-        if let Ok(stored) = serde_json::from_str::<HashMap<String, (f32, f32)>>(&raw) {
-            for (key, point) in stored {
-                if let Ok(id) = key.parse::<i64>() {
-                    loaded.insert(id, point);
-                }
-            }
-        }
-        manual_positions.set(loaded);
+        manual_positions.set(load_stored_positions(project_id));
     });
 
     // Persist the current dragged positions for this project. Captures only
     // Copy handles, so it can be reused by every pointer handler.
     let persist_positions = move || {
-        let map: HashMap<String, (f32, f32)> = manual_positions()
-            .iter()
-            .map(|(&id, &point)| (id.to_string(), point))
-            .collect();
-        let json = serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string());
-        save_graph_positions(project_id, &json);
+        store_graph_positions(project_id, &manual_positions());
     };
+
+    let mut applied_history_version = use_signal(|| history_version);
+    use_effect(move || {
+        let version = history_version;
+        if version == applied_history_version() {
+            return;
+        }
+        applied_history_version.set(version);
+        manual_positions.set(load_stored_positions(project_id));
+        if let Some(next) = GraphMode::from_str(&graph_layout_mode()) {
+            if graph_mode() != next {
+                graph_mode.set(next);
+                match next {
+                    GraphMode::Horizontal | GraphMode::Star => center_canvas.set(true),
+                    GraphMode::Vertical | GraphMode::Tree => scroll_home.set(true),
+                }
+            }
+        }
+        drag_state.set(None);
+        drag_before_positions.set(None);
+        drag_bounds.set((0.0, 0.0, 0.0, 0.0));
+    });
 
     // Keep the project's tasks (still subject to the search box) and only the
     // edges whose two ends belong to this project.
@@ -1685,17 +1737,26 @@ pub fn GraphView(
         if graph_mode() == next {
             return;
         }
+        let previous_mode = graph_mode();
+        let before_positions = manual_positions();
         graph_mode.set(next);
         save_graph_layout(next.as_str());
         // Hand-placed nodes belong to the previous arrangement.
         manual_positions.set(HashMap::new());
         drag_state.set(None);
+        drag_before_positions.set(None);
         drag_bounds.set((0.0, 0.0, 0.0, 0.0));
-        save_graph_positions(project_id, "");
+        store_graph_positions(project_id, &HashMap::new());
         match next {
             GraphMode::Horizontal | GraphMode::Star => center_canvas.set(true),
             GraphMode::Vertical | GraphMode::Tree => scroll_home.set(true),
         }
+        on_history.call(GraphHistoryChange {
+            project_id,
+            before_positions,
+            before_layout_mode: Some(previous_mode.as_str().to_string()),
+            message: tr("已切换图谱排列方式", "Changed graph layout").to_string(),
+        });
     };
 
     let (arrow_icon, arrow_label, arrow_title) = match arrow_direction {
@@ -1772,17 +1833,38 @@ pub fn GraphView(
                 }
                 div { class: "graph-controls",
                     button {
+                        id: "graph-undo",
+                        class: "graph-control graph-undo",
+                        r#type: "button",
+                        title: tr("回退 (Ctrl/Cmd+Z)", "Undo (Ctrl/Cmd+Z)"),
+                        aria_label: tr("回退", "Undo"),
+                        disabled: !can_undo,
+                        onclick: move |_| on_undo.call(()),
+                        Icon { name: "restore", size: 14 }
+                        span { {tr("回退", "Undo")} }
+                    }
+                    button {
                         class: "graph-control",
                         r#type: "button",
                         title: tr("重新排列任务", "Re-arrange tasks"),
                         aria_label: tr("重新排列任务", "Re-arrange tasks"),
                         disabled: positions.is_empty(),
                         onclick: move |_| {
+                            let before_positions = manual_positions();
                             manual_positions.set(HashMap::new());
                             drag_state.set(None);
+                            drag_before_positions.set(None);
                             drag_bounds.set((0.0, 0.0, 0.0, 0.0));
-                            save_graph_positions(project_id, "");
+                            store_graph_positions(project_id, &HashMap::new());
                             center_canvas.set(true);
+                            if !before_positions.is_empty() {
+                                on_history.call(GraphHistoryChange {
+                                    project_id,
+                                    before_positions,
+                                    before_layout_mode: None,
+                                    message: tr("已重新排列图谱", "Re-arranged graph").to_string(),
+                                });
+                            }
                         },
                         Icon { name: "restore", size: 14 }
                     }
@@ -2048,8 +2130,18 @@ pub fn GraphView(
                     }
                     if let Some(drag) = drag_state() {
                         drag_state.set(None);
+                        let before_positions = drag_before_positions();
+                        drag_before_positions.set(None);
                         if drag_moved() {
                             persist_positions();
+                            if let Some(before_positions) = before_positions {
+                                on_history.call(GraphHistoryChange {
+                                    project_id,
+                                    before_positions,
+                                    before_layout_mode: None,
+                                    message: tr("已移动图谱节点", "Moved graph node").to_string(),
+                                });
+                            }
                         } else if matches!(event.pointer_type().as_str(), "touch" | "pen") {
                             tap_target.set(Some(drag.id));
                         }
@@ -2071,8 +2163,21 @@ pub fn GraphView(
                         return;
                     }
                     if drag_state().is_some() {
+                        let was_moved = drag_moved();
                         drag_state.set(None);
+                        let before_positions = drag_before_positions();
+                        drag_before_positions.set(None);
                         persist_positions();
+                        if was_moved {
+                            if let Some(before_positions) = before_positions {
+                                on_history.call(GraphHistoryChange {
+                                    project_id,
+                                    before_positions,
+                                    before_layout_mode: None,
+                                    message: tr("已移动图谱节点", "Moved graph node").to_string(),
+                                });
+                            }
+                        }
                         return;
                     }
                     pointer_active.set(false);
@@ -2085,8 +2190,21 @@ pub fn GraphView(
                         return;
                     }
                     if drag_state().is_some() {
+                        let was_moved = drag_moved();
                         drag_state.set(None);
+                        let before_positions = drag_before_positions();
+                        drag_before_positions.set(None);
                         persist_positions();
+                        if was_moved {
+                            if let Some(before_positions) = before_positions {
+                                on_history.call(GraphHistoryChange {
+                                    project_id,
+                                    before_positions,
+                                    before_layout_mode: None,
+                                    message: tr("已移动图谱节点", "Moved graph node").to_string(),
+                                });
+                            }
+                        }
                         return;
                     }
                     pointer_active.set(false);
@@ -2276,6 +2394,7 @@ pub fn GraphView(
                                         tap_target.set(None);
                                         focused.set(Some(node_id));
                                         selected_edge.set(None);
+                                        drag_before_positions.set(Some(manual_positions()));
                                         let point = event.client_coordinates();
                                         if let Some(element) = mounted().and_then(|data| data.try_as_web_event()) {
                                             drag_state.set(Some(NodeDrag {
@@ -2386,6 +2505,7 @@ pub fn GraphView(
                                         tap_target.set(None);
                                         focused.set(Some(node_id));
                                         selected_edge.set(None);
+                                        drag_before_positions.set(Some(manual_positions()));
                                         let point = event.client_coordinates();
                                         if let Some(element) = mounted().and_then(|data| data.try_as_web_event()) {
                                             drag_state.set(Some(NodeDrag {

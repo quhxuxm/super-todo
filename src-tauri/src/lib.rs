@@ -4,8 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super_todo_core::{
     AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncResult,
-    GithubSyncSettingsInput, GraphArrowDirection, RestoreTodoInput, SyncDirection,
-    ToggleTodoResult, UpdateListInput, UpdateTodoInput,
+    GithubSyncSettingsInput, GraphArrowDirection, RestoreCompletionInput, RestoreTodoInput,
+    SyncDirection, ToggleTodoResult, UpdateListInput, UpdateTodoInput,
 };
 use tauri::{AppHandle, Manager, State};
 #[cfg(desktop)]
@@ -132,6 +132,16 @@ fn toggle_todo(state: State<'_, AppState>, id: i64) -> Result<ToggleTodoResult, 
     let result = with_db(&state, |db| db.toggle_todo(id))?;
     reschedule(&state);
     Ok(result)
+}
+
+#[tauri::command]
+fn restore_todo_completion(
+    state: State<'_, AppState>,
+    input: RestoreCompletionInput,
+) -> Result<AppSnapshot, String> {
+    let snapshot = with_db(&state, |db| db.restore_todo_completion(input))?;
+    reschedule(&state);
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -546,6 +556,7 @@ pub fn run() {
             toggle_todo,
             delete_todo,
             restore_todo,
+            restore_todo_completion,
             clear_completed,
             create_list,
             update_list,

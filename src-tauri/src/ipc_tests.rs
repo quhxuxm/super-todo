@@ -80,6 +80,7 @@ fn tauri_ipc_smoke_test() {
         "toggle_todo",
         "delete_todo",
         "restore_todo",
+        "restore_todo_completion",
         "clear_completed",
         "create_list",
         "update_list",
@@ -104,6 +105,7 @@ fn tauri_ipc_smoke_test() {
             toggle_todo,
             delete_todo,
             restore_todo,
+            restore_todo_completion,
             clear_completed,
             create_list,
             update_list,
@@ -425,6 +427,30 @@ fn tauri_ipc_smoke_test() {
         .unwrap()
         .iter()
         .any(|edge| edge["todoId"] == smoke_id && edge["dependsOnId"] == prereq_id));
+
+    // Undoing a completion toggle restores the captured completion state.
+    let completion_before: Vec<Value> = restored["todos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|todo| {
+            json!({
+                "id": todo["id"],
+                "completed": todo["completed"],
+                "completedAt": todo["completedAt"],
+            })
+        })
+        .collect();
+    let reopened =
+        ipc(&webview, "toggle_todo", json!({ "id": smoke_id })).expect("reopen completed task");
+    assert_eq!(find_todo(&reopened, smoke_id)["completed"], false);
+    let completion_restored = ipc(
+        &webview,
+        "restore_todo_completion",
+        json!({ "input": { "states": completion_before } }),
+    )
+    .expect("restore_todo_completion");
+    assert_eq!(find_todo(&completion_restored, smoke_id)["completed"], true);
 
     // 8. GitHub sync settings IPC + secret handling + async command guard.
     let settings =

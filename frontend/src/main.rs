@@ -12,15 +12,18 @@ use super_todo_core::{
     clean_todo_fields, direct_dependencies, direct_dependents, external_project_links,
     filter_todos, graph_stats, list_open_count, project_graph_scope, view_counts,
     would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView,
-    GithubSyncSettingsInput, Priority, RestoreTodoInput, SyncDirection, Todo, TodoDependency,
-    TodoList, UpdateListInput, UpdateTodoInput, View, ViewCounts, INBOX_LIST_ID,
+    GithubSyncSettingsInput, Priority, RestoreCompletionInput, RestoreTodoInput, SyncDirection,
+    Todo, TodoCompletionState, TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, View,
+    ViewCounts, INBOX_LIST_ID,
 };
 
 use components::composer::Composer;
-use components::graph::{DependencyChange, GraphView};
+use components::graph::{DependencyChange, GraphHistoryChange, GraphView};
 use components::icons::Icon;
 use components::language_modal::LanguageModal;
-use components::modals::{ListFormValues, ModalHost, ModalState, Toast, ToastTone, ToastView};
+use components::modals::{
+    ListFormValues, ModalHost, ModalState, Toast, ToastTone, ToastView, UndoAction,
+};
 use components::sidebar::{save_sidebar_collapsed, sidebar_collapsed, Sidebar};
 use components::sync_modal::SyncSettingsModal;
 use components::task_row::TaskRow;
@@ -61,6 +64,21 @@ const HOTKEY_SCRIPT: &str = r#"
                 }
                 return;
             }
+            const isUndo = (event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'z';
+            if (isUndo && !typing && !document.querySelector('.modal-overlay')) {
+                const graphUndo = document.getElementById('graph-undo');
+                if (graphUndo && !graphUndo.disabled) {
+                    event.preventDefault();
+                    graphUndo.click();
+                    return;
+                }
+                const undo = document.querySelector('.toast-undo');
+                if (undo) {
+                    event.preventDefault();
+                    undo.click();
+                    return;
+                }
+            }
             const isSearch = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k';
             if (isSearch) {
                 const input = document.getElementById('search-input');
@@ -93,6 +111,10 @@ fn App() -> Element {
 
     let mut active_view = use_signal(|| View::All);
     let mut graph_project = use_signal(|| INBOX_LIST_ID);
+    let graph_history_version = use_signal(|| 0u64);
+    let mut graph_undo_stack = use_signal(Vec::<UndoAction>::new);
+    let graph_undo_busy = use_signal(|| false);
+    let mut graph_edit_pending = use_signal(|| false);
     let mut sidebar_is_collapsed = use_signal(sidebar_collapsed);
     let mut graph_projects_open = use_signal(|| false);
     let mut search = use_signal(String::new);
@@ -175,6 +197,7 @@ fn App() -> Element {
 
     let mut open_modal = move |state: ModalState| {
         modal_error.set(None);
+        graph_edit_pending.set(false);
         modal.set(Some(state));
     };
 
@@ -365,47 +388,16 @@ fn App() -> Element {
     };
 
     let toggle_todo = move |id: i64| {
-        spawn(async move {
-            match api::toggle_todo(id).await {
-                Ok(result) => {
-                    let data = result.snapshot;
-                    let reopened = result.reopened_dependents;
-                    let notice = data.todos.iter().find(|todo| todo.id == id).map(|todo| {
-                        let title = shorten(&todo.title, 16);
-                        if todo.completed {
-                            (
-                                tf(format!("已完成：{title}"), format!("Done: {title}")),
-                                ToastTone::Success,
-                            )
-                        } else {
-                            let message = if reopened == 0 {
-                                tf(
-                                    format!("已恢复为待办：{title}"),
-                                    format!("Reopened: {title}"),
-                                )
-                            } else {
-                                tf(
-                                    format!(
-                                        "已恢复为待办：{title}，另有 {reopened} 项后续任务一并恢复"
-                                    ),
-                                    format!(
-                                        "Reopened: {title}, plus {reopened} following task{}",
-                                        if reopened == 1 { "" } else { "s" }
-                                    ),
-                                )
-                            };
-                            (message, ToastTone::Info)
-                        }
-                    });
-                    snapshot.set(Some(data));
-                    if let Some((message, tone)) = notice {
-                        toast_now(toast, message, tone);
-                    }
-                    auto_sync();
-                }
-                Err(message) => toast_now(toast, message, ToastTone::Error),
-            }
-        });
+        run_toggle_todo(
+            id,
+            false,
+            snapshot,
+            toast,
+            sync_config,
+            sync_running,
+            sync_dirty,
+            graph_undo_stack,
+        );
     };
 
     // The graph's arrow direction is a persisted preference. Flip it through
@@ -415,10 +407,22 @@ fn App() -> Element {
         let Some(current) = snapshot() else {
             return;
         };
-        let next = current.arrow_direction.reversed();
+        let previous = current.arrow_direction;
+        let next = previous.reversed();
         spawn(async move {
             match api::set_graph_arrow_direction(next.as_str()).await {
-                Ok(data) => snapshot.set(Some(data)),
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    let action = UndoAction::ArrowDirection(previous);
+                    record_graph_undo(graph_undo_stack, action.clone());
+                    push_toast(
+                        toast,
+                        tr("已反转箭头方向", "Arrow direction reversed").to_string(),
+                        ToastTone::Info,
+                        Some(action),
+                    );
+                    auto_sync();
+                }
                 Err(message) => toast_now(toast, message, ToastTone::Error),
             }
         });
@@ -426,222 +430,20 @@ fn App() -> Element {
 
     // Dragging a connection on the graph either adds a dependency, retargets
     // one end of an existing edge, or — when dropped on empty canvas — removes
-    // it. Which end stays anchored depends on the displayed arrow direction;
-    // the change itself always arrives as explicit prerequisite/dependent pairs.
-    // All writes go through update_todo so validation stays in the backend.
+    // it. Each successful change offers an undo action; the inverse is just
+    // another validated relink applied through update_todo.
     let relink_dependency = move |change: DependencyChange| {
-        let Some(data) = snapshot() else {
-            return;
-        };
-        let removed = change.removed;
-        let added = change.added;
-
-        let build_input = |todo: &Todo, add: Option<i64>, remove: Option<i64>| {
-            let mut ids: Vec<i64> = data
-                .dependencies
-                .iter()
-                .filter(|edge| {
-                    edge.todo_id == todo.id
-                        && edge.depends_on_id != todo.id
-                        && edge.depends_on_id != remove.unwrap_or_default()
-                })
-                .map(|edge| edge.depends_on_id)
-                .collect();
-            if let Some(id) = add {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-            ids.sort_unstable();
-            ids.dedup();
-            UpdateTodoInput {
-                id: todo.id,
-                title: todo.title.clone(),
-                notes: todo.notes.clone(),
-                priority: todo.priority,
-                due_date: todo.due_date.clone(),
-                risk_date: todo.risk_date.clone(),
-                external: todo.external,
-                list_id: todo.list_id,
-                depends_on_ids: Some(ids),
-            }
-        };
-
-        // Dropped on empty canvas: remove the dependency this arrow stood for.
-        // No cycle/completion checks are needed for a removal — it only
-        // unlocks work.
-        let Some((add_prerequisite_id, add_dependent_id)) = added else {
-            let Some((remove_prerequisite_id, remove_dependent_id)) = removed else {
-                return;
-            };
-            if !data.dependencies.iter().any(|edge| {
-                edge.todo_id == remove_dependent_id && edge.depends_on_id == remove_prerequisite_id
-            }) {
-                return;
-            }
-            let Some(dependent) = data
-                .todos
-                .iter()
-                .find(|todo| todo.id == remove_dependent_id)
-            else {
-                return;
-            };
-            let prerequisite_title = data
-                .todos
-                .iter()
-                .find(|todo| todo.id == remove_prerequisite_id)
-                .map(|todo| shorten(&todo.title, 16))
-                .unwrap_or_default();
-            let input = build_input(dependent, None, Some(remove_prerequisite_id));
-            spawn(async move {
-                match api::update_todo(input).await {
-                    Ok(data) => {
-                        snapshot.set(Some(data));
-                        toast_now(
-                            toast,
-                            tf(
-                                format!("已移除前置依赖「{prerequisite_title}」"),
-                                format!("Removed prerequisite \"{prerequisite_title}\""),
-                            ),
-                            ToastTone::Success,
-                        );
-                        auto_sync();
-                    }
-                    Err(message) => toast_now(toast, message, ToastTone::Error),
-                }
-            });
-            return;
-        };
-
-        if add_prerequisite_id == add_dependent_id {
-            return;
-        }
-        if removed == Some((add_prerequisite_id, add_dependent_id)) {
-            return;
-        }
-        let Some(prerequisite) = data
-            .todos
-            .iter()
-            .find(|todo| todo.id == add_prerequisite_id)
-            .cloned()
-        else {
-            return;
-        };
-        let Some(dependent) = data
-            .todos
-            .iter()
-            .find(|todo| todo.id == add_dependent_id)
-            .cloned()
-        else {
-            return;
-        };
-        if data.dependencies.iter().any(|edge| {
-            edge.todo_id == add_dependent_id && edge.depends_on_id == add_prerequisite_id
-        }) {
-            return;
-        }
-        let graph: Vec<TodoDependency> = data
-            .dependencies
-            .iter()
-            .filter(|edge| Some((edge.depends_on_id, edge.todo_id)) != removed)
-            .cloned()
-            .collect();
-        if would_create_cycle(add_dependent_id, add_prerequisite_id, &graph) {
-            toast_now(
-                toast,
-                tr(
-                    "不能添加该依赖：会形成循环依赖",
-                    "Cannot add this dependency: it would create a cycle",
-                ),
-                ToastTone::Error,
-            );
-            return;
-        }
-        if dependent.completed && !prerequisite.completed {
-            toast_now(
-                toast,
-                tf(
-                    format!(
-                        "已完成的「{}」不能依赖未完成的任务",
-                        shorten(&dependent.title, 16)
-                    ),
-                    format!(
-                        "Completed task \"{}\" cannot depend on an unfinished task",
-                        shorten(&dependent.title, 16)
-                    ),
-                ),
-                ToastTone::Error,
-            );
-            return;
-        }
-
-        let same_dependent_move =
-            removed.is_some_and(|(_, remove_dependent_id)| remove_dependent_id == add_dependent_id);
-        // Moving the prerequisite of the same dependent updates it in one go;
-        // moving the dependent of a prerequisite removes from the old task
-        // first and then adds to the new one.
-        let old_input = if same_dependent_move {
-            None
-        } else {
-            removed.and_then(|(remove_prerequisite_id, remove_dependent_id)| {
-                data.todos
-                    .iter()
-                    .find(|todo| todo.id == remove_dependent_id)
-                    .map(|todo| build_input(todo, None, Some(remove_prerequisite_id)))
-            })
-        };
-        let removal_from_dependent = if same_dependent_move {
-            removed.map(|(remove_prerequisite_id, _)| remove_prerequisite_id)
-        } else {
-            None
-        };
-        let moved_edge = removed.is_some();
-        let next_input = build_input(
-            &dependent,
-            Some(add_prerequisite_id),
-            removal_from_dependent,
+        apply_dependency_change(
+            snapshot,
+            toast,
+            sync_config,
+            sync_running,
+            sync_dirty,
+            change,
+            true,
+            None,
+            Some(graph_undo_stack),
         );
-        let prerequisite_title = shorten(&prerequisite.title, 16);
-        let dependent_title = shorten(&dependent.title, 16);
-        spawn(async move {
-            if let Some(input) = old_input {
-                match api::update_todo(input).await {
-                    Ok(data) => snapshot.set(Some(data)),
-                    Err(message) => {
-                        toast_now(toast, message, ToastTone::Error);
-                        return;
-                    }
-                }
-            }
-            match api::update_todo(next_input).await {
-                Ok(data) => {
-                    snapshot.set(Some(data));
-                    let message = if !moved_edge {
-                        tf(
-                            format!("已添加前置依赖「{prerequisite_title}」"),
-                            format!("Added prerequisite \"{prerequisite_title}\""),
-                        )
-                    } else if same_dependent_move {
-                        tf(
-                            format!(
-                                "已把「{dependent_title}」的前置依赖改为「{prerequisite_title}」"
-                            ),
-                            format!(
-                                "Changed \"{dependent_title}\"'s prerequisite to \"{prerequisite_title}\""
-                            ),
-                        )
-                    } else {
-                        tf(
-                            format!("已把前置依赖移到「{dependent_title}」"),
-                            format!("Moved prerequisite to \"{dependent_title}\""),
-                        )
-                    };
-                    toast_now(toast, message, ToastTone::Success);
-                    auto_sync();
-                }
-                Err(message) => toast_now(toast, message, ToastTone::Error),
-            }
-        });
     };
 
     let delete_todo = move |id: i64| {
@@ -692,23 +494,39 @@ fn App() -> Element {
         });
     };
 
-    let undo_delete = move |input: RestoreTodoInput| {
-        spawn(async move {
-            match api::restore_todo(input).await {
-                Ok(data) => {
-                    snapshot.set(Some(data));
-                    toast_now(toast, tr("任务已恢复", "Task restored"), ToastTone::Success);
-                    auto_sync();
-                }
-                Err(message) => toast_now(toast, message, ToastTone::Error),
-            }
-        });
+    let mut undo_graph_last = move |_| {
+        if graph_undo_busy() {
+            return;
+        }
+        let mut items = graph_undo_stack();
+        let Some(action) = items.pop() else {
+            return;
+        };
+        graph_undo_stack.set(items);
+        apply_undo_action(
+            action,
+            snapshot,
+            toast,
+            sync_config,
+            sync_running,
+            sync_dirty,
+            graph_undo_busy,
+            graph_history_version,
+        );
     };
 
     let mut save_todo = move |input: UpdateTodoInput| {
         if modal_busy() {
             return;
         }
+        let from_graph = graph_edit_pending();
+        graph_edit_pending.set(false);
+        let edit_before = snapshot.peek().as_ref().and_then(|data| {
+            data.todos
+                .iter()
+                .find(|todo| todo.id == input.id)
+                .map(|todo| todo_update_input(todo, &data.dependencies))
+        });
         modal_busy.set(true);
         spawn(async move {
             let result = api::update_todo(input).await;
@@ -718,7 +536,20 @@ fn App() -> Element {
                     snapshot.set(Some(data));
                     modal.set(None);
                     modal_error.set(None);
-                    toast_now(toast, tr("任务已更新", "Task updated"), ToastTone::Success);
+                    if let Some(before) = edit_before {
+                        let action = UndoAction::EditTodo(before);
+                        if from_graph {
+                            record_graph_undo(graph_undo_stack, action.clone());
+                        }
+                        push_toast(
+                            toast,
+                            tr("任务已更新", "Task updated").to_string(),
+                            ToastTone::Success,
+                            Some(action),
+                        );
+                    } else {
+                        toast_now(toast, tr("任务已更新", "Task updated"), ToastTone::Success);
+                    }
                     auto_sync();
                 }
                 Err(message) => modal_error.set(Some(message)),
@@ -1260,9 +1091,40 @@ fn App() -> Element {
                                         project_id: graph_project_value,
                                         today: today.clone(),
                                         arrow_direction,
+                                        history_version: graph_history_version(),
+                                        can_undo: !graph_undo_stack().is_empty() && !graph_undo_busy(),
+                                        on_history: move |change: GraphHistoryChange| {
+                                            let action = UndoAction::GraphState {
+                                                project_id: change.project_id,
+                                                positions: change.before_positions,
+                                                layout_mode: change.before_layout_mode,
+                                            };
+                                            record_graph_undo(graph_undo_stack, action.clone());
+                                            push_toast(
+                                                toast,
+                                                change.message,
+                                                ToastTone::Success,
+                                                Some(action),
+                                            );
+                                        },
+                                        on_undo: move |_| undo_graph_last(()),
                                         on_toggle_arrow: move |_| toggle_arrow_direction(()),
-                                        on_edit: move |todo| open_modal(ModalState::EditTodo(todo)),
-                                        on_toggle: move |id| toggle_todo(id),
+                                        on_edit: move |todo| {
+                                            open_modal(ModalState::EditTodo(todo));
+                                            graph_edit_pending.set(true);
+                                        },
+                                        on_toggle: move |id| {
+                                            run_toggle_todo(
+                                                id,
+                                                true,
+                                                snapshot,
+                                                toast,
+                                                sync_config,
+                                                sync_running,
+                                                sync_dirty,
+                                                graph_undo_stack,
+                                            );
+                                        },
                                         on_open_all: move |_| select_view(View::List(graph_project_value)),
                                         on_open_project: move |id| select_graph_project(id),
                                         on_relink: move |change| relink_dependency(change),
@@ -1409,6 +1271,7 @@ fn App() -> Element {
                             if !modal_busy() {
                                 modal.set(None);
                                 modal_error.set(None);
+                                graph_edit_pending.set(false);
                             }
                         },
                         on_edit_todo: move |todo| open_modal(ModalState::EditTodo(todo)),
@@ -1463,7 +1326,19 @@ fn App() -> Element {
                         ToastView {
                             toast: current_toast,
                             on_dismiss: move |_| toast.set(None),
-                            on_undo: move |input| undo_delete(input),
+                            on_undo: move |action| {
+                                remove_graph_undo_action(graph_undo_stack, &action);
+                                apply_undo_action(
+                                    action,
+                                    snapshot,
+                                    toast,
+                                    sync_config,
+                                    sync_running,
+                                    sync_dirty,
+                                    graph_undo_busy,
+                                    graph_history_version,
+                                );
+                            },
                         }
                     }
                 }
@@ -1516,6 +1391,542 @@ fn shorten(text: &str, max_chars: usize) -> String {
     }
 }
 
+const GRAPH_UNDO_LIMIT: usize = 100;
+
+fn record_graph_undo(mut stack: Signal<Vec<UndoAction>>, action: UndoAction) {
+    let mut items = stack();
+    items.push(action);
+    if items.len() > GRAPH_UNDO_LIMIT {
+        items.remove(0);
+    }
+    stack.set(items);
+}
+
+fn remove_graph_undo_action(mut stack: Signal<Vec<UndoAction>>, action: &UndoAction) {
+    let mut items = stack();
+    if let Some(index) = items.iter().rposition(|item| item == action) {
+        items.remove(index);
+        stack.set(items);
+    }
+}
+
+fn clear_undo_busy(busy: Option<Signal<bool>>) {
+    if let Some(mut busy) = busy {
+        busy.set(false);
+    }
+}
+
+fn sync_after_mutation(
+    sync_config: Signal<GithubSyncConfigView>,
+    sync_running: Signal<bool>,
+    sync_dirty: Signal<bool>,
+    toast: Signal<Option<Toast>>,
+    snapshot: Signal<Option<AppSnapshot>>,
+) {
+    if sync_config.peek().enabled {
+        run_sync_worker(
+            false,
+            sync_config,
+            sync_running,
+            sync_dirty,
+            toast,
+            snapshot,
+        );
+    }
+}
+
+fn run_toggle_todo(
+    id: i64,
+    from_graph: bool,
+    mut snapshot: Signal<Option<AppSnapshot>>,
+    toast: Signal<Option<Toast>>,
+    sync_config: Signal<GithubSyncConfigView>,
+    sync_running: Signal<bool>,
+    sync_dirty: Signal<bool>,
+    graph_undo_stack: Signal<Vec<UndoAction>>,
+) {
+    let completion_before: Vec<TodoCompletionState> = snapshot
+        .peek()
+        .as_ref()
+        .map(|data| {
+            data.todos
+                .iter()
+                .map(|todo| TodoCompletionState {
+                    id: todo.id,
+                    completed: todo.completed,
+                    completed_at: todo.completed_at,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    spawn(async move {
+        match api::toggle_todo(id).await {
+            Ok(result) => {
+                let data = result.snapshot;
+                let reopened = result.reopened_dependents;
+                let notice = data.todos.iter().find(|todo| todo.id == id).map(|todo| {
+                    let title = shorten(&todo.title, 16);
+                    if todo.completed {
+                        (
+                            tf(format!("已完成：{title}"), format!("Done: {title}")),
+                            ToastTone::Success,
+                        )
+                    } else {
+                        let message = if reopened == 0 {
+                            tf(
+                                format!("已恢复为待办：{title}"),
+                                format!("Reopened: {title}"),
+                            )
+                        } else {
+                            tf(
+                                format!(
+                                    "已恢复为待办：{title}，另有 {reopened} 项后续任务一并恢复"
+                                ),
+                                format!(
+                                    "Reopened: {title}, plus {reopened} following task{}",
+                                    if reopened == 1 { "" } else { "s" }
+                                ),
+                            )
+                        };
+                        (message, ToastTone::Info)
+                    }
+                });
+                snapshot.set(Some(data));
+                if let Some((message, tone)) = notice {
+                    if completion_before.is_empty() {
+                        toast_now(toast, message, tone);
+                    } else {
+                        let action = UndoAction::ToggleCompletion(completion_before);
+                        if from_graph {
+                            record_graph_undo(graph_undo_stack, action.clone());
+                        }
+                        push_toast(toast, message, tone, Some(action));
+                    }
+                }
+                sync_after_mutation(sync_config, sync_running, sync_dirty, toast, snapshot);
+            }
+            Err(message) => toast_now(toast, message, ToastTone::Error),
+        }
+    });
+}
+
+fn apply_dependency_change(
+    mut snapshot: Signal<Option<AppSnapshot>>,
+    toast: Signal<Option<Toast>>,
+    sync_config: Signal<GithubSyncConfigView>,
+    sync_running: Signal<bool>,
+    sync_dirty: Signal<bool>,
+    change: DependencyChange,
+    undoable: bool,
+    busy: Option<Signal<bool>>,
+    graph_undo_stack: Option<Signal<Vec<UndoAction>>>,
+) {
+    let Some(data) = snapshot() else {
+        clear_undo_busy(busy);
+        return;
+    };
+    let removed = change.removed;
+    let added = change.added;
+    let inverse = DependencyChange {
+        removed: added,
+        added: removed,
+    };
+
+    let build_input = |todo: &Todo, add: Option<i64>, remove: Option<i64>| {
+        let mut ids: Vec<i64> = data
+            .dependencies
+            .iter()
+            .filter(|edge| {
+                edge.todo_id == todo.id
+                    && edge.depends_on_id != todo.id
+                    && edge.depends_on_id != remove.unwrap_or_default()
+            })
+            .map(|edge| edge.depends_on_id)
+            .collect();
+        if let Some(id) = add {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        UpdateTodoInput {
+            id: todo.id,
+            title: todo.title.clone(),
+            notes: todo.notes.clone(),
+            priority: todo.priority,
+            due_date: todo.due_date.clone(),
+            risk_date: todo.risk_date.clone(),
+            external: todo.external,
+            list_id: todo.list_id,
+            depends_on_ids: Some(ids),
+        }
+    };
+
+    // Dropped on empty canvas: remove the dependency this arrow stood for.
+    // No cycle/completion checks are needed for a removal — it only unlocks
+    // work.
+    let Some((add_prerequisite_id, add_dependent_id)) = added else {
+        let Some((remove_prerequisite_id, remove_dependent_id)) = removed else {
+            clear_undo_busy(busy);
+            return;
+        };
+        if !data.dependencies.iter().any(|edge| {
+            edge.todo_id == remove_dependent_id && edge.depends_on_id == remove_prerequisite_id
+        }) {
+            clear_undo_busy(busy);
+            return;
+        }
+        let Some(dependent) = data
+            .todos
+            .iter()
+            .find(|todo| todo.id == remove_dependent_id)
+        else {
+            clear_undo_busy(busy);
+            return;
+        };
+        let prerequisite_title = data
+            .todos
+            .iter()
+            .find(|todo| todo.id == remove_prerequisite_id)
+            .map(|todo| shorten(&todo.title, 16))
+            .unwrap_or_default();
+        let input = build_input(dependent, None, Some(remove_prerequisite_id));
+        let message = if undoable {
+            tf(
+                format!("已移除前置依赖「{prerequisite_title}」"),
+                format!("Removed prerequisite \"{prerequisite_title}\""),
+            )
+        } else {
+            tr("已撤销依赖更改", "Dependency change undone").to_string()
+        };
+        let undo_action = if undoable {
+            Some(UndoAction::Dependency(inverse))
+        } else {
+            None
+        };
+        spawn(async move {
+            match api::update_todo(input).await {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    if let Some(action) = undo_action {
+                        if let Some(stack) = graph_undo_stack {
+                            record_graph_undo(stack, action.clone());
+                        }
+                        push_toast(toast, message, ToastTone::Success, Some(action));
+                    } else {
+                        toast_now(toast, message, ToastTone::Success);
+                    }
+                    clear_undo_busy(busy);
+                    sync_after_mutation(sync_config, sync_running, sync_dirty, toast, snapshot);
+                }
+                Err(message) => {
+                    toast_now(toast, message, ToastTone::Error);
+                    clear_undo_busy(busy);
+                }
+            }
+        });
+        return;
+    };
+
+    if add_prerequisite_id == add_dependent_id {
+        clear_undo_busy(busy);
+        return;
+    }
+    if removed == Some((add_prerequisite_id, add_dependent_id)) {
+        clear_undo_busy(busy);
+        return;
+    }
+    let Some(prerequisite) = data
+        .todos
+        .iter()
+        .find(|todo| todo.id == add_prerequisite_id)
+        .cloned()
+    else {
+        clear_undo_busy(busy);
+        return;
+    };
+    let Some(dependent) = data
+        .todos
+        .iter()
+        .find(|todo| todo.id == add_dependent_id)
+        .cloned()
+    else {
+        clear_undo_busy(busy);
+        return;
+    };
+    if data
+        .dependencies
+        .iter()
+        .any(|edge| edge.todo_id == add_dependent_id && edge.depends_on_id == add_prerequisite_id)
+    {
+        clear_undo_busy(busy);
+        return;
+    }
+    let graph: Vec<TodoDependency> = data
+        .dependencies
+        .iter()
+        .filter(|edge| Some((edge.depends_on_id, edge.todo_id)) != removed)
+        .cloned()
+        .collect();
+    if would_create_cycle(add_dependent_id, add_prerequisite_id, &graph) {
+        toast_now(
+            toast,
+            tr(
+                "不能添加该依赖：会形成循环依赖",
+                "Cannot add this dependency: it would create a cycle",
+            ),
+            ToastTone::Error,
+        );
+        clear_undo_busy(busy);
+        return;
+    }
+    if dependent.completed && !prerequisite.completed {
+        toast_now(
+            toast,
+            tf(
+                format!(
+                    "已完成的「{}」不能依赖未完成的任务",
+                    shorten(&dependent.title, 16)
+                ),
+                format!(
+                    "Completed task \"{}\" cannot depend on an unfinished task",
+                    shorten(&dependent.title, 16)
+                ),
+            ),
+            ToastTone::Error,
+        );
+        clear_undo_busy(busy);
+        return;
+    }
+
+    let same_dependent_move =
+        removed.is_some_and(|(_, remove_dependent_id)| remove_dependent_id == add_dependent_id);
+    // Moving the prerequisite of the same dependent updates it in one go;
+    // moving the dependent of a prerequisite removes from the old task first
+    // and then adds to the new one.
+    let old_input = if same_dependent_move {
+        None
+    } else {
+        removed.and_then(|(remove_prerequisite_id, remove_dependent_id)| {
+            data.todos
+                .iter()
+                .find(|todo| todo.id == remove_dependent_id)
+                .map(|todo| build_input(todo, None, Some(remove_prerequisite_id)))
+        })
+    };
+    let removal_from_dependent = if same_dependent_move {
+        removed.map(|(remove_prerequisite_id, _)| remove_prerequisite_id)
+    } else {
+        None
+    };
+    let moved_edge = removed.is_some();
+    let next_input = build_input(
+        &dependent,
+        Some(add_prerequisite_id),
+        removal_from_dependent,
+    );
+    let prerequisite_title = shorten(&prerequisite.title, 16);
+    let dependent_title = shorten(&dependent.title, 16);
+    let message = if !undoable {
+        tr("已撤销依赖更改", "Dependency change undone").to_string()
+    } else if !moved_edge {
+        tf(
+            format!("已添加前置依赖「{prerequisite_title}」"),
+            format!("Added prerequisite \"{prerequisite_title}\""),
+        )
+    } else if same_dependent_move {
+        tf(
+            format!("已把「{dependent_title}」的前置依赖改为「{prerequisite_title}」"),
+            format!("Changed \"{dependent_title}\"'s prerequisite to \"{prerequisite_title}\""),
+        )
+    } else {
+        tf(
+            format!("已把前置依赖移到「{dependent_title}」"),
+            format!("Moved prerequisite to \"{dependent_title}\""),
+        )
+    };
+    let undo_action = if undoable {
+        Some(UndoAction::Dependency(inverse))
+    } else {
+        None
+    };
+    spawn(async move {
+        if let Some(input) = old_input {
+            match api::update_todo(input).await {
+                Ok(data) => snapshot.set(Some(data)),
+                Err(message) => {
+                    toast_now(toast, message, ToastTone::Error);
+                    clear_undo_busy(busy);
+                    return;
+                }
+            }
+        }
+        match api::update_todo(next_input).await {
+            Ok(data) => {
+                snapshot.set(Some(data));
+                if let Some(action) = undo_action {
+                    if let Some(stack) = graph_undo_stack {
+                        record_graph_undo(stack, action.clone());
+                    }
+                    push_toast(toast, message, ToastTone::Success, Some(action));
+                } else {
+                    toast_now(toast, message, ToastTone::Success);
+                }
+                clear_undo_busy(busy);
+                sync_after_mutation(sync_config, sync_running, sync_dirty, toast, snapshot);
+            }
+            Err(message) => {
+                toast_now(toast, message, ToastTone::Error);
+                clear_undo_busy(busy);
+            }
+        }
+    });
+}
+
+fn todo_update_input(todo: &Todo, dependencies: &[TodoDependency]) -> UpdateTodoInput {
+    let mut depends_on_ids: Vec<i64> = dependencies
+        .iter()
+        .filter(|edge| edge.todo_id == todo.id)
+        .map(|edge| edge.depends_on_id)
+        .collect();
+    depends_on_ids.sort_unstable();
+    depends_on_ids.dedup();
+    UpdateTodoInput {
+        id: todo.id,
+        title: todo.title.clone(),
+        notes: todo.notes.clone(),
+        priority: todo.priority,
+        due_date: todo.due_date.clone(),
+        risk_date: todo.risk_date.clone(),
+        external: todo.external,
+        list_id: todo.list_id,
+        depends_on_ids: Some(depends_on_ids),
+    }
+}
+
+fn apply_undo_action(
+    action: UndoAction,
+    mut snapshot: Signal<Option<AppSnapshot>>,
+    mut toast: Signal<Option<Toast>>,
+    sync_config: Signal<GithubSyncConfigView>,
+    sync_running: Signal<bool>,
+    sync_dirty: Signal<bool>,
+    mut busy: Signal<bool>,
+    mut graph_history_version: Signal<u64>,
+) {
+    if busy() {
+        return;
+    }
+    toast.set(None);
+    match action {
+        UndoAction::RestoreTodo(input) => {
+            busy.set(true);
+            spawn(async move {
+                let result = api::restore_todo(input).await;
+                busy.set(false);
+                match result {
+                    Ok(data) => {
+                        snapshot.set(Some(data));
+                        toast_now(toast, tr("任务已恢复", "Task restored"), ToastTone::Success);
+                        sync_after_mutation(sync_config, sync_running, sync_dirty, toast, snapshot);
+                    }
+                    Err(message) => toast_now(toast, message, ToastTone::Error),
+                }
+            });
+        }
+        UndoAction::Dependency(change) => {
+            busy.set(true);
+            apply_dependency_change(
+                snapshot,
+                toast,
+                sync_config,
+                sync_running,
+                sync_dirty,
+                change,
+                false,
+                Some(busy),
+                None,
+            );
+        }
+        UndoAction::EditTodo(input) => {
+            busy.set(true);
+            spawn(async move {
+                let result = api::update_todo(input).await;
+                busy.set(false);
+                match result {
+                    Ok(data) => {
+                        snapshot.set(Some(data));
+                        toast_now(
+                            toast,
+                            tr("已撤销任务修改", "Task edit undone"),
+                            ToastTone::Success,
+                        );
+                        sync_after_mutation(sync_config, sync_running, sync_dirty, toast, snapshot);
+                    }
+                    Err(message) => toast_now(toast, message, ToastTone::Error),
+                }
+            });
+        }
+        UndoAction::ToggleCompletion(states) => {
+            busy.set(true);
+            spawn(async move {
+                let input = RestoreCompletionInput { states };
+                let result = api::restore_todo_completion(input).await;
+                busy.set(false);
+                match result {
+                    Ok(data) => {
+                        snapshot.set(Some(data));
+                        toast_now(
+                            toast,
+                            tr("已撤销完成状态更改", "Completion change undone"),
+                            ToastTone::Success,
+                        );
+                        sync_after_mutation(sync_config, sync_running, sync_dirty, toast, snapshot);
+                    }
+                    Err(message) => toast_now(toast, message, ToastTone::Error),
+                }
+            });
+        }
+        UndoAction::ArrowDirection(previous) => {
+            busy.set(true);
+            spawn(async move {
+                let result = api::set_graph_arrow_direction(previous.as_str()).await;
+                busy.set(false);
+                match result {
+                    Ok(data) => {
+                        snapshot.set(Some(data));
+                        toast_now(
+                            toast,
+                            tr("已恢复箭头方向", "Arrow direction restored"),
+                            ToastTone::Success,
+                        );
+                        sync_after_mutation(sync_config, sync_running, sync_dirty, toast, snapshot);
+                    }
+                    Err(message) => toast_now(toast, message, ToastTone::Error),
+                }
+            });
+        }
+        UndoAction::GraphState {
+            project_id,
+            positions,
+            layout_mode,
+        } => {
+            components::graph::store_graph_positions(project_id, &positions);
+            if let Some(mode) = layout_mode {
+                components::graph::store_graph_layout(&mode);
+            }
+            let next = graph_history_version() + 1;
+            graph_history_version.set(next);
+            toast_now(
+                toast,
+                tr("已撤销图谱更改", "Graph change undone"),
+                ToastTone::Success,
+            );
+        }
+    }
+}
+
 fn toast_now(toast: Signal<Option<Toast>>, message: impl Into<String>, tone: ToastTone) {
     push_toast(toast, message.into(), tone, None);
 }
@@ -1525,14 +1936,19 @@ fn toast_with_undo(
     message: impl Into<String>,
     input: RestoreTodoInput,
 ) {
-    push_toast(toast, message.into(), ToastTone::Info, Some(input));
+    push_toast(
+        toast,
+        message.into(),
+        ToastTone::Info,
+        Some(UndoAction::RestoreTodo(input)),
+    );
 }
 
 fn push_toast(
     mut toast: Signal<Option<Toast>>,
     message: String,
     tone: ToastTone,
-    undo: Option<RestoreTodoInput>,
+    undo: Option<UndoAction>,
 ) {
     let id = js_sys::Date::now() as u64;
     let delay: u32 = if undo.is_some() {
