@@ -4289,11 +4289,11 @@ button:focus-visible {
 }
 
 .graph-edge.edge-project.edge-done {
-    stroke: #9aa6b4;
+    stroke: #5f9f80;
 }
 
 .graph-arrow.edge-project.edge-done {
-    fill: #9aa6b4;
+    fill: #5f9f80;
 }
 
 .graph-node {
@@ -7938,6 +7938,10 @@ button:focus-visible {
 
 :root[data-theme]:not([data-theme="paper"]) :is(.graph-edge.edge-project, .graph-arrow.edge-project, .legend-line.project) {
     --graph-line: var(--t-accent);
+}
+
+:root[data-theme]:not([data-theme="paper"]) :is(.graph-edge.edge-project.edge-done, .graph-arrow.edge-project.edge-done) {
+    --graph-line: var(--t-success);
 }
 
 :root[data-theme]:not([data-theme="paper"]) .graph-scroll {

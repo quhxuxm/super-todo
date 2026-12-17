@@ -960,7 +960,7 @@
     readyChip: "#eff3f9", readyText: "#586e9a", dueBg: "#f2ece3",
     done: "#5f9f80", blocking: "#d4874f", risk: "#d3543b", critical: "#7b6bd6",
     criticalRing: "rgba(123, 107, 214, 0.2)",
-    project: "#7b6bd6", projectDone: "#9aa6b4", projectBg: "#f0eafc", projectText: "#6a4fa3",
+    project: "#7b6bd6", projectDone: "#5f9f80", projectBg: "#f0eafc", projectText: "#6a4fa3",
     ext: "#0b6bcb", extBg: "#e4f1fd", extBadge: "#0b6bcb", extText: "#ffffff",
     flagBg: "#fbe1d9", flagText: "#bf482b", riskBg: "#fff8f5",
   };
@@ -971,7 +971,7 @@
     readyChip: "rgba(88, 110, 154, 0.28)", readyText: "#a5b8d8", dueBg: "#21262d",
     done: "#3fb950", blocking: "#d29922", risk: "#f85149", critical: "#a78bfa",
     criticalRing: "rgba(167, 139, 250, 0.28)",
-    project: "#a78bfa", projectDone: "#8b949e", projectBg: "rgba(167, 139, 250, 0.18)", projectText: "#d2c4ff",
+    project: "#a78bfa", projectDone: "#3fb950", projectBg: "rgba(167, 139, 250, 0.18)", projectText: "#d2c4ff",
     ext: "#6bb6f5", extBg: "#13263a", extBadge: "#1976d2", extText: "#ffffff",
     flagBg: "rgba(248, 81, 73, 0.28)", flagText: "#ff7b72", riskBg: "#2a1717",
   };
@@ -1091,7 +1091,7 @@
           alpha = 0.9;
         }
         if (edge.critical) { color = pal.critical; lineWidth = 3; dash = []; alpha = 1; }
-        if (edge.risk) { color = pal.risk; lineWidth = 3; dash = [7, 4]; alpha = 1; }
+        if (edge.risk && !(edge.project && edge.done)) { color = pal.risk; lineWidth = 3; dash = [7, 4]; alpha = 1; }
         if (edge.dimmed) alpha = 0.12;
         ctx.save();
         ctx.globalAlpha = alpha;
