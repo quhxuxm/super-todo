@@ -44,8 +44,8 @@ pub fn McpModal(
 
                 p { class: "theme-intro",
                     {tr(
-                        "启动内置 MCP 服务并写入已安装 AI agent 的配置，让 codex、opencode、workbuddy 等通过 AI 管理项目与任务。桌面端不会在启动时自动启动该服务，由你在这里控制。",
-                        "Start the built-in MCP server and register it with installed AI agents (codex, opencode, workbuddy) so they can manage projects and tasks. The app never starts it automatically; you control it here."
+                        "启动内置 MCP 服务并写入 codex、opencode、workbuddy 的配置，方便它们通过 AI 管理项目与任务。桌面端不会在启动时自动启动该服务，由你在这里控制。",
+                        "Start the built-in MCP server and register it with codex, opencode and workbuddy so they can manage projects and tasks. The app never starts it automatically; you control it here."
                     )}
                 }
 
@@ -84,15 +84,26 @@ pub fn McpModal(
                         div { class: "mcp-results-title", {tr("配置结果", "Configuration results")} }
                         for result in &results {
                             {
-                                let status_label = if result.changed {
-                                    tr("已写入", "configured")
+                                let (status_label, detail_class) = if let Some(error) = &result.error {
+                                    (
+                                        format!("{}: {error}", tr("写入失败", "Failed")),
+                                        "mcp-result-detail mcp-result-error",
+                                    )
+                                } else if result.changed {
+                                    (
+                                        tr("已写入", "configured").to_string(),
+                                        "mcp-result-detail",
+                                    )
                                 } else {
-                                    tr("已存在或跳过", "already configured / skipped")
+                                    (
+                                        tr("已存在", "already configured").to_string(),
+                                        "mcp-result-detail",
+                                    )
                                 };
                                 rsx! {
                                     div { class: "mcp-result-row",
                                         span { class: "mcp-result-agent", "{result.agent}" }
-                                        span { class: "mcp-result-detail",
+                                        span { class: "{detail_class}",
                                             "{status_label} · {result.path}"
                                         }
                                     }
@@ -104,8 +115,8 @@ pub fn McpModal(
 
                 p { class: "mcp-footnote",
                     {tr(
-                        "仅修改已存在的 agent 配置文件，不会覆盖其他配置，也不会重复写入。也可按 docs/MCP.md 手动配置。",
-                        "Only existing agent config files are modified; other settings are preserved and entries are not duplicated. See docs/MCP.md for manual setup."
+                        "支持 Windows、macOS、Linux 的默认配置路径，不会覆盖其他配置；缺失的配置文件会自动创建。也可按 docs/MCP.md 手动配置。",
+                        "Supports the default config paths on Windows, macOS and Linux, preserves other settings, and creates missing config files. See docs/MCP.md for manual setup."
                     )}
                 }
             }

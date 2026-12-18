@@ -18,6 +18,8 @@ pub struct McpConfigResult {
     pub agent: String,
     pub path: String,
     pub changed: bool,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 use super_todo_core::{
     AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncResult,

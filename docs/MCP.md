@@ -18,22 +18,22 @@ MCP server 与桌面 App 共用同一个 SQLite 数据库和同一套校验规�
 - 服务已启动时，点击「**重新配置 Agent**」：再次写入配置（用于安装新 agent 后补写）。
 - 点击「**停止 MCP 服务**」：停止本次运行的 MCP server，直到下次点击「启动并配置 Agent」。
 
-关闭桌面 App 时 MCP server 也随之停止。只有**已经存在**的 agent 配置文件才会被修改（例如机器上没装 codex，就不会创建 `~/.codex/config.toml`）。
+关闭桌面 App 时 MCP server 也随之停止。配置会自动创建缺失的配置文件，并合并到已有配置中，不会覆盖其他条目；已有 JSONC 注释也会保留。
 
 端口默认 39393；若被占用会依次尝试后续端口，实际端口以配置界面显示为准。
 
 ## 2. 自动写入的 agent 配置
 
-自动配置会**合并**到以下文件（不会覆盖已有内容，已含 `super-todo` 条目则跳过）：
+自动配置会**合并**到以下文件（不会覆盖已有内容，已含 `super-todo` 条目会自动更新端点）：
 
-| Agent | 配置文件 | 写入条目 |
-| --- | --- | --- |
-| codex (CLI / IDE / 桌面) | `~/.codex/config.toml` | `[mcp_servers.super-todo]` 表，`url = "http://127.0.0.1:<port>/mcp"` |
-| opencode | `~/.config/opencode/opencode.json`（或 `$XDG_CONFIG_HOME/opencode/opencode.json`） | `mcp.super-todo`，`type: "remote"` |
-| workbuddy | `~/.workbuddy/mcp.json` | `mcpServers.super-todo`，`type: "streamableHttp"` |
-| workbuddy code | `~/.codebuddy/mcp.json` | 同上 |
+| Agent | Windows | macOS / Linux | 写入条目 |
+| --- | --- | --- | --- |
+| codex (CLI / IDE / 桌面) | `%USERPROFILE%\.codex\config.toml` | `~/.codex/config.toml`（或 `$CODEX_HOME/config.toml`） | `[mcp_servers.super-todo]` 表，`url = "http://127.0.0.1:<port>/mcp"` |
+| opencode | `%USERPROFILE%\.config\opencode\opencode.json(c)` | `~/.config/opencode/opencode.json(c)`（或 `$XDG_CONFIG_HOME/opencode/...`、`$OPENCODE_CONFIG`） | `mcp.super-todo`，`type: "remote"` |
+| workbuddy | `%USERPROFILE%\.workbuddy\mcp.json` | `~/.workbuddy/mcp.json` | `mcpServers.super-todo`，`type: "streamableHttp"` |
+| workbuddy-code | `%USERPROFILE%\.codebuddy\mcp.json` | `~/.codebuddy/mcp.json`（或已有的 `.mcp.json` / `~/.codebuddy.json`） | `mcpServers.super-todo`，`type: "streamableHttp"` |
 
-Windows 下 `~` 对应 `%USERPROFILE%`。若这些文件不存在，说明对应 agent 未安装或未初始化，自动配置会跳过。
+配置文件不存在时会自动创建。opencode 若已有 `opencode.jsonc` 会写入该文件并保留注释。
 
 ## 3. 手动配置（兜底）
 
