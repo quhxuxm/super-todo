@@ -448,7 +448,7 @@ fn is_mobile_graph_list() -> bool {
         .is_some_and(|query| query.matches())
 }
 
-const LIST_ROW_HEIGHT: f32 = 82.0;
+const LIST_ROW_HEIGHT: f32 = 92.0;
 const LIST_ROW_GAP: f32 = 10.0;
 
 fn graph_task_order(
@@ -521,6 +521,8 @@ struct ListEdgeView {
     arrow: String,
     class: String,
     port: (f32, f32),
+    source_id: i64,
+    target_id: i64,
 }
 
 #[component]
@@ -600,6 +602,10 @@ fn GraphListView(
     on_open_all: EventHandler<()>,
 ) -> Element {
     let mut selected = use_signal(|| None::<i64>);
+    let mut focused = use_signal(|| None::<i64>);
+    let mut focused_edge = use_signal(|| None::<(i64, i64)>);
+    let mut tap_target = use_signal(|| None::<i64>);
+    let mut tap_at = use_signal(|| 0.0_f64);
     let (scoped_todos, scoped_dependencies) =
         project_graph_scope(&todos, &dependencies, project_id);
     if scoped_todos.is_empty() {
@@ -643,6 +649,24 @@ fn GraphListView(
         .iter()
         .filter_map(|id| by_id.get(id).map(|todo| (*todo).clone()))
         .collect();
+
+    let focused_task = focused().filter(|id| visible_ids.contains(id));
+    let focused_edge_value =
+        focused_edge().filter(|(pre, dep)| visible_ids.contains(pre) && visible_ids.contains(dep));
+    let focus_active = focused_task.is_some() || focused_edge_value.is_some();
+    let related_ids: BTreeSet<i64> = if let Some(id) = focused_task {
+        let mut set = dependency_ancestors(id, &scoped_dependencies);
+        set.extend(dependency_descendants(id, &scoped_dependencies));
+        set.insert(id);
+        set
+    } else if let Some((pre, dep)) = focused_edge_value {
+        let mut set = BTreeSet::new();
+        set.insert(pre);
+        set.insert(dep);
+        set
+    } else {
+        BTreeSet::new()
+    };
 
     let external_projects =
         external_project_links(&scoped_todos, &all_todos, &dependencies, project_id);
@@ -698,10 +722,16 @@ fn GraphListView(
     for &(source, target, _, _) in &raw_edges {
         let mut lane = None;
         for (index, intervals) in lanes.iter().enumerate() {
-            if intervals
-                .iter()
-                .all(|&(start, end)| target < start || source > end)
-            {
+            let can_share = intervals.iter().all(|&(start, end)| {
+                // Edges that leave the same row or arrive at the same row
+                // share one vertical trunk, so 8 prerequisites converging on
+                // a task use a single lane instead of 8 parallel ones.
+                let disjoint = target < start || source > end;
+                let shares_row =
+                    source == start || source == end || target == start || target == end;
+                disjoint || shares_row
+            });
+            if can_share {
                 lane = Some(index);
                 break;
             }
@@ -720,7 +750,14 @@ fn GraphListView(
     let rail_width = if lane_count == 0 {
         0.0
     } else {
-        (10.0 + (lane_count as f32 - 1.0) * 6.0 + 12.0).max(28.0)
+        (10.0 + (lane_count as f32 - 1.0) * 5.0 + 12.0)
+            .min(54.0)
+            .max(28.0)
+    };
+    let lane_spacing = if lane_count > 1 {
+        ((rail_width - 12.0 - 10.0) / (lane_count as f32 - 1.0)).clamp(2.0, 5.5)
+    } else {
+        0.0
     };
     let row_step = LIST_ROW_HEIGHT + LIST_ROW_GAP;
     let total_height = ordered_todos.len() as f32 * row_step - LIST_ROW_GAP;
@@ -728,7 +765,7 @@ fn GraphListView(
     let mut edge_views: Vec<ListEdgeView> = Vec::with_capacity(raw_edges.len());
     for (index, &(source, target, done, risk)) in raw_edges.iter().enumerate() {
         let lane = edge_lanes[index];
-        let x = 10.0 + lane as f32 * 6.0;
+        let x = 10.0 + lane as f32 * lane_spacing;
         let y1 = source as f32 * row_step + LIST_ROW_HEIGHT / 2.0;
         let y2 = target as f32 * row_step + LIST_ROW_HEIGHT / 2.0;
         let radius = 8.0_f32.min((y2 - y1) / 2.0);
@@ -754,12 +791,32 @@ fn GraphListView(
         if risk {
             class.push_str(" risk");
         }
+        let source_id = ordered_todos[source].id;
+        let target_id = ordered_todos[target].id;
+        if focus_active {
+            let is_related = if let Some((pre, dep)) = focused_edge_value {
+                source_id == pre && target_id == dep
+            } else {
+                related_ids.contains(&source_id) && related_ids.contains(&target_id)
+            };
+            if is_related {
+                class.push_str(if focused_edge_value.is_some() {
+                    " selected"
+                } else {
+                    " related"
+                });
+            } else {
+                class.push_str(" dimmed");
+            }
+        }
         edge_views.push(ListEdgeView {
             key: format!("list-edge-{source}-{target}"),
             path,
             arrow,
             class,
             port: (tip_x, y1),
+            source_id,
+            target_id,
         });
     }
 
@@ -961,7 +1018,11 @@ fn GraphListView(
                                                     key: "list-pre-{pre_id}",
                                                     class: if pre_done { "relation-chip done" } else { "relation-chip blocked" },
                                                     title: "{pre.title}",
-                                                    onclick: move |_| selected.set(Some(pre_id)),
+                                                    onclick: move |_| {
+                                                        selected.set(Some(pre_id));
+                                                        focused.set(Some(pre_id));
+                                                        focused_edge.set(None);
+                                                    },
                                                     if pre_done {
                                                         Icon { name: "check", size: 11 }
                                                     } else {
@@ -1011,7 +1072,11 @@ fn GraphListView(
                                                     key: "list-dep-{dep_id}",
                                                     class: if dep_done { "relation-chip done" } else { "relation-chip" },
                                                     title: "{dep.title}",
-                                                    onclick: move |_| selected.set(Some(dep_id)),
+                                                    onclick: move |_| {
+                                                        selected.set(Some(dep_id));
+                                                        focused.set(Some(dep_id));
+                                                        focused_edge.set(None);
+                                                    },
                                                     if dep_done {
                                                         Icon { name: "check", size: 11 }
                                                     } else {
@@ -1054,7 +1119,7 @@ fn GraphListView(
     );
     rsx! {
         div { class: "graph-list-shell",
-            if !edge_views.is_empty() || can_undo {
+            if !edge_views.is_empty() || can_undo || focus_active {
                 div { class: "graph-legend graph-list-legend",
                     if !edge_views.is_empty() {
                         span { class: "legend-title", {tr("依赖线", "Dependency lines")} }
@@ -1082,6 +1147,21 @@ fn GraphListView(
                             {tr("回退", "Undo")}
                         }
                     }
+                    if focus_active {
+                        button {
+                            class: "graph-list-clear",
+                            r#type: "button",
+                            title: tr("取消聚焦", "Clear focus"),
+                            aria_label: tr("取消聚焦", "Clear focus"),
+                            onclick: move |_| {
+                                focused.set(None);
+                                focused_edge.set(None);
+                                tap_target.set(None);
+                            },
+                            Icon { name: "close", size: 13 }
+                            {tr("取消聚焦", "Clear focus")}
+                        }
+                    }
                 }
             }
             div { class: "graph-list", style: "{list_style}",
@@ -1100,6 +1180,25 @@ fn GraphListView(
                                     cx: "{edge.port.0}",
                                     cy: "{edge.port.1}",
                                     r: "2.6",
+                                }
+                                path {
+                                    class: "graph-list-edge-hit",
+                                    d: "{edge.path}",
+                                    onclick: {
+                                        let source_id = edge.source_id;
+                                        let target_id = edge.target_id;
+                                        move |event| {
+                                            event.stop_propagation();
+                                            selected.set(None);
+                                            focused.set(None);
+                                            tap_target.set(None);
+                                            if focused_edge() == Some((source_id, target_id)) {
+                                                focused_edge.set(None);
+                                            } else {
+                                                focused_edge.set(Some((source_id, target_id)));
+                                            }
+                                        }
+                                    },
                                 }
                             }
                         }
@@ -1133,6 +1232,15 @@ fn GraphListView(
                         }
                         if todo.external {
                             row_class.push_str(" external");
+                        }
+                        if focus_active {
+                            if focused_task == Some(todo_id) {
+                                row_class.push_str(" focused");
+                            } else if related_ids.contains(&todo_id) {
+                                row_class.push_str(" related");
+                            } else {
+                                row_class.push_str(" dimmed");
+                            }
                         }
                         let status = if completed {
                             tr("已完成", "Done").to_string()
@@ -1180,14 +1288,6 @@ fn GraphListView(
                                     .join(", ")
                             ),
                         );
-                        let cross_label = if cross_projects.len() == 1 {
-                            cross_projects[0].0.clone()
-                        } else {
-                            tf(
-                                format!("{} 个项目", cross_projects.len()),
-                                format!("{} projects", cross_projects.len()),
-                            )
-                        };
                         let toggle_title = if completed {
                             tr("恢复为待办", "Reopen").to_string()
                         } else if blocked_count > 0 {
@@ -1214,7 +1314,7 @@ fn GraphListView(
                             format!("{pre_count} prerequisites, {dep_count} dependents"),
                         );
                         let deps_label = tf(
-                            format!("{pre_count} 前置 · {dep_count} 后续"),
+                            format!("{pre_count}前置 · {dep_count}后续"),
                             format!("{pre_count} req · {dep_count} next"),
                         );
                         let todo_for_edit = todo.clone();
@@ -1227,10 +1327,35 @@ fn GraphListView(
                                     r#type: "button",
                                     title: "{title}",
                                     aria_label: tf(
-                                        format!("查看「{}」的依赖详情", title),
-                                        format!("View dependency details for {}", title),
+                                        format!("聚焦「{}」的依赖，双击查看详情", title),
+                                        format!("Focus dependencies for {}, double-tap for details", title),
                                     ),
-                                    onclick: move |_| selected.set(Some(todo_id)),
+                                    onclick: move |event| {
+                                        event.stop_propagation();
+                                        let from_keyboard = event
+                                            .data()
+                                            .try_as_web_event()
+                                            .is_some_and(|web_event| web_event.detail() == 0);
+                                        let now = js_sys::Date::now();
+                                        let second_tap =
+                                            tap_target() == Some(todo_id) && now - tap_at() < 450.0;
+                                        if from_keyboard || second_tap {
+                                            tap_target.set(None);
+                                            focused_edge.set(None);
+                                            focused.set(Some(todo_id));
+                                            selected.set(Some(todo_id));
+                                        } else {
+                                            tap_target.set(Some(todo_id));
+                                            tap_at.set(now);
+                                            selected.set(None);
+                                            focused_edge.set(None);
+                                            if focused() == Some(todo_id) {
+                                                focused.set(None);
+                                            } else {
+                                                focused.set(Some(todo_id));
+                                            }
+                                        }
+                                    },
                                     div { class: "graph-list-title-row",
                                         span { class: "node-state", aria_hidden: "true",
                                             if completed {
@@ -1240,6 +1365,14 @@ fn GraphListView(
                                             }
                                         }
                                         span { class: "graph-list-title", "{title}" }
+                                        if !cross_projects.is_empty() {
+                                            span {
+                                                class: "graph-list-cross",
+                                                title: "{cross_title}",
+                                                aria_label: "{cross_title}",
+                                                Icon { name: "external", size: 12 }
+                                            }
+                                        }
                                         if at_risk {
                                             span {
                                                 class: "graph-list-risk",
@@ -1264,14 +1397,6 @@ fn GraphListView(
                                             span { class: "node-due due-{due_state}", "{label}" }
                                         }
                                         span { class: "node-status", "{status}" }
-                                        if !cross_projects.is_empty() {
-                                            span {
-                                                class: "graph-list-cross",
-                                                title: "{cross_title}",
-                                                Icon { name: "external", size: 10 }
-                                                span { "{cross_label}" }
-                                            }
-                                        }
                                         if pre_count > 0 || dep_count > 0 {
                                             span {
                                                 class: "graph-list-deps",

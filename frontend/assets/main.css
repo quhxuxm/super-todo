@@ -7178,7 +7178,8 @@ button:focus-visible {
     margin-bottom: 10px;
 }
 
-.graph-list-undo {
+.graph-list-undo,
+.graph-list-clear {
     display: inline-flex;
     align-items: center;
     gap: 5px;
@@ -7194,14 +7195,23 @@ button:focus-visible {
     white-space: nowrap;
 }
 
-.graph-list-undo:hover {
+.graph-list-clear {
+    color: var(--t-accent, #cf512b);
+}
+
+.graph-list-undo + .graph-list-clear {
+    margin-left: 6px;
+}
+
+.graph-list-undo:hover,
+.graph-list-clear:hover {
     background: var(--t-surface-2, #f2ece3);
     color: var(--t-text, #413a31);
 }
 
 .graph-list {
     --rail-w: 0px;
-    --list-row-h: 82px;
+    --list-row-h: 92px;
     --list-row-gap: 10px;
     position: relative;
     padding-left: var(--rail-w);
@@ -7221,6 +7231,29 @@ button:focus-visible {
     stroke-width: 2;
     stroke-linecap: round;
     stroke-linejoin: round;
+    transition: opacity 0.16s ease, stroke-width 0.16s ease;
+}
+
+.graph-list-edge.dimmed {
+    opacity: 0.16;
+}
+
+.graph-list-edge.related {
+    stroke-width: 2.6;
+}
+
+.graph-list-edge.selected {
+    stroke-width: 3.2;
+}
+
+.graph-list-edge-hit {
+    fill: none;
+    stroke: transparent;
+    stroke-width: 18;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    pointer-events: stroke;
+    cursor: pointer;
 }
 
 .graph-list-edge.done {
@@ -7271,6 +7304,23 @@ button:focus-visible {
     background: var(--t-surface, #fffdf9);
     box-shadow: 0 6px 16px rgba(57, 45, 32, 0.06);
     color: var(--t-text, #28241f);
+    transition: opacity 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.graph-list-row.dimmed {
+    opacity: 0.3;
+}
+
+.graph-list-row.related {
+    border-color: var(--t-accent, #e8663d);
+    box-shadow: 0 0 0 2px var(--t-accent-ring, rgba(232, 102, 61, 0.16)),
+        0 6px 16px rgba(57, 45, 32, 0.06);
+}
+
+.graph-list-row.focused {
+    border-color: var(--t-accent, #e8663d);
+    box-shadow: 0 0 0 3px var(--t-accent-ring, rgba(232, 102, 61, 0.22)),
+        0 10px 22px rgba(57, 45, 32, 0.12);
 }
 
 .graph-list-row:last-child {
@@ -7308,7 +7358,7 @@ button:focus-visible {
 
 .graph-list-title-row {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 6px;
     min-width: 0;
 }
@@ -7316,19 +7366,21 @@ button:focus-visible {
 .graph-list-title-row .node-state {
     width: 18px;
     height: 18px;
-    margin-top: 0;
+    margin-top: 1px;
 }
 
 .graph-list-title {
+    display: -webkit-box;
     flex: 1 1 auto;
     min-width: 0;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: 14px;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    font-size: 13.5px;
     font-weight: 600;
-    line-height: 1.3;
+    line-height: 1.35;
     color: inherit;
+    word-break: break-word;
 }
 
 .graph-list-row.state-completed .graph-list-title {
@@ -7366,13 +7418,23 @@ button:focus-visible {
     flex: none;
 }
 
-.graph-list-cross,
+.graph-list-cross {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    background: var(--t-accent-soft, #e8eefb);
+    color: var(--t-accent, #4f78d8);
+}
+
 .graph-list-deps {
     display: inline-flex;
     align-items: center;
     gap: 3px;
     min-width: 0;
-    max-width: 104px;
     overflow: hidden;
     white-space: nowrap;
     font-size: 10.5px;
@@ -7380,12 +7442,9 @@ button:focus-visible {
     color: var(--t-muted, #867c6e);
 }
 
-.graph-list-cross {
-    color: var(--t-accent, #4f78d8);
-}
-
-.graph-list-cross span,
 .graph-list-deps span {
+    flex: 0 1 auto;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
