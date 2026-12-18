@@ -1005,53 +1005,212 @@
   const GRAPH_FONT = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", sans-serif';
   const GRAPH_NODE_W = 236;
   const GRAPH_NODE_H = 112;
-  const GRAPH_EXPORT_LIGHT_PALETTE = {
-    card: "#fffdf9", text: "#28241f", muted: "#867c6e", border: "#e3d8ca",
-    completedBg: "#f3faf6", completedBorder: "#a9d2bc", completedChip: "#e0f1e8", completedText: "#33735a",
-    blockedBg: "#fff9f0", blockedBorder: "#e8c994", blockedChip: "#f8ead2", blockedText: "#8f6118",
-    readyChip: "#eff3f9", readyText: "#586e9a", dueBg: "#f2ece3",
-    done: "#5f9f80", blocking: "#d4874f", risk: "#d3543b", critical: "#7b6bd6",
-    criticalRing: "rgba(123, 107, 214, 0.2)",
-    project: "#7b6bd6", projectDone: "#5f9f80", projectBg: "#f0eafc", projectText: "#6a4fa3",
-    ext: "#0b6bcb", extBg: "#e4f1fd", extBadge: "#0b6bcb", extText: "#ffffff",
-    flagBg: "#fbe1d9", flagText: "#bf482b", riskBg: "#fff8f5",
-  };
-  const GRAPH_EXPORT_DARK_PALETTE = {
-    card: "#161b22", text: "#e6edf3", muted: "#8b949e", border: "#30363d",
-    completedBg: "#12251c", completedBorder: "#3fb950", completedChip: "rgba(63, 185, 80, 0.2)", completedText: "#56d364",
-    blockedBg: "#241c0f", blockedBorder: "#d29922", blockedChip: "rgba(210, 153, 34, 0.22)", blockedText: "#e3b341",
-    readyChip: "rgba(88, 110, 154, 0.28)", readyText: "#a5b8d8", dueBg: "#21262d",
-    done: "#3fb950", blocking: "#d29922", risk: "#f85149", critical: "#a78bfa",
-    criticalRing: "rgba(167, 139, 250, 0.28)",
-    project: "#a78bfa", projectDone: "#3fb950", projectBg: "rgba(167, 139, 250, 0.18)", projectText: "#d2c4ff",
-    ext: "#6bb6f5", extBg: "#13263a", extBadge: "#1976d2", extText: "#ffffff",
-    flagBg: "rgba(248, 81, 73, 0.28)", flagText: "#ff7b72", riskBg: "#2a1717",
-  };
-  const GRAPH_EXPORT_BG = {
-    paper: "#f8f4ed",
-    "github-light": "#ffffff",
-    "vscode-light": "#ffffff",
-    "github-dark": "#0d1117",
-    "vscode-dark": "#1e1e1e",
-  };
-  const GRAPH_EXPORT_DARK = {
-    paper: false,
-    "github-light": false,
-    "vscode-light": false,
-    "github-dark": true,
-    "vscode-dark": true,
-  };
+  // Reads the palette straight from the stylesheet so the exported PNG matches
+  // the current theme (paper, GitHub/VSCode light and dark) and state colours.
+  function createGraphPaletteProbe() {
+    const host = document.createElement("div");
+    host.style.cssText =
+      "position:absolute;left:-99999px;top:0;width:400px;height:300px;visibility:hidden;pointer-events:none;";
+    document.body.appendChild(host);
+    const computed = (el, pseudo) => getComputedStyle(el, pseudo || null);
+    const add = (tag, cls, parent, text) => {
+      const el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (text !== undefined) el.textContent = text;
+      (parent || host).appendChild(el);
+      return el;
+    };
+    const parseColor = (value) => {
+      const match = /rgba?\(([^)]+)\)/i.exec(String(value || ""));
+      if (!match) return null;
+      const parts = match[1]
+        .split(/[,\s/]+/)
+        .filter(Boolean)
+        .map(Number);
+      if (parts.length < 3 || parts.slice(0, 4).some((n) => Number.isNaN(n))) return null;
+      return [parts[0], parts[1], parts[2], parts.length > 3 ? parts[3] : 1];
+    };
+    const formatColor = (color) => {
+      const a = Math.max(0, Math.min(1, color[3]));
+      if (a >= 0.999) {
+        return `rgb(${Math.round(color[0])}, ${Math.round(color[1])}, ${Math.round(color[2])})`;
+      }
+      return `rgba(${Math.round(color[0])}, ${Math.round(color[1])}, ${Math.round(color[2])}, ${a.toFixed(3)})`;
+    };
+    const effectiveBg = (el) => {
+      const style = computed(el);
+      const base = parseColor(style.backgroundColor) || [0, 0, 0, 0];
+      const image = style.backgroundImage || "none";
+      if (image === "none" || image === "") return formatColor(base);
+      const match = /rgba?\([^)]+\)/i.exec(image);
+      const top = match ? parseColor(match[0]) : null;
+      if (!top || top[3] <= 0) return formatColor(base);
+      const alpha = top[3];
+      const outAlpha = alpha + base[3] * (1 - alpha);
+      if (outAlpha <= 0) return formatColor(base);
+      const mix = (i) => (top[i] * alpha + base[i] * base[3] * (1 - alpha)) / outAlpha;
+      return formatColor([mix(0), mix(1), mix(2), outAlpha]);
+    };
+    const firstColor = (value) => {
+      const match = /rgba?\([^)]+\)/i.exec(String(value || ""));
+      return match ? match[0] : null;
+    };
+    const nodeProbe = (classes) => {
+      const el = add("button", "graph-node " + classes, host);
+      const title = add("span", "node-title", el, "Title");
+      const meta = add("div", "node-meta", el);
+      const status = add("span", "node-status", el, "Status");
+      const due = add("span", "node-due", el, "Due");
+      const state = add("span", "node-state", el);
+      const risk = add("span", "node-risk-flag", el);
+      const ext = add("span", "node-external", el, "Ext");
+      return { el, title, meta, status, due, state, risk, ext };
+    };
+
+    const ready = nodeProbe("state-ready");
+    const completed = nodeProbe("state-completed");
+    const blocked = nodeProbe("state-blocked");
+    const external = nodeProbe("state-ready external");
+    const atRisk = nodeProbe("state-ready at-risk");
+    const critical = nodeProbe("state-ready critical");
+    const criticalDimmed = nodeProbe("state-ready critical-dimmed");
+    const dueToday = add("span", "node-due due-today", ready.el, "Today");
+    const dueOverdue = add("span", "node-due due-overdue", ready.el, "Overdue");
+
+    const projectEl = add("button", "graph-node graph-project", host);
+    const projectIcon = add("span", "project-node-icon", projectEl);
+    const projectTitle = add("span", "node-title project-node-title", projectEl, "Project");
+    const projectBadge = add("span", "project-node-badge", projectEl, "Other");
+    const projectWaiting = add("span", "node-status project-node-waiting", projectEl, "1 task");
+    const projectPrereq = add("span", "node-due project-node-prereq", projectEl, "1 prereq");
+
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    host.appendChild(svg);
+    const readEdge = (classes) => {
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("class", "graph-edge " + classes);
+      svg.appendChild(path);
+      const arrow = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      arrow.setAttribute("class", "graph-arrow " + classes);
+      svg.appendChild(arrow);
+      const ps = computed(path);
+      const as = computed(arrow);
+      const dashText = ps.strokeDasharray;
+      const dash =
+        dashText && dashText !== "none"
+          ? dashText
+              .split(/[,\s]+/)
+              .map(Number)
+              .filter((n) => !Number.isNaN(n))
+          : [];
+      const edgeOpacity = parseFloat(ps.opacity);
+      const arrowOpacity = parseFloat(as.opacity);
+      return {
+        stroke: ps.stroke,
+        fill: as.fill && as.fill !== "none" ? as.fill : ps.stroke,
+        opacity: Number.isNaN(edgeOpacity) ? 0.78 : edgeOpacity,
+        arrowOpacity: Number.isNaN(arrowOpacity) ? 1 : arrowOpacity,
+        width: parseFloat(ps.strokeWidth) || 2,
+        dash,
+      };
+    };
+    const edgeCache = new Map();
+    const edgeStyle = (edge) => {
+      const classes = [edge.done ? "edge-done" : "edge-blocking"];
+      if (edge.critical) classes.push("critical");
+      else if (edge.dimmed) classes.push("critical-dimmed");
+      if (edge.project) classes.push("edge-project");
+      if (edge.risk) classes.push("is-risk");
+      const key = classes.join(" ");
+      if (!edgeCache.has(key)) edgeCache.set(key, readEdge(key));
+      return edgeCache.get(key);
+    };
+
+    const readyStateStyle = computed(ready.state);
+    const completedStateStyle = computed(completed.state);
+    const blockedStateStyle = computed(blocked.state);
+    const readyBorderWidth = parseFloat(computed(ready.el).borderTopWidth) || 1.5;
+    const dimmedOpacity = parseFloat(computed(criticalDimmed.el).opacity);
+    const pal = {
+      bg: effectiveBg(add("div", "graph-scroll", host)),
+      card: effectiveBg(ready.el),
+      text: computed(ready.title).color,
+      muted: computed(ready.meta).color,
+      border: computed(ready.el).borderTopColor,
+      borderWidth: readyBorderWidth,
+      completedBg: effectiveBg(completed.el),
+      completedBorder: computed(completed.el).borderTopColor,
+      completedTitle: computed(completed.title).color,
+      completedStrike: computed(completed.title).textDecorationColor,
+      blockedBg: effectiveBg(blocked.el),
+      blockedBorder: computed(blocked.el).borderTopColor,
+      completedChip: computed(completed.status).backgroundColor,
+      completedText: computed(completed.status).color,
+      blockedChip: computed(blocked.status).backgroundColor,
+      blockedText: computed(blocked.status).color,
+      readyChip: computed(ready.status).backgroundColor,
+      readyText: computed(ready.status).color,
+      externalStatusBg: computed(external.status).backgroundColor,
+      externalStatusText: computed(external.status).color,
+      dueBg: computed(ready.due).backgroundColor,
+      dueText: computed(ready.due).color,
+      dueTodayBg: computed(dueToday).backgroundColor,
+      dueTodayText: computed(dueToday).color,
+      dueOverdueBg: computed(dueOverdue).backgroundColor,
+      dueOverdueText: computed(dueOverdue).color,
+      readyStateBg: readyStateStyle.backgroundColor,
+      readyStateBorder: readyStateStyle.borderTopColor,
+      readyStateDot: computed(ready.state, "::after").backgroundColor,
+      completedStateBg: completedStateStyle.backgroundColor,
+      completedStateBorder: completedStateStyle.borderTopColor,
+      completedStateFg: completedStateStyle.color,
+      blockedStateBg: blockedStateStyle.backgroundColor,
+      blockedStateBorder: blockedStateStyle.borderTopColor,
+      blockedStateFg: blockedStateStyle.color,
+      externalBg: effectiveBg(external.el),
+      externalBorder: computed(external.el).borderTopColor,
+      externalBorderWidth: parseFloat(computed(external.el).borderTopWidth) || 2,
+      extBadge: computed(external.ext).backgroundColor,
+      extText: computed(external.ext).color,
+      atRiskBg: effectiveBg(atRisk.el),
+      atRiskBorder: computed(atRisk.el).borderTopColor,
+      flagBg: computed(ready.risk).backgroundColor,
+      flagText: computed(ready.risk).color,
+      criticalBorder: computed(critical.el).borderTopColor,
+      criticalRing: firstColor(computed(critical.el).boxShadow) || "rgba(123, 107, 214, 0.16)",
+      dimmedOpacity: Number.isNaN(dimmedOpacity) ? 0.2 : dimmedOpacity,
+      nodeShadow: firstColor(computed(ready.el).boxShadow) || "rgba(30, 22, 12, 0.10)",
+      projectBg: effectiveBg(projectEl),
+      projectBorder: computed(projectEl).borderTopColor,
+      projectText: computed(projectTitle).color,
+      projectIconBg: computed(projectIcon).backgroundColor,
+      projectBadgeBg: computed(projectBadge).backgroundColor,
+      projectBadgeText: computed(projectBadge).color,
+      projectWaitingBg: computed(projectWaiting).backgroundColor,
+      projectWaitingText: computed(projectWaiting).color,
+      projectPrereqBg: computed(projectPrereq).backgroundColor,
+      projectPrereqText: computed(projectPrereq).color,
+      doneColor: readEdge("edge-done").stroke,
+      blockingColor: readEdge("edge-blocking").stroke,
+      riskColor: readEdge("edge-blocking is-risk").stroke,
+      criticalColor: readEdge("edge-blocking critical").stroke,
+      projectColor: readEdge("edge-blocking edge-project").stroke,
+    };
+    return {
+      pal,
+      edgeStyle,
+      dispose: () => host.remove(),
+    };
+  }
 
   window.__superTodoGraphPng = function (payloadJson) {
+    const probe = createGraphPaletteProbe();
     try {
       const data = JSON.parse(payloadJson);
       const nodes = Array.isArray(data.nodes) ? data.nodes : [];
       const edges = Array.isArray(data.edges) ? data.edges : [];
       const english = document.documentElement.lang === "en";
-      const domTheme = (document.documentElement.dataset.theme || "").trim();
-      const themeId = Object.prototype.hasOwnProperty.call(GRAPH_EXPORT_BG, domTheme) ? domTheme : "paper";
-      const base = GRAPH_EXPORT_DARK[themeId] ? GRAPH_EXPORT_DARK_PALETTE : GRAPH_EXPORT_LIGHT_PALETTE;
-      const pal = Object.assign({ bg: GRAPH_EXPORT_BG[themeId] }, base);
+      const pal = probe.pal;
       const PAD = 36, HEAD = 92, LEGEND = 46, R = 16;
       let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
       for (const node of nodes) {
@@ -1130,49 +1289,41 @@
       ctx.save();
       ctx.translate(ox, oy);
 
-      // edges first, mirroring the graph's style precedence
+      // edges first, using the same computed styles as the live SVG edges
       for (const edge of edges) {
-        let color = edge.done ? pal.done : pal.blocking;
-        let lineWidth = 2;
-        let dash = edge.done ? [] : [5, 5];
-        let alpha = 0.78;
-        if (edge.project) {
-          color = edge.done ? pal.projectDone : pal.project;
-          lineWidth = 2;
-          dash = [2, 5];
-          alpha = 0.9;
-        }
-        if (edge.critical) { color = pal.critical; lineWidth = 3; dash = []; alpha = 1; }
-        if (edge.risk && !(edge.project && edge.done)) { color = pal.risk; lineWidth = 3; dash = [7, 4]; alpha = 1; }
-        if (edge.dimmed) alpha = 0.12;
+        const style = probe.edgeStyle(edge);
         ctx.save();
-        ctx.globalAlpha = alpha;
-        ctx.strokeStyle = color;
-        ctx.fillStyle = color;
-        ctx.lineWidth = lineWidth;
+        ctx.globalAlpha = style.opacity;
+        ctx.strokeStyle = style.stroke;
+        ctx.lineWidth = style.width;
         ctx.lineCap = "round";
-        ctx.setLineDash(dash);
+        ctx.setLineDash(style.dash);
         if (edge.path) ctx.stroke(new Path2D(edge.path));
-        ctx.setLineDash([]);
-        if (edge.arrow) ctx.fill(new Path2D(edge.arrow));
         ctx.restore();
+        if (edge.arrow) {
+          ctx.save();
+          ctx.globalAlpha = style.arrowOpacity;
+          ctx.fillStyle = style.fill;
+          ctx.fill(new Path2D(edge.arrow));
+          ctx.restore();
+        }
       }
 
       for (const node of nodes) {
         const x = node.x, y = node.y, w = GRAPH_NODE_W, h = GRAPH_NODE_H;
         ctx.save();
-        ctx.globalAlpha = node.dimmed ? 0.24 : 1;
+        ctx.globalAlpha = node.dimmed ? pal.dimmedOpacity : 1;
         if (node.project) {
           ctx.save();
-          ctx.shadowColor = "rgba(30, 22, 12, 0.10)";
+          ctx.shadowColor = pal.nodeShadow;
           ctx.shadowBlur = 14;
           ctx.shadowOffsetY = 4;
           roundRect(x, y, w, h, R);
-          ctx.fillStyle = pal.card;
+          ctx.fillStyle = pal.projectBg;
           ctx.fill();
           ctx.restore();
           roundRect(x, y, w, h, R);
-          ctx.strokeStyle = node.color || pal.project;
+          ctx.strokeStyle = node.color || pal.projectBorder;
           ctx.lineWidth = 2;
           ctx.setLineDash([6, 4]);
           ctx.stroke();
@@ -1180,11 +1331,11 @@
 
           // project glyph
           roundRect(x + 13, y + 12, 20, 20, 6);
-          ctx.fillStyle = pal.projectBg;
+          ctx.fillStyle = pal.projectIconBg;
           ctx.fill();
           ctx.beginPath();
           ctx.arc(x + 23, y + 22, 4.6, 0, Math.PI * 2);
-          ctx.fillStyle = node.color || pal.project;
+          ctx.fillStyle = node.color || pal.projectBorder;
           ctx.fill();
 
           // badge
@@ -1194,9 +1345,9 @@
           const badgeW = ctx.measureText(label).width + 16;
           const bx = x + w - 9 - badgeW, by = y + 9;
           roundRect(bx, by, badgeW, 18, 9);
-          ctx.fillStyle = pal.projectBg;
+          ctx.fillStyle = pal.projectBadgeBg;
           ctx.fill();
-          ctx.fillStyle = pal.projectText;
+          ctx.fillStyle = pal.projectBadgeText;
           ctx.textAlign = "left";
           ctx.textBaseline = "middle";
           ctx.fillText(label, bx + 8, by + 9.6);
@@ -1208,7 +1359,7 @@
           ctx.font = "700 13px " + GRAPH_FONT;
           ctx.textAlign = "left";
           ctx.textBaseline = "top";
-          ctx.fillStyle = pal.text;
+          ctx.fillStyle = pal.projectText;
           wrapTitle(node.title || "", titleMax).forEach((line, i) => {
             ctx.fillText(line, titleX, y + 13 + i * 18.5);
           });
@@ -1223,9 +1374,9 @@
           ctx.font = "700 10.5px " + GRAPH_FONT;
           let pw = ctx.measureText(waitingText).width + 14;
           roundRect(cursor, chipY, pw, 17, 8.5);
-          ctx.fillStyle = pal.projectBg;
+          ctx.fillStyle = pal.projectWaitingBg;
           ctx.fill();
-          ctx.fillStyle = pal.projectText;
+          ctx.fillStyle = pal.projectWaitingText;
           ctx.fillText(waitingText, cursor + 7, chipY + 9);
           cursor += pw + 6;
           if (node.prerequisites) {
@@ -1233,25 +1384,29 @@
               ? node.prerequisites + (node.prerequisites === 1 ? " prerequisite" : " prerequisites")
               : node.prerequisites + " 个前置任务";
             ctx.font = "500 10.5px " + GRAPH_FONT;
-            ctx.fillStyle = pal.muted;
+            ctx.fillStyle = pal.projectPrereqText;
             ctx.fillText(fitText(preText, x + w - 13 - cursor), cursor + 2, chipY + 9);
           }
           ctx.restore();
           continue;
         }
+        let border = pal.border, fill = pal.card, borderWidth = pal.borderWidth;
+        if (node.state === "completed") { border = pal.completedBorder; fill = pal.completedBg; }
+        else if (node.state === "blocked") { border = pal.blockedBorder; fill = pal.blockedBg; }
+        if (node.external) {
+          border = pal.externalBorder;
+          fill = pal.externalBg;
+          borderWidth = pal.externalBorderWidth;
+        }
+        if (node.atRisk) { border = pal.atRiskBorder; fill = pal.atRiskBg; }
         if (node.critical) {
           roundRect(x - 4, y - 4, w + 8, h + 8, R + 4);
           ctx.fillStyle = pal.criticalRing;
           ctx.fill();
+          border = pal.criticalBorder;
         }
-        let border = pal.border, fill = pal.card, borderWidth = 1.5;
-        if (node.state === "completed") { border = pal.completedBorder; fill = pal.completedBg; }
-        else if (node.state === "blocked") { border = pal.blockedBorder; fill = pal.blockedBg; }
-        if (node.external) { border = pal.ext; fill = pal.extBg; borderWidth = 2; }
-        if (node.atRisk) { border = pal.risk; fill = pal.riskBg; borderWidth = 1.5; }
-        if (node.critical) { border = pal.critical; }
         ctx.save();
-        ctx.shadowColor = "rgba(30, 22, 12, 0.10)";
+        ctx.shadowColor = pal.nodeShadow;
         ctx.shadowBlur = 14;
         ctx.shadowOffsetY = 4;
         roundRect(x, y, w, h, R);
@@ -1269,28 +1424,42 @@
 
         // state glyph
         const stateX = x + 13, stateY = y + 12;
-        if (node.state === "completed" || node.state === "blocked") {
+        const glyphX = stateX + 10, glyphY = stateY + 10;
+        const glyphBg = node.state === "completed"
+          ? pal.completedStateBg
+          : node.state === "blocked" ? pal.blockedStateBg : pal.readyStateBg;
+        const glyphBorder = node.state === "completed"
+          ? pal.completedStateBorder
+          : node.state === "blocked" ? pal.blockedStateBorder : pal.readyStateBorder;
+        const glyphFg = node.state === "completed"
+          ? pal.completedStateFg
+          : node.state === "blocked" ? pal.blockedStateFg : pal.readyStateDot;
+        ctx.beginPath();
+        ctx.arc(glyphX, glyphY, 9.5, 0, Math.PI * 2);
+        ctx.fillStyle = glyphBg;
+        ctx.fill();
+        ctx.strokeStyle = glyphBorder;
+        ctx.lineWidth = 1.6;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.stroke();
+        if (node.state === "completed") {
           ctx.beginPath();
-          ctx.arc(stateX + 10, stateY + 10, 9.5, 0, Math.PI * 2);
-          ctx.fillStyle = node.state === "completed" ? pal.completedChip : pal.blockedChip;
+          ctx.moveTo(glyphX - 4.4, glyphY + 0.6);
+          ctx.lineTo(glyphX - 1.2, glyphY + 3.8);
+          ctx.lineTo(glyphX + 4.6, glyphY - 2.4);
+          ctx.stroke();
+        } else if (node.state === "blocked") {
+          roundRect(glyphX - 4, glyphY - 0.8, 8, 7, 1.4);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(glyphX, glyphY - 0.6, 3, Math.PI, 0);
+          ctx.stroke();
+        } else {
+          ctx.beginPath();
+          ctx.arc(glyphX, glyphY, 3.4, 0, Math.PI * 2);
+          ctx.fillStyle = glyphFg;
           ctx.fill();
-          ctx.strokeStyle = node.state === "completed" ? pal.completedText : pal.blockedText;
-          ctx.lineWidth = 1.6;
-          ctx.lineCap = "round";
-          ctx.lineJoin = "round";
-          if (node.state === "completed") {
-            ctx.beginPath();
-            ctx.moveTo(stateX + 5.6, stateY + 10.6);
-            ctx.lineTo(stateX + 8.8, stateY + 13.8);
-            ctx.lineTo(stateX + 14.6, stateY + 7.6);
-            ctx.stroke();
-          } else {
-            roundRect(stateX + 6, stateY + 9.2, 8, 7, 1.4);
-            ctx.stroke();
-            ctx.beginPath();
-            ctx.arc(stateX + 10, stateY + 9.4, 3, Math.PI, 0);
-            ctx.stroke();
-          }
         }
 
         // badges on the top-right corner
@@ -1360,14 +1529,14 @@
         ctx.font = "600 13px " + GRAPH_FONT;
         ctx.textAlign = "left";
         ctx.textBaseline = "top";
-        ctx.fillStyle = node.state === "completed" ? pal.muted : pal.text;
+        ctx.fillStyle = node.state === "completed" ? pal.completedTitle : pal.text;
         const titleLines = wrapTitle(node.title || "", titleMax);
         titleLines.forEach((line, i) => {
           const ty = y + 13 + i * 18.5;
           ctx.fillText(line, titleX, ty);
           if (node.state === "completed") {
             const tw = ctx.measureText(line).width;
-            ctx.strokeStyle = pal.muted;
+            ctx.strokeStyle = pal.completedStrike;
             ctx.lineWidth = 1;
             ctx.beginPath();
             ctx.moveTo(titleX, ty + 8.6);
@@ -1394,10 +1563,18 @@
           ctx.font = "600 10.5px " + GRAPH_FONT;
           const text = fitText(node.due, w - 26 - 60);
           const pw = ctx.measureText(text).width + 14;
+          let dueBg = pal.dueBg, dueText = pal.dueText;
+          if (node.dueState === "overdue") {
+            dueBg = pal.dueOverdueBg;
+            dueText = pal.dueOverdueText;
+          } else if (node.dueState === "today") {
+            dueBg = pal.dueTodayBg;
+            dueText = pal.dueTodayText;
+          }
           roundRect(cursor, chipY, pw, 17, 8.5);
-          ctx.fillStyle = pal.dueBg;
+          ctx.fillStyle = dueBg;
           ctx.fill();
-          ctx.fillStyle = pal.muted;
+          ctx.fillStyle = dueText;
           ctx.fillText(text, cursor + 7, chipY + 9);
           cursor += pw + 6;
         }
@@ -1408,7 +1585,7 @@
           let chipBg = pal.readyChip, chipText = pal.readyText;
           if (node.state === "completed") { chipBg = pal.completedChip; chipText = pal.completedText; }
           else if (node.state === "blocked") { chipBg = pal.blockedChip; chipText = pal.blockedText; }
-          else if (node.external) { chipBg = pal.extBadge; chipText = pal.extText; }
+          else if (node.external) { chipBg = pal.externalStatusBg; chipText = pal.externalStatusText; }
           roundRect(cursor, chipY, pw, 17, 8.5);
           ctx.fillStyle = chipBg;
           ctx.fill();
@@ -1441,18 +1618,20 @@
         ctx.fillText(label, lx + 28, legendY + 1.5);
         lx += 28 + ctx.measureText(label).width + 18;
       };
-      legendLine(pal.done, [], english ? "Done" : "已完成");
-      legendLine(pal.blocking, [5, 5], english ? "Open" : "未完成");
-      legendLine(pal.risk, [7, 4], english ? "Risk" : "风险");
-      legendLine(pal.critical, [], english ? "Key" : "关键");
+      legendLine(pal.doneColor, [], english ? "Done" : "已完成");
+      legendLine(pal.blockingColor, [5, 5], english ? "Open" : "未完成");
+      legendLine(pal.riskColor, [7, 4], english ? "Risk" : "风险");
+      legendLine(pal.criticalColor, [], english ? "Key" : "关键");
       if (edges.some((edge) => edge.project)) {
-        legendLine(pal.project, [2, 5], english ? "Project" : "跨项目");
+        legendLine(pal.projectColor, [2, 5], english ? "Project" : "跨项目");
       }
       ctx.restore();
 
       return (canvas.toDataURL("image/png").split(",")[1] || "");
     } catch (_) {
       return "";
+    } finally {
+      probe.dispose();
     }
   };
 

@@ -2795,6 +2795,7 @@ fn GraphCanvasView(
                     "list": node.list_name,
                     "listColor": node.list_color,
                     "due": node.due_label,
+                    "dueState": node.due_state,
                     "status": node.status,
                     "state": if node.completed {
                         "completed"
