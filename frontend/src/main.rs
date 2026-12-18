@@ -9,12 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
 use super_todo_core::{
-    clean_todo_fields, direct_dependencies, direct_dependents, external_project_links,
-    filter_todos, graph_stats, list_open_count, project_graph_scope, view_counts,
-    would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView,
-    GithubSyncSettingsInput, Priority, RestoreCompletionInput, RestoreTodoInput, SyncDirection,
-    Todo, TodoCompletionState, TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, View,
-    ViewCounts, INBOX_LIST_ID,
+    clean_todo_fields, date_part, direct_dependencies, direct_dependents, external_project_links,
+    filter_todos, graph_stats, list_open_count, project_graph_scope, view_anchor_date,
+    view_counts, would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput,
+    GithubSyncConfigView, GithubSyncSettingsInput, Priority, RestoreCompletionInput,
+    RestoreTodoInput, SyncDirection, Todo, TodoCompletionState, TodoDependency, TodoList,
+    UpdateListInput, UpdateTodoInput, View, ViewCounts, INBOX_LIST_ID,
 };
 
 use components::composer::Composer;
@@ -2348,7 +2348,9 @@ fn view_header(
             let overdue = todos
                 .iter()
                 .filter(|todo| {
-                    !todo.completed && todo.due_date.as_deref().is_some_and(|due| due < today)
+                    !todo.completed
+                        && view_anchor_date(todo)
+                            .is_some_and(|anchor| date_part(anchor) < date_part(today))
                 })
                 .count();
             let due_today = counts.today.saturating_sub(overdue);
@@ -2501,12 +2503,18 @@ fn build_groups(view: &View, visible: &[Todo], today: &str, search_active: bool)
         View::Today => {
             let overdue: Vec<Todo> = visible
                 .iter()
-                .filter(|todo| todo.due_date.as_deref().is_some_and(|due| due < today))
+                .filter(|todo| {
+                    view_anchor_date(todo)
+                        .is_some_and(|anchor| date_part(anchor) < date_part(today))
+                })
                 .cloned()
                 .collect();
             let due_today: Vec<Todo> = visible
                 .iter()
-                .filter(|todo| todo.due_date.as_deref().is_some_and(|due| due >= today))
+                .filter(|todo| {
+                    view_anchor_date(todo)
+                        .is_some_and(|anchor| date_part(anchor) >= date_part(today))
+                })
                 .cloned()
                 .collect();
             if !overdue.is_empty() {
@@ -2535,8 +2543,8 @@ fn build_groups(view: &View, visible: &[Todo], today: &str, search_active: bool)
         View::Upcoming => {
             let mut by_due: BTreeMap<String, Vec<Todo>> = BTreeMap::new();
             for todo in visible {
-                if let Some(due) = todo.due_date.clone() {
-                    by_due.entry(due).or_default().push(todo.clone());
+                if let Some(anchor) = view_anchor_date(todo) {
+                    by_due.entry(anchor.to_string()).or_default().push(todo.clone());
                 }
             }
             for (due, todos) in by_due {

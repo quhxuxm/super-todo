@@ -406,6 +406,26 @@ pub fn time_part(value: &str) -> Option<&str> {
     }
 }
 
+/// Earliest date that governs Today / Upcoming placement for a task: its due
+/// date or its risk threshold, whichever falls first. A task without either
+/// date stays outside both views.
+pub fn view_anchor_date(todo: &Todo) -> Option<&str> {
+    match (todo.due_date.as_deref(), todo.risk_date.as_deref()) {
+        (Some(due), Some(risk)) => {
+            let due_day = date_part(due);
+            let risk_day = date_part(risk);
+            if risk_day < due_day || (risk_day == due_day && risk < due) {
+                Some(risk)
+            } else {
+                Some(due)
+            }
+        }
+        (Some(due), None) => Some(due),
+        (None, Some(risk)) => Some(risk),
+        (None, None) => None,
+    }
+}
+
 /// An unfinished task is at risk once its threshold *calendar day* is strictly
 /// in the past. Time-of-day does not change the risk badge, matching the
 /// day-based semantics of the "today"/"upcoming" views.
@@ -506,9 +526,9 @@ pub fn clean_color(raw: &str) -> Result<String, String> {
     Ok(color.to_ascii_uppercase())
 }
 
-/// Canonical ordering used everywhere tasks are displayed:
-/// open tasks first, ordered by due date (undated last), priority, then newest;
-/// completed tasks last, most recently completed first.
+/// Canonical ordering used everywhere tasks are displayed: open tasks first,
+/// ordered by the earliest of due date and risk threshold (undated last),
+/// priority, then newest; completed tasks last, most recently completed first.
 pub fn sort_todos(todos: &mut [Todo]) {
     todos.sort_by(|a, b| {
         a.completed.cmp(&b.completed).then_with(|| {
@@ -518,8 +538,8 @@ pub fn sort_todos(todos: &mut [Todo]) {
                     .cmp(&a.completed_at.unwrap_or(0))
                     .then_with(|| b.updated_at.cmp(&a.updated_at))
             } else {
-                let a_due = a.due_date.as_deref().unwrap_or("9999-12-31");
-                let b_due = b.due_date.as_deref().unwrap_or("9999-12-31");
+                let a_due = view_anchor_date(a).unwrap_or("9999-12-31");
+                let b_due = view_anchor_date(b).unwrap_or("9999-12-31");
                 a_due
                     .cmp(b_due)
                     .then_with(|| b.priority.rank().cmp(&a.priority.rank()))
@@ -546,20 +566,17 @@ impl View {
     pub fn matches(&self, todo: &Todo, today: &str) -> bool {
         match self {
             View::All => !todo.completed,
-            // "今天" intentionally includes overdue work so nothing slips through.
+            // "今天" intentionally includes overdue work (by either the due
+            // date or the risk threshold) so nothing slips through.
             View::Today => {
                 !todo.completed
-                    && todo
-                        .due_date
-                        .as_deref()
-                        .is_some_and(|due| date_part(due) <= date_part(today))
+                    && view_anchor_date(todo)
+                        .is_some_and(|anchor| date_part(anchor) <= date_part(today))
             }
             View::Upcoming => {
                 !todo.completed
-                    && todo
-                        .due_date
-                        .as_deref()
-                        .is_some_and(|due| date_part(due) > date_part(today))
+                    && view_anchor_date(todo)
+                        .is_some_and(|anchor| date_part(anchor) > date_part(today))
             }
             View::Completed => todo.completed,
             View::Graph => true,
@@ -608,10 +625,12 @@ pub fn view_counts(todos: &[Todo], today: &str) -> ViewCounts {
             continue;
         }
         counts.all += 1;
-        match todo.due_date.as_deref() {
-            Some(due) if date_part(due) <= date_part(today) => counts.today += 1,
-            Some(_) => counts.upcoming += 1,
-            None => {}
+        if let Some(anchor) = view_anchor_date(todo) {
+            if date_part(anchor) <= date_part(today) {
+                counts.today += 1;
+            } else {
+                counts.upcoming += 1;
+            }
         }
     }
     counts
@@ -841,6 +860,74 @@ mod tests {
             .map(|t| t.id)
             .collect();
         assert_eq!(list_ids, vec![3, 4]);
+    }
+
+    #[test]
+    fn risk_threshold_counts_in_today_and_upcoming_views() {
+        let mut risk_today = todo(
+            1,
+            "风险今天",
+            Priority::Medium,
+            Some("2026-12-20"),
+            INBOX_LIST_ID,
+        );
+        risk_today.risk_date = Some("2026-12-15".to_string());
+        let mut risk_upcoming = todo(
+            2,
+            "风险明天",
+            Priority::Medium,
+            Some("2026-12-20"),
+            INBOX_LIST_ID,
+        );
+        risk_upcoming.risk_date = Some("2026-12-16T09:00".to_string());
+        let mut risk_only_today = todo(3, "只有风险今天", Priority::Medium, None, INBOX_LIST_ID);
+        risk_only_today.risk_date = Some("2026-12-15T23:30".to_string());
+        let mut risk_only_upcoming = todo(4, "只有风险明天", Priority::Medium, None, 2);
+        risk_only_upcoming.risk_date = Some("2026-12-16T00:01".to_string());
+        let mut risk_past = todo(
+            5,
+            "风险已过",
+            Priority::High,
+            Some("2026-12-25"),
+            INBOX_LIST_ID,
+        );
+        risk_past.risk_date = Some("2026-12-14".to_string());
+        let mut done = todo(
+            6,
+            "已完成",
+            Priority::Medium,
+            Some("2026-12-20"),
+            INBOX_LIST_ID,
+        );
+        done.risk_date = Some("2026-12-14".to_string());
+        done.completed = true;
+        done.completed_at = Some(100);
+        let todos = vec![
+            risk_today,
+            risk_upcoming,
+            risk_only_today,
+            risk_only_upcoming,
+            risk_past,
+            done,
+        ];
+        let today = "2026-12-15";
+
+        let today_ids: Vec<i64> = filter_todos(&todos, &View::Today, "", today)
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(today_ids, vec![5, 1, 3]);
+
+        let upcoming_ids: Vec<i64> = filter_todos(&todos, &View::Upcoming, "", today)
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(upcoming_ids, vec![4, 2]);
+
+        let counts = view_counts(&todos, today);
+        assert_eq!(counts.today, 3);
+        assert_eq!(counts.upcoming, 2);
+        assert_eq!(counts.completed, 1);
     }
 
     #[test]
