@@ -1323,7 +1323,7 @@
           ctx.fill();
           ctx.restore();
           roundRect(x, y, w, h, R);
-          ctx.strokeStyle = node.color || pal.projectBorder;
+          ctx.strokeStyle = pal.projectBorder;
           ctx.lineWidth = 2;
           ctx.setLineDash([6, 4]);
           ctx.stroke();
