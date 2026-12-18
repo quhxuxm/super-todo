@@ -56,7 +56,7 @@ pub fn McpModal(
 
                 div { class: "mcp-actions",
                     button {
-                        class: "primary-btn",
+                        class: "btn-primary",
                         r#type: "button",
                         disabled: busy,
                         onclick: move |_| on_start.call(()),
@@ -70,7 +70,7 @@ pub fn McpModal(
                     }
                     if status.enabled {
                         button {
-                            class: "ghost-btn",
+                            class: "btn-secondary",
                             r#type: "button",
                             disabled: busy,
                             onclick: move |_| on_stop.call(()),
