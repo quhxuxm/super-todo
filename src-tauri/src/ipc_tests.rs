@@ -7,7 +7,7 @@
 //! window server or a GitHub token.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -125,11 +125,15 @@ fn tauri_ipc_smoke_test() {
     let database = Database::open(setup_dir.join("super-todo.db")).expect("open test database");
     let sync = GithubSyncStore::new(GithubSyncStore::config_path(&setup_dir));
     app.manage(AppState {
-        db: Mutex::new(database),
+        db: Arc::new(Mutex::new(database)),
         sync: Mutex::new(sync),
         sync_gate: tokio::sync::Mutex::new(()),
         data_dir: setup_dir,
         app_handle: None,
+        mcp: Mutex::new(McpRuntime {
+            port: 0,
+            cancel: None,
+        }),
     });
 
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())

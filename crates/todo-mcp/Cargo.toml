@@ -1,0 +1,26 @@
+[package]
+name = "super-todo-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "MCP server exposing Super Todo projects and tasks to AI agents"
+license = "MIT"
+
+[lib]
+name = "super_todo_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "super-todo-mcp"
+path = "src/main.rs"
+
+[dependencies]
+rmcp = { version = "3.16", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+axum = "0.8"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
+tokio-util = "0.7"
+time = { version = "0.3", features = ["local-offset", "formatting", "macros"] }
+super-todo-core = { path = "../todo-core", features = ["schema"] }
+super-todo-store = { path = "../todo-store" }

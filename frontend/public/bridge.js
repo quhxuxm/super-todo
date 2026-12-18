@@ -687,6 +687,10 @@
     function handle(cmd, args) {
       const syncResult = handleSync(cmd, args);
       if (syncResult !== undefined) return syncResult;
+      if (cmd === "external_change_stamp") return "";
+      if (cmd === "agent_mcp_status") return { enabled: false, port: 0, url: "" };
+      if (cmd === "agent_mcp_start_and_configure") return [{ enabled: false, port: 0, url: "" }, []];
+      if (cmd === "agent_mcp_stop") return { enabled: false, port: 0, url: "" };
 
       const db = load();
       if (!Array.isArray(db.dependencies)) db.dependencies = [];

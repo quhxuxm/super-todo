@@ -23,6 +23,7 @@ use components::graph::{
 };
 use components::icons::Icon;
 use components::language_modal::LanguageModal;
+use components::mcp_modal::McpModal;
 use components::modals::{
     ListFormValues, ModalHost, ModalState, Toast, ToastTone, ToastView, UndoAction,
 };
@@ -140,6 +141,9 @@ fn main() {
 fn App() -> Element {
     let mut snapshot = use_signal(|| None::<AppSnapshot>);
     let mut load_error = use_signal(|| None::<String>);
+    // Last change stamp observed from an external MCP write. The initial value
+    // is captured at startup so our own writes do not trigger a refresh loop.
+    let mut external_stamp = use_signal(String::new);
 
     let mut active_view = use_signal(|| View::All);
     let mut graph_project = use_signal(|| INBOX_LIST_ID);
@@ -178,6 +182,14 @@ fn App() -> Element {
     let mut theme = use_signal(|| Theme::Paper);
     let mut theme_modal_open = use_signal(|| false);
     let mut language_modal_open = use_signal(|| false);
+    let mut mcp_modal_open = use_signal(|| false);
+    let mut mcp_status = use_signal(|| api::McpStatus {
+        enabled: false,
+        port: 0,
+        url: String::new(),
+    });
+    let mut mcp_results = use_signal(Vec::<api::McpConfigResult>::new);
+    let mut mcp_busy = use_signal(|| false);
     let mut sync_modal_error = use_signal(|| None::<String>);
     let mut sync_saving = use_signal(|| false);
     let sync_running = use_signal(|| false);
@@ -198,6 +210,12 @@ fn App() -> Element {
                 load_error.set(None);
             }
             Err(message) => load_error.set(Some(message)),
+        }
+        if let Ok(stamp) = api::external_change_stamp().await {
+            external_stamp.set(stamp);
+        }
+        if let Ok(status) = api::agent_mcp_status().await {
+            mcp_status.set(status);
         }
         if let Ok(view) = api::github_sync_get_settings().await {
             let enabled = view.enabled;
@@ -238,6 +256,52 @@ fn App() -> Element {
         modal.set(Some(state));
     };
 
+    let mut start_mcp = move |_| {
+        if mcp_busy() {
+            return;
+        }
+        mcp_busy.set(true);
+        spawn(async move {
+            match api::agent_mcp_start_and_configure().await {
+                Ok((status, results)) => {
+                    mcp_status.set(status);
+                    mcp_results.set(results);
+                    push_toast(
+                        toast,
+                        tr("MCP 已启动并写入 agent 配置", "MCP started and agents configured").to_string(),
+                        ToastTone::Success,
+                        None,
+                    );
+                }
+                Err(message) => push_toast(toast, message, ToastTone::Error, None),
+            }
+            mcp_busy.set(false);
+        });
+    };
+
+    let mut stop_mcp = move |_| {
+        if mcp_busy() {
+            return;
+        }
+        mcp_busy.set(true);
+        spawn(async move {
+            match api::agent_mcp_stop().await {
+                Ok(status) => {
+                    mcp_status.set(status);
+                    mcp_results.set(Vec::new());
+                    push_toast(
+                        toast,
+                        tr("MCP 服务已停止", "MCP server stopped").to_string(),
+                        ToastTone::Info,
+                        None,
+                    );
+                }
+                Err(message) => push_toast(toast, message, ToastTone::Error, None),
+            }
+            mcp_busy.set(false);
+        });
+    };
+
     let retry_load = move |_| {
         load_error.set(None);
         spawn(async move {
@@ -266,6 +330,34 @@ fn App() -> Element {
             snapshot,
         );
     };
+
+    // Poll for writes made by the MCP server (or another process) and refresh
+    // the whole snapshot when the external change stamp advances. One second
+    // keeps the UI near-live without a noticeable polling cost.
+    use_future(move || async move {
+        loop {
+            TimeoutFuture::new(1000).await;
+            let stamp = match api::external_change_stamp().await {
+                Ok(stamp) => stamp,
+                Err(_) => continue,
+            };
+            if stamp.is_empty() || stamp == external_stamp.peek().clone() {
+                continue;
+            }
+            external_stamp.set(stamp);
+            match api::bootstrap().await {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    load_error.set(None);
+                }
+                Err(message) => load_error.set(Some(message)),
+            }
+            if let Ok(view) = api::github_sync_get_settings().await {
+                sync_config.set(view);
+            }
+            auto_sync();
+        }
+    });
 
     let mut save_sync_settings = move |input: GithubSyncSettingsInput| {
         if sync_saving() {
@@ -809,6 +901,7 @@ fn App() -> Element {
     let sync_modal_open_value = sync_modal_open();
     let theme_modal_open_value = theme_modal_open();
     let language_modal_open_value = language_modal_open();
+    let mcp_modal_open_value = mcp_modal_open();
 
     let lists = snapshot_value
         .as_ref()
@@ -890,7 +983,8 @@ fn App() -> Element {
     let hide_toast = edit_modal_open
         || sync_modal_open_value
         || theme_modal_open_value
-        || language_modal_open_value;
+        || language_modal_open_value
+        || mcp_modal_open_value;
     let show_list_in_rows = !matches!(normalized_view, View::List(_));
     let placeholder = match &normalized_view {
         View::Today => tr("为今天添加一件小事…", "Add something for today…"),
@@ -970,6 +1064,7 @@ fn App() -> Element {
                     today_label: today_text.clone(),
                     sync_config: sync_config(),
                     sync_running: sync_running(),
+                    mcp_status: mcp_status(),
                     theme: theme(),
                     is_collapsed: sidebar_preference && !sidebar_temporarily_open,
                     pinned_ids: pinned_projects(),
@@ -1010,6 +1105,7 @@ fn App() -> Element {
                     },
                     on_open_theme: move |_| theme_modal_open.set(true),
                     on_open_language: move |_| language_modal_open.set(true),
+                    on_open_mcp: move |_| mcp_modal_open.set(true),
                 }
 
                 main { class: "main",
@@ -1453,6 +1549,17 @@ fn App() -> Element {
                     LanguageModal {
                         lang: current_lang(),
                         on_close: move |_| language_modal_open.set(false),
+                    }
+                }
+
+                if mcp_modal_open_value {
+                    McpModal {
+                        status: mcp_status(),
+                        results: mcp_results(),
+                        busy: mcp_busy(),
+                        on_start: move |_| start_mcp(()),
+                        on_stop: move |_| stop_mcp(()),
+                        on_close: move |_| mcp_modal_open.set(false),
                     }
                 }
 

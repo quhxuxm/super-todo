@@ -7,6 +7,7 @@ use super_todo_core::{
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::JsCast;
 
+use crate::api::McpStatus;
 use crate::components::icons::Icon;
 use crate::components::project_tree::ProjectList;
 use crate::components::theme_modal::Theme;
@@ -149,6 +150,7 @@ pub fn Sidebar(
     today_label: String,
     sync_config: GithubSyncConfigView,
     sync_running: bool,
+    mcp_status: McpStatus,
     theme: Theme,
     is_collapsed: bool,
     pinned_ids: Vec<i64>,
@@ -163,6 +165,7 @@ pub fn Sidebar(
     on_sync_now: EventHandler<()>,
     on_open_theme: EventHandler<()>,
     on_open_language: EventHandler<()>,
+    on_open_mcp: EventHandler<()>,
 ) -> Element {
     let width = use_signal(|| match sidebar_width() {
         0 => DEFAULT_WIDTH,
@@ -294,6 +297,11 @@ pub fn Sidebar(
         repository.to_string()
     } else {
         tr("已启用", "Enabled").to_string()
+    };
+    let mcp_value = if mcp_status.enabled {
+        tr("运行中", "Running")
+    } else {
+        tr("未启动", "Not running")
     };
     let nav = [
         (View::All, "all", tr("全部任务", "All tasks"), counts.all),
@@ -615,6 +623,24 @@ pub fn Sidebar(
                                 }
                                 span { class: "config-item-icon", aria_hidden: "true",
                                     Icon { name: "cloud", size: 15 }
+                                }
+                            }
+                            button {
+                                class: "config-item",
+                                r#type: "button",
+                                role: "menuitem",
+                                title: tr("配置 AI Agent 的 MCP 接入", "Configure MCP for AI agents"),
+                                onclick: move |_| {
+                                    config_menu.set(false);
+                                    on_open_mcp.call(());
+                                },
+                                span { class: "status-dot" }
+                                span { class: "config-item-copy",
+                                    span { class: "config-item-title", {tr("AI Agent 接入", "AI Agent integration")} }
+                                    span { class: "config-item-value", "{mcp_value}" }
+                                }
+                                span { class: "config-item-icon", aria_hidden: "true",
+                                    Icon { name: "settings", size: 15 }
                                 }
                             }
                         }

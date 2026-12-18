@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super_todo_core::{
@@ -11,25 +11,34 @@ use tauri::{AppHandle, Manager, State};
 #[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
 
-mod db;
+mod agent_config;
 mod github;
 #[cfg(test)]
 mod ipc_tests;
 mod notifications;
 #[cfg(desktop)]
 mod tray;
-use db::{Database, SyncDecision};
+use super_todo_store::{Database, SyncDecision};
 use github::GithubSyncStore;
 use notifications::NotificationScheduler;
 
+struct McpRuntime {
+    /// Port of the running embedded HTTP endpoint (0 when stopped).
+    port: u16,
+    /// Token used to stop the HTTP server.
+    cancel: Option<tokio_util::sync::CancellationToken>,
+}
+
 struct AppState {
-    db: Mutex<Database>,
+    db: Arc<Mutex<Database>>,
     sync: Mutex<GithubSyncStore>,
     /// Serializes sync operations while allowing local edits during network requests.
     sync_gate: tokio::sync::Mutex<()>,
     data_dir: PathBuf,
     /// Used to refresh OS reminders after a mutation. Absent in mock IPC tests.
     app_handle: Option<AppHandle>,
+    /// Runtime state of the embedded MCP HTTP server, started on demand.
+    mcp: Mutex<McpRuntime>,
 }
 
 fn with_sync<T>(
@@ -111,6 +120,138 @@ fn reschedule(state: &AppState) {
 #[tauri::command]
 fn bootstrap(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     with_db(&state, |db| db.snapshot())
+}
+
+/// Starts the embedded Streamable HTTP MCP endpoint on a background thread.
+/// Returns the chosen port, or `None` when no loopback port was available.
+fn start_mcp_http(
+    db: Arc<Mutex<Database>>,
+    db_path: PathBuf,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Option<u16> {
+    for port in super_todo_mcp::MCP_HTTP_PORT..super_todo_mcp::MCP_HTTP_PORT + 20 {
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().ok()?;
+        if !std::net::TcpListener::bind(addr).is_ok() {
+            continue;
+        }
+        let db = db.clone();
+        let db_path = db_path.clone();
+        let cancel = cancel.clone();
+        std::thread::Builder::new()
+            .name("super-todo-mcp-http".to_string())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        eprintln!("[super-todo] MCP runtime failed: {error}");
+                        return;
+                    }
+                };
+                runtime.block_on(async move {
+                    if let Err(error) =
+                        super_todo_mcp::serve_http(addr, db, db_path, cancel).await
+                    {
+                        eprintln!("[super-todo] MCP HTTP server stopped: {error}");
+                    }
+                });
+            })
+            .ok()?;
+        return Some(port);
+    }
+    None
+}
+
+/// Returns the change stamp written by the MCP server after an external write.
+/// The frontend polls this and refreshes its snapshot when the stamp changes.
+/// Reminders are refreshed here so external edits also update notifications.
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct McpStatus {
+    enabled: bool,
+    port: u16,
+    url: String,
+}
+
+fn current_mcp_status(state: &AppState) -> McpStatus {
+    let port = state
+        .mcp
+        .lock()
+        .map(|runtime| runtime.port)
+        .unwrap_or(0);
+    McpStatus {
+        enabled: port > 0,
+        port,
+        url: if port > 0 {
+            super_todo_mcp::mcp_http_url(port)
+        } else {
+            String::new()
+        },
+    }
+}
+
+#[tauri::command]
+fn agent_mcp_status(state: State<'_, AppState>) -> McpStatus {
+    current_mcp_status(&state)
+}
+
+/// Starts the embedded MCP server on demand and registers its endpoint with
+/// every installed agent whose config file already exists. Returns the status
+/// and the per-agent configuration results.
+#[tauri::command]
+fn agent_mcp_start_and_configure(
+    state: State<'_, AppState>,
+) -> Result<(McpStatus, Vec<agent_config::ConfigResult>), String> {
+    let port = {
+        let mut runtime = state
+            .mcp
+            .lock()
+            .map_err(|_| "MCP state unavailable".to_string())?;
+        if runtime.port > 0 {
+            runtime.port
+        } else {
+            let cancel = tokio_util::sync::CancellationToken::new();
+            match start_mcp_http(state.db.clone(), state.data_dir.join("super-todo.db"), cancel.clone()) {
+                Some(port) => {
+                    runtime.port = port;
+                    runtime.cancel = Some(cancel);
+                    port
+                }
+                None => return Err("没有可用的本地端口启动 MCP 服务".to_string()),
+            }
+        }
+    };
+    let results = agent_config::configure_agents(port);
+    Ok((current_mcp_status(&state), results))
+}
+
+/// Stops the embedded MCP server until it is started again from the panel.
+#[tauri::command]
+fn agent_mcp_stop(state: State<'_, AppState>) -> Result<McpStatus, String> {
+    let cancel = {
+        let mut runtime = state
+            .mcp
+            .lock()
+            .map_err(|_| "MCP state unavailable".to_string())?;
+        runtime.port = 0;
+        runtime.cancel.take()
+    };
+    if let Some(cancel) = cancel {
+        cancel.cancel();
+    }
+    Ok(current_mcp_status(&state))
+}
+
+#[tauri::command]
+fn external_change_stamp(state: State<'_, AppState>) -> String {
+    let path = state.data_dir.join("super-todo.mcp-changed");
+    let stamp = std::fs::read_to_string(path).unwrap_or_default();
+    if !stamp.is_empty() {
+        reschedule(&state);
+    }
+    stamp
 }
 
 #[tauri::command]
@@ -514,17 +655,28 @@ pub fn run() {
                 .app_config_dir()
                 .unwrap_or_else(|_| data_dir.clone());
             std::fs::create_dir_all(&config_dir)?;
-            let database =
-                Database::open(data_dir.join("super-todo.db")).map_err(std::io::Error::other)?;
-            let initial_snapshot = database.snapshot().map_err(std::io::Error::other)?;
+            let database = Arc::new(Mutex::new(
+                Database::open(data_dir.join("super-todo.db"))
+                    .map_err(std::io::Error::other)?,
+            ));
+            let initial_snapshot = database
+                .lock()
+                .map_err(|_| std::io::Error::other("database lock unavailable"))?
+                .snapshot()
+                .map_err(std::io::Error::other)?;
             let sync = GithubSyncStore::load_or_default(GithubSyncStore::config_path(&config_dir));
             let scheduler = NotificationScheduler::default();
+
             app.manage(AppState {
-                db: Mutex::new(database),
+                db: database,
                 sync: Mutex::new(sync),
                 sync_gate: tokio::sync::Mutex::new(()),
                 data_dir,
                 app_handle: Some(app.handle().clone()),
+                mcp: Mutex::new(McpRuntime {
+                    port: 0,
+                    cancel: None,
+                }),
             });
             #[cfg(desktop)]
             tray::setup(app.handle())?;
@@ -551,6 +703,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            external_change_stamp,
+            agent_mcp_status,
+            agent_mcp_start_and_configure,
+            agent_mcp_stop,
             create_todo,
             update_todo,
             toggle_todo,
@@ -573,6 +729,15 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Super Todo")
         .run(|app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    if let Ok(mut runtime) = state.mcp.lock() {
+                        if let Some(cancel) = runtime.cancel.take() {
+                            cancel.cancel();
+                        }
+                    }
+                }
+            }
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen {
                 has_visible_windows,

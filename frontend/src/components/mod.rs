@@ -3,6 +3,7 @@ pub mod date_field;
 pub mod graph;
 pub mod icons;
 pub mod language_modal;
+pub mod mcp_modal;
 pub mod modals;
 pub mod project_menu;
 pub mod project_tree;

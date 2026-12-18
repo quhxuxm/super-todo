@@ -1,0 +1,11 @@
+[package]
+name = "super-todo-store"
+version = "0.1.0"
+edition = "2021"
+description = "Shared SQLite store for Super Todo (Tauri desktop app and MCP server)"
+license = "MIT"
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
+tempfile = "3"
+super-todo-core = { path = "../todo-core" }

@@ -61,6 +61,10 @@
 
 ![图谱中的上下游链路与任务详情弹窗](docs/graph.png)
 
+### AI Agent 接入（MCP）
+
+桌面端内置 MCP server（`http://127.0.0.1:39393/mcp`，默认不启动）。在「设置 → AI Agent 接入」中点击「启动并配置 Agent」后，会启动服务并把端点写入已安装的 codex、opencode、workbuddy 配置文件；也可随时停止。AI 可以创建项目与任务、设置前置依赖，也可以查询项目/任务状态、读取依赖关系与关键路径。MCP server 与桌面 App 共用同一个 SQLite 数据库和同一套校验规则，AI 的写入会在约 1 秒内同步到桌面界面与提醒。另提供独立 stdio 二进制 `super-todo-mcp` 作为可选接入方式。详见 [docs/MCP.md](docs/MCP.md)。
+
 ### GitHub 仓库同步（可选）
 
 - **默认关闭**：不开启时所有数据只保存在本机 SQLite，不产生任何网络请求
@@ -138,8 +142,12 @@ super-todo/
 │   ├── src/lib.rs                  # 任务/项目模型、校验、排序、筛选、统计、IPC 输入类型
 │   ├── src/graph.rs                # 依赖 DAG 校验、阻塞/后续计算、拓扑分层布局算法
 │   └── src/sync.rs                 # GitHub 同步配置/结果等跨前后端类型（不含令牌）
+├── crates/todo-store/              # 共享 SQLite 存储层（桌面端与 MCP server 共用）
+│   └── src/db.rs                   # rusqlite 数据访问、事务、级联、VACUUM INTO 快照
+├── crates/todo-mcp/                # MCP server 二进制（供 AI agent 接入）
+│   ├── src/server.rs               # rmcp 工具定义：项目/任务/依赖的读写与查询
+│   └── src/main.rs                 # CLI 入口与数据库路径解析
 ├── src-tauri/                      # Tauri 2 后端
-│   ├── src/db.rs                   # rusqlite 数据访问、事务、级联、VACUUM INTO 快照
 │   ├── src/github.rs               # 同步配置存储、仓库文件提交、错误映射与单元测试
 │   ├── src/lib.rs                  # #[tauri::command]、状态管理与异步同步命令
 │   ├── src/notifications.rs        # 提醒计划计算（去重/取消）与系统通知调度
@@ -293,7 +301,9 @@ dx serve --web
 
 ```bash
 cd crates/todo-core && cargo test                  # 校验、筛选、排序、DAG 规则与图谱布局
-cd src-tauri && cargo test --lib                   # SQLite、依赖、VACUUM 快照、同步配置/权限/错误映射、Tauri mock IPC 冒烟测试
+cd crates/todo-store && cargo test                # SQLite、依赖、VACUUM 快照与撤销恢复
+cd src-tauri && cargo test --lib                   # 同步配置/权限/错误映射、Tauri mock IPC 冒烟测试
+cd crates/todo-mcp && cargo check                  # MCP server 编译检查
 cd frontend && cargo check --target wasm32-unknown-unknown
 ```
 

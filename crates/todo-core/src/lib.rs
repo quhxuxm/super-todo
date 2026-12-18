@@ -22,6 +22,7 @@ pub const NOTES_MAX_CHARS: usize = 20000;
 pub const LIST_NAME_MAX_CHARS: usize = 48;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum Priority {
     Low,

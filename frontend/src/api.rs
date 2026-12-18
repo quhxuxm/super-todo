@@ -3,6 +3,22 @@
 use crate::i18n::{tf, tr};
 use serde::de::DeserializeOwned;
 use serde_json::json;
+
+#[derive(serde::Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpStatus {
+    pub enabled: bool,
+    pub port: u16,
+    pub url: String,
+}
+
+#[derive(serde::Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConfigResult {
+    pub agent: String,
+    pub path: String,
+    pub changed: bool,
+}
 use super_todo_core::{
     AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncResult,
     GithubSyncSettingsInput, RestoreCompletionInput, RestoreTodoInput, ToggleTodoResult,
@@ -75,6 +91,24 @@ fn js_error(context: &str, error: &JsValue) -> String {
 
 pub async fn bootstrap() -> Result<AppSnapshot, String> {
     call("bootstrap", json!({})).await
+}
+
+/// Reads the change stamp written by the MCP server after an external write.
+/// Returns an empty string when no external write has happened yet.
+pub async fn external_change_stamp() -> Result<String, String> {
+    call("external_change_stamp", json!({})).await
+}
+
+pub async fn agent_mcp_status() -> Result<McpStatus, String> {
+    call("agent_mcp_status", json!({})).await
+}
+
+pub async fn agent_mcp_start_and_configure() -> Result<(McpStatus, Vec<McpConfigResult>), String> {
+    call("agent_mcp_start_and_configure", json!({})).await
+}
+
+pub async fn agent_mcp_stop() -> Result<McpStatus, String> {
+    call("agent_mcp_stop", json!({})).await
 }
 
 pub async fn create_todo(input: CreateTodoInput) -> Result<AppSnapshot, String> {
