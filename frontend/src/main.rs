@@ -18,7 +18,9 @@ use super_todo_core::{
 };
 
 use components::composer::Composer;
-use components::graph::{DependencyChange, GraphHistoryChange, GraphView};
+use components::graph::{
+    store_graph_node_position, DependencyChange, GraphHistoryChange, GraphView,
+};
 use components::icons::Icon;
 use components::language_modal::LanguageModal;
 use components::modals::{
@@ -141,7 +143,8 @@ fn App() -> Element {
 
     let mut active_view = use_signal(|| View::All);
     let mut graph_project = use_signal(|| INBOX_LIST_ID);
-    let graph_history_version = use_signal(|| 0u64);
+    let mut graph_history_version = use_signal(|| 0u64);
+    let mut graph_create_position = use_signal(|| None::<(i64, f32, f32)>);
     let mut graph_undo_stack = use_signal(Vec::<UndoAction>::new);
     let graph_undo_busy = use_signal(|| false);
     let mut graph_edit_pending = use_signal(|| false);
@@ -880,7 +883,10 @@ fn App() -> Element {
         graph_project_value,
     );
     let show_composer = !matches!(normalized_view, View::Completed | View::Graph);
-    let edit_modal_open = matches!(&modal_value, Some(ModalState::EditTodo(_)));
+    let edit_modal_open = matches!(
+        &modal_value,
+        Some(ModalState::EditTodo(_) | ModalState::CreateTodo { .. })
+    );
     let hide_toast = edit_modal_open
         || sync_modal_open_value
         || theme_modal_open_value
@@ -1188,6 +1194,17 @@ fn App() -> Element {
                                                 ToastTone::Error,
                                             ),
                                         },
+                                        on_create_task: move |point: (f32, f32)| {
+                                            graph_create_position.set(Some((
+                                                graph_project_value,
+                                                point.0,
+                                                point.1,
+                                            )));
+                                            open_modal(ModalState::CreateTodo {
+                                                list_id: graph_project_value,
+                                            });
+                                        },
+                                        on_delete_task: move |id| delete_todo(id),
                                     }
                                 }
                             } else if groups.is_empty() {
@@ -1319,6 +1336,7 @@ fn App() -> Element {
                                 modal.set(None);
                                 modal_error.set(None);
                                 graph_edit_pending.set(false);
+                                graph_create_position.set(None);
                             }
                         },
                         on_edit_todo: move |todo| open_modal(ModalState::EditTodo(todo)),
@@ -1331,6 +1349,17 @@ fn App() -> Element {
                         on_snapshot: move |data| {
                             snapshot.set(Some(data));
                             auto_sync();
+                        },
+                        on_created_todo: move |new_id| {
+                            modal.set(None);
+                            modal_error.set(None);
+                            if let Some((project_id, x, y)) = graph_create_position() {
+                                graph_create_position.set(None);
+                                if project_id == graph_project_value {
+                                    store_graph_node_position(project_id, new_id, x, y);
+                                    graph_history_version.set(graph_history_version() + 1);
+                                }
+                            }
                         },
                     }
                 }

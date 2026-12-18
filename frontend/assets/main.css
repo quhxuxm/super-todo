@@ -4495,6 +4495,28 @@ button:focus-visible {
     outline-offset: -1px;
 }
 
+.graph-context-menu-item {
+    color: var(--t-text-soft, #4a443c);
+}
+
+.graph-context-menu-item:hover,
+.graph-context-menu-item:focus-visible {
+    background: var(--t-surface-3, #f2ece3);
+}
+
+.graph-context-menu-item:disabled {
+    opacity: 0.45;
+}
+
+.graph-context-menu-item.danger {
+    color: var(--t-danger, #b03a26);
+}
+
+.graph-context-menu-item.danger:hover,
+.graph-context-menu-item.danger:focus-visible {
+    background: var(--t-danger-soft, #fbeae4);
+}
+
 /* Cross-project links point at a project node instead of a task. */
 .graph-edge.edge-project {
     stroke: #7b6bd6;

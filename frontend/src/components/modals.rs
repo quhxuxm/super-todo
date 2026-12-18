@@ -23,6 +23,7 @@ const PALETTE: [&str; 7] = [
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModalState {
     EditTodo(Todo),
+    CreateTodo { list_id: i64 },
     ViewNotes(Todo),
     CreateList,
     EditList(TodoList),
@@ -130,6 +131,7 @@ pub fn ModalHost(
     on_confirm_complete_list: EventHandler<TodoList>,
     on_confirm_clear: EventHandler<()>,
     on_snapshot: EventHandler<AppSnapshot>,
+    on_created_todo: EventHandler<i64>,
 ) -> Element {
     match modal {
         ModalState::EditTodo(todo) => {
@@ -149,6 +151,21 @@ pub fn ModalHost(
                     on_delete: on_delete_todo,
                     on_snapshot: on_snapshot,
                 }
+            }
+        }
+        ModalState::CreateTodo { list_id } => {
+            let key = "create-todo-modal".to_string();
+            rsx! {
+            CreateTaskModal {
+                key: "{key}",
+                lists: lists,
+                default_list_id: list_id,
+                fixed_list: true,
+                today: today,
+                on_cancel: on_close,
+                on_snapshot: on_snapshot,
+                on_created: move |new_id| on_created_todo.call(new_id),
+            }
             }
         }
         ModalState::ViewNotes(todo) => {
@@ -1150,6 +1167,7 @@ fn CreateTaskModal(
     lists: Vec<TodoList>,
     default_list_id: i64,
     today: String,
+    #[props(default)] fixed_list: bool,
     on_cancel: EventHandler<()>,
     on_snapshot: EventHandler<AppSnapshot>,
     on_created: EventHandler<i64>,
@@ -1180,6 +1198,19 @@ fn CreateTaskModal(
     let current_list = list_id();
     let current_error = form_error();
     let busy = creating();
+    let fixed_project = lists.iter().find(|list| list.id == default_list_id);
+    let fixed_project_name = fixed_project
+        .map(|list| list.name.clone())
+        .unwrap_or_else(|| tr("未分组", "Ungrouped").to_string());
+    let fixed_project_color = fixed_project
+        .map(|list| list.color.clone())
+        .unwrap_or_else(|| "#A79E91".to_string());
+    let heading_eyebrow = if fixed_list { "NEW TASK" } else { "NEW PREREQUISITE" };
+    let heading_title = if fixed_list {
+        tr("新建任务", "New task")
+    } else {
+        tr("创建依赖任务", "Create prerequisite task")
+    };
 
     rsx! {
         div {
@@ -1187,11 +1218,11 @@ fn CreateTaskModal(
 
             div { class: "modal-backdrop", onclick: move |_| { if !creating() { on_cancel.call(()); } } }
 
-            div { class: "modal-card create-modal", role: "dialog", aria_label: tr("创建依赖任务", "Create prerequisite task"),
+            div { class: "modal-card create-modal", role: "dialog", aria_label: "{heading_title}",
                 div { class: "modal-head",
                     div {
-                        div { class: "modal-eyebrow", "NEW PREREQUISITE" }
-                        h2 { class: "modal-title", {tr("创建依赖任务", "Create prerequisite task")} }
+                        div { class: "modal-eyebrow", "{heading_eyebrow}" }
+                        h2 { class: "modal-title", "{heading_title}" }
                     }
                     button {
                         class: "icon-btn modal-close",
@@ -1251,10 +1282,17 @@ fn CreateTaskModal(
                     div { class: "sync-intro",
                         span { class: "sync-intro-icon", Icon { name: "graph", size: 20 } }
                         p {
-                            {tr(
-                                "保存后会立即创建任务并自动选为当前任务的前置依赖；回到原任务编辑框后点击「保存修改」即可让依赖生效。",
-                                "Saving creates the task and selects it as a prerequisite; click \"Save changes\" in the original editor to apply it."
-                            )}
+                            if fixed_list {
+                                {tr(
+                                    "任务将创建在当前项目中，保存后会显示在依赖图谱里。",
+                                    "The task is created in the current project and appears on the dependency graph."
+                                )}
+                            } else {
+                                {tr(
+                                    "保存后会立即创建任务并自动选为当前任务的前置依赖；回到原任务编辑框后点击「保存修改」即可让依赖生效。",
+                                    "Saving creates the task and selects it as a prerequisite; click \"Save changes\" in the original editor to apply it."
+                                )}
+                            }
                         }
                     }
 
@@ -1302,11 +1340,21 @@ fn CreateTaskModal(
                     }
 
                     div { class: "field-grid",
-                        ProjectField {
-                            id: "create-list".to_string(),
-                            lists: lists.clone(),
-                            selected: current_list,
-                            on_change: move |id| list_id.set(id),
+                        if fixed_list {
+                            div { class: "field project-field",
+                                span { class: "field-label", {tr("所属项目", "Project")} }
+                                div { class: "option-field project-field-trigger",
+                                    span { class: "progress-option-dot", aria_hidden: "true", style: "background: {fixed_project_color};" }
+                                    span { class: "progress-scope-name", "{fixed_project_name}" }
+                                }
+                            }
+                        } else {
+                            ProjectField {
+                                id: "create-list".to_string(),
+                                lists: lists.clone(),
+                                selected: current_list,
+                                on_change: move |id| list_id.set(id),
+                            }
                         }
 
                         div { class: "field",
@@ -1424,7 +1472,13 @@ fn CreateTaskModal(
                     }
 
                     div { class: "modal-foot",
-                        span { class: "modal-foot-hint", {tr("保存后自动选为前置依赖", "Saved as a prerequisite automatically")} }
+                        span { class: "modal-foot-hint",
+                            if fixed_list {
+                                {tr("创建后会显示在依赖图谱中", "The task appears on the dependency graph")}
+                            } else {
+                                {tr("保存后自动选为前置依赖", "Saved as a prerequisite automatically")}
+                            }
+                        }
                         div { class: "modal-foot-right",
                             button {
                                 r#type: "button",
@@ -1437,7 +1491,13 @@ fn CreateTaskModal(
                                 r#type: "submit",
                                 class: "btn-primary",
                                 disabled: busy,
-                                if busy { {tr("创建中…", "Creating…")} } else { {tr("保存并设为前置", "Save as prerequisite")} }
+                                if busy {
+                                    {tr("创建中…", "Creating…")}
+                                } else if fixed_list {
+                                    {tr("创建任务", "Create task")}
+                                } else {
+                                    {tr("保存并设为前置", "Save as prerequisite")}
+                                }
                             }
                         }
                     }

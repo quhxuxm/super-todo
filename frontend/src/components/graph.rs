@@ -112,6 +112,21 @@ struct EdgeMenuState {
     y: f64,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct CanvasMenuState {
+    client_x: f64,
+    client_y: f64,
+    canvas_x: f32,
+    canvas_y: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct TaskMenuState {
+    todo_id: i64,
+    client_x: f64,
+    client_y: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AnchorSide {
     Left,
@@ -248,6 +263,14 @@ pub fn store_graph_positions(project_id: i64, positions: &HashMap<i64, (f32, f32
         .collect();
     let json = serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string());
     save_graph_positions(project_id, &json);
+}
+
+/// Stores one task's manual canvas position. Used after creating a task from
+/// the canvas context menu so its card appears where the user right-clicked.
+pub fn store_graph_node_position(project_id: i64, todo_id: i64, x: f32, y: f32) {
+    let mut positions = load_stored_positions(project_id);
+    positions.insert(todo_id, (x, y));
+    store_graph_positions(project_id, &positions);
 }
 
 /// Persists the chosen automatic layout mode.
@@ -545,6 +568,8 @@ pub fn GraphView(
     on_open_project: EventHandler<i64>,
     on_relink: EventHandler<DependencyChange>,
     on_export_image: EventHandler<Result<Option<String>, String>>,
+    on_create_task: EventHandler<(f32, f32)>,
+    on_delete_task: EventHandler<i64>,
 ) -> Element {
     if is_mobile_graph_list() {
         return rsx! {
@@ -583,6 +608,8 @@ pub fn GraphView(
             on_open_project: on_open_project,
             on_relink: on_relink,
             on_export_image: on_export_image,
+            on_create_task: on_create_task,
+            on_delete_task: on_delete_task,
         }
     }
 }
@@ -1462,10 +1489,14 @@ fn GraphCanvasView(
     on_open_project: EventHandler<i64>,
     on_relink: EventHandler<DependencyChange>,
     on_export_image: EventHandler<Result<Option<String>, String>>,
+    on_create_task: EventHandler<(f32, f32)>,
+    on_delete_task: EventHandler<i64>,
 ) -> Element {
     let mut selected = use_signal(|| None::<i64>);
     let mut selected_edge = use_signal(|| None::<String>);
     let mut edge_menu = use_signal(|| None::<EdgeMenuState>);
+    let mut canvas_menu = use_signal(|| None::<CanvasMenuState>);
+    let mut task_menu = use_signal(|| None::<TaskMenuState>);
     let mut focused = use_signal(|| None::<i64>);
     let mut mounted = use_signal(|| None::<Rc<MountedData>>);
     let mut viewport = use_signal(|| (0.0f32, 0.0f32));
@@ -1516,6 +1547,8 @@ fn GraphCanvasView(
         selected.set(None);
         selected_edge.set(None);
         edge_menu.set(None);
+        canvas_menu.set(None);
+        task_menu.set(None);
         focused.set(None);
         drag_state.set(None);
         drag_before_positions.set(None);
@@ -1842,6 +1875,7 @@ fn GraphCanvasView(
     // reaches an edge zone the canvas scrolls under it instead.
     let loop_origin = canvas_origin.clone();
     let link_origin = canvas_origin.clone();
+    let canvas_origin_for_menu = canvas_origin.clone();
     let update_drag = Rc::new(move |point: (f64, f64)| {
         let mut drag_moved = drag_moved;
         let mut manual_positions = manual_positions;
@@ -3160,6 +3194,9 @@ fn GraphCanvasView(
                     if event.trigger_button() != Some(MouseButton::Primary) {
                         return;
                     }
+                    canvas_menu.set(None);
+                    task_menu.set(None);
+                    edge_menu.set(None);
                     event.prevent_default();
                     blur_canvas_input();
                     drag_moved.set(false);
@@ -3354,6 +3391,36 @@ fn GraphCanvasView(
                     panning.set(false);
                     drag_origin.set(None);
                 },
+                oncontextmenu: move |event| {
+                    event.prevent_default();
+                    event.stop_propagation();
+                    blur_canvas_input();
+                    selected.set(None);
+                    focused.set(None);
+                    selected_edge.set(None);
+                    edge_menu.set(None);
+                    task_menu.set(None);
+                    let point = event.client_coordinates();
+                    let (origin_x, origin_y) = canvas_origin_for_menu.get();
+                    let (canvas_x, canvas_y) = if let Some(element) =
+                        mounted().and_then(|data| data.try_as_web_event())
+                    {
+                        let rect = element.get_bounding_client_rect();
+                        let local_x = (point.x - rect.left() + element.scroll_left() as f64)
+                            / zoom_value as f64;
+                        let local_y = (point.y - rect.top() + element.scroll_top() as f64)
+                            / zoom_value as f64;
+                        (local_x as f32 + origin_x, local_y as f32 + origin_y)
+                    } else {
+                        (CANVAS_PAD, CANVAS_PAD)
+                    };
+                    canvas_menu.set(Some(CanvasMenuState {
+                        client_x: point.x,
+                        client_y: point.y,
+                        canvas_x,
+                        canvas_y,
+                    }));
+                },
 
                 div {
                     class: "graph-canvas",
@@ -3449,6 +3516,8 @@ fn GraphCanvasView(
                                             event.stop_propagation();
                                             event.prevent_default();
                                             blur_canvas_input();
+                                            canvas_menu.set(None);
+                                            task_menu.set(None);
                                             selected.set(None);
                                             focused.set(None);
                                             selected_edge.set(Some(menu_key.clone()));
@@ -3546,6 +3615,10 @@ fn GraphCanvasView(
                                     class: "{project.class}",
                                     style: "{project.style}",
                                     title: "{aria}",
+                                    oncontextmenu: move |event| {
+                                        event.stop_propagation();
+                                        event.prevent_default();
+                                    },
                                     onpointerdown: move |event| {
                                         event.stop_propagation();
                                         if event.trigger_button() != Some(MouseButton::Primary) {
@@ -3658,6 +3731,22 @@ fn GraphCanvasView(
                                     class: "{node.class}",
                                     style: "{node.style}",
                                     title: "{aria}",
+                                    oncontextmenu: move |event| {
+                                        event.stop_propagation();
+                                        event.prevent_default();
+                                        blur_canvas_input();
+                                        canvas_menu.set(None);
+                                        edge_menu.set(None);
+                                        selected_edge.set(None);
+                                        selected.set(None);
+                                        focused.set(Some(node_id));
+                                        let point = event.client_coordinates();
+                                        task_menu.set(Some(TaskMenuState {
+                                            todo_id: node_id,
+                                            client_x: point.x,
+                                            client_y: point.y,
+                                        }));
+                                    },
                                     onpointerdown: move |event| {
                                         event.stop_propagation();
                                         if event.trigger_button() != Some(MouseButton::Primary) {
@@ -3805,6 +3894,141 @@ fn GraphCanvasView(
                     aria_hidden: "true",
                     onclick: move |_| delete_selected_edge(&live_positions_for_delete_hotkey),
                     {tr("删除依赖", "Delete dependency")}
+                }
+            }
+            if let Some(menu) = canvas_menu() {
+                div {
+                    class: "graph-edge-menu-layer",
+                    onpointerdown: move |_| canvas_menu.set(None),
+                    oncontextmenu: move |event| {
+                        event.stop_propagation();
+                        event.prevent_default();
+                        canvas_menu.set(None);
+                    },
+                    div {
+                        class: "graph-edge-menu graph-context-menu",
+                        role: "menu",
+                        aria_label: tr("画布操作", "Canvas actions"),
+                        style: format!(
+                            "left: min({:.1}px, calc(100vw - 196px)); top: min({:.1}px, calc(100vh - 54px));",
+                            menu.client_x, menu.client_y
+                        ),
+                        onpointerdown: move |event| event.stop_propagation(),
+                        button {
+                            id: "graph-canvas-menu-new-task",
+                            class: "graph-edge-menu-item graph-context-menu-item",
+                            r#type: "button",
+                            role: "menuitem",
+                            onmounted: move |_| crate::focus_selector("#graph-canvas-menu-new-task"),
+                            onclick: move |_| {
+                                let Some(menu) = canvas_menu() else {
+                                    return;
+                                };
+                                canvas_menu.set(None);
+                                on_create_task.call((menu.canvas_x, menu.canvas_y));
+                            },
+                            Icon { name: "plus", size: 14 }
+                            span { {tr("新建任务", "New task")} }
+                        }
+                    }
+                    button {
+                        id: "graph-edge-menu-dismiss",
+                        class: "graph-edge-menu-dismiss",
+                        r#type: "button",
+                        tabindex: "-1",
+                        aria_hidden: "true",
+                        onclick: move |_| canvas_menu.set(None),
+                        {tr("关闭菜单", "Close menu")}
+                    }
+                }
+            }
+            if let Some(menu) = task_menu().filter(|menu| by_id.contains_key(&menu.todo_id)) {
+                {
+                    let menu_todo = by_id.get(&menu.todo_id).copied();
+                    let completed = menu_todo.is_some_and(|todo| todo.completed);
+                    let prerequisites = direct_dependencies(menu.todo_id, &dependencies);
+                    let blocked_names: Vec<String> = prerequisites
+                        .iter()
+                        .filter_map(|id| all_by_id.get(id))
+                        .filter(|todo| !todo.completed)
+                        .map(|todo| todo.title.clone())
+                        .collect();
+                    let blocked = !completed && !blocked_names.is_empty();
+                    let done_label = if completed {
+                        tr("恢复为待办", "Reopen")
+                    } else {
+                        tr("标记为完成", "Mark done")
+                    };
+                    let done_title = if blocked {
+                        tf(
+                            format!("先完成前置任务：{}", blocked_names.join("、")),
+                            format!(
+                                "Finish the prerequisites first: {}",
+                                blocked_names.join(", ")
+                            ),
+                        )
+                    } else {
+                        done_label.to_string()
+                    };
+                    let todo_id = menu.todo_id;
+                    let done_icon = if completed { "restore" } else { "check" };
+                    rsx! {
+                        div {
+                            class: "graph-edge-menu-layer",
+                            onpointerdown: move |_| task_menu.set(None),
+                            oncontextmenu: move |event| {
+                                event.stop_propagation();
+                                event.prevent_default();
+                                task_menu.set(None);
+                            },
+                            div {
+                                class: "graph-edge-menu graph-context-menu",
+                                role: "menu",
+                                aria_label: tr("任务操作", "Task actions"),
+                                style: format!(
+                                    "left: min({:.1}px, calc(100vw - 196px)); top: min({:.1}px, calc(100vh - 104px));",
+                                    menu.client_x, menu.client_y
+                                ),
+                                onpointerdown: move |event| event.stop_propagation(),
+                                button {
+                                    id: "graph-task-menu-done",
+                                    class: "graph-edge-menu-item graph-context-menu-item",
+                                    r#type: "button",
+                                    role: "menuitem",
+                                    disabled: blocked,
+                                    title: "{done_title}",
+                                    onmounted: move |_| crate::focus_selector("#graph-task-menu-done"),
+                                    onclick: move |_| {
+                                        task_menu.set(None);
+                                        on_toggle.call(todo_id);
+                                    },
+                                    Icon { name: done_icon, size: 14 }
+                                    span { "{done_label}" }
+                                }
+                                button {
+                                    id: "graph-task-menu-delete",
+                                    class: "graph-edge-menu-item graph-context-menu-item danger",
+                                    r#type: "button",
+                                    role: "menuitem",
+                                    onclick: move |_| {
+                                        task_menu.set(None);
+                                        on_delete_task.call(todo_id);
+                                    },
+                                    Icon { name: "trash", size: 14 }
+                                    span { {tr("删除当前任务", "Delete this task")} }
+                                }
+                            }
+                            button {
+                                id: "graph-edge-menu-dismiss",
+                                class: "graph-edge-menu-dismiss",
+                                r#type: "button",
+                                tabindex: "-1",
+                                aria_hidden: "true",
+                                onclick: move |_| task_menu.set(None),
+                                {tr("关闭菜单", "Close menu")}
+                            }
+                        }
+                    }
                 }
             }
             if let Some(menu) = edge_menu().filter(|menu| {
