@@ -1753,9 +1753,28 @@ fn GraphCanvasView(
     // A standalone task (one with no dependencies yet) is still focusable:
     // dragging it dims the rest of the canvas just like a task in a chain, so
     // the grabbed card stays the clear center of attention.
+    // A selected dependency focuses its two endpoint tasks, matching the
+    // list view's edge focus behavior.
+    let selected_edge_focus: Option<(i64, i64)> = selected_edge_key.as_deref().and_then(|key| {
+        let rest = key.strip_prefix("edge-")?;
+        if rest.contains("-p") {
+            return None;
+        }
+        let (dependent, prerequisite) = rest.split_once('-')?;
+        let prerequisite = prerequisite.parse::<i64>().ok()?;
+        let dependent = dependent.parse::<i64>().ok()?;
+        (visible_ids.contains(&prerequisite) && visible_ids.contains(&dependent))
+            .then_some((prerequisite, dependent))
+    });
     let focus_id = focused_id.or(selected_id);
-    let related: BTreeSet<i64> = match focus_id {
-        Some(id) if id < 0 => {
+    let edge_focus = if focus_id.is_none() {
+        selected_edge_focus
+    } else {
+        None
+    };
+    let focus_active = focus_id.is_some() || edge_focus.is_some();
+    let related: BTreeSet<i64> = if let Some(id) = focus_id {
+        if id < 0 {
             let mut set = BTreeSet::new();
             set.insert(id);
             for (waiting, linked_project, _) in &cross_pairs {
@@ -1764,8 +1783,7 @@ fn GraphCanvasView(
                 }
             }
             set
-        }
-        Some(id) => {
+        } else {
             let mut set = dependency_ancestors(id, &visible_deps);
             set.extend(dependency_descendants(id, &visible_deps));
             set.insert(id);
@@ -1776,7 +1794,10 @@ fn GraphCanvasView(
             }
             set
         }
-        None => BTreeSet::new(),
+    } else if let Some((prerequisite, dependent)) = edge_focus {
+        BTreeSet::from([prerequisite, dependent])
+    } else {
+        BTreeSet::new()
     };
 
     // ------------------------------------------------------------ pixel layout
@@ -2054,7 +2075,7 @@ fn GraphCanvasView(
         if selected_id == Some(node_id) || focused_id == Some(node_id) {
             class.push_str(" selected");
         }
-        let dimmed = focus_id.is_some() && !related.contains(&node_id);
+        let dimmed = focus_active && !related.contains(&node_id);
         if dimmed {
             class.push_str(" dimmed");
         }
@@ -2204,15 +2225,14 @@ fn GraphCanvasView(
         } else {
             "edge-blocking"
         };
-        let relation_class = match focus_id {
-            Some(_) => {
-                if related.contains(&edge.todo_id) && related.contains(&edge.depends_on_id) {
-                    "related"
-                } else {
-                    "dimmed"
-                }
+        let relation_class = if focus_active {
+            if related.contains(&edge.todo_id) && related.contains(&edge.depends_on_id) {
+                "related"
+            } else {
+                "dimmed"
             }
-            None => "",
+        } else {
+            ""
         };
         let edge_is_related = relation_class == "related";
         let critical_class = if show_critical {
@@ -2320,7 +2340,7 @@ fn GraphCanvasView(
         if link_drag().and_then(|drag| drag.target) == Some(todo.id) {
             class.push_str(" link-target");
         }
-        if focus_id.is_some() && !related.contains(&todo.id) {
+        if focus_active && !related.contains(&todo.id) {
             class.push_str(" dimmed");
         }
 
@@ -3495,6 +3515,7 @@ fn GraphCanvasView(
                                     event.prevent_default();
                                     blur_canvas_input();
                                     selected.set(None);
+                                    focused.set(None);
                                     selected_edge.set(Some(select_key.clone()));
                                     let point = event.client_coordinates();
                                     link_drag.set(Some(LinkDrag {
