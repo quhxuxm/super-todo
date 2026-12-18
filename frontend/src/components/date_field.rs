@@ -281,6 +281,7 @@ fn open_date_picker(
     mut view_month: Signal<i64>,
     mut selected_time: Signal<(u8, u8)>,
 ) {
+    crate::blur_active_element();
     let (year, month) = date::parse_iso_date(source)
         .map(|(year, month, _)| (year, month))
         .unwrap_or((2026, 1));

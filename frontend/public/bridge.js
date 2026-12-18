@@ -1815,8 +1815,15 @@
           el.__superTodoRichPaste = handlePaste;
           el.addEventListener("paste", el.__superTodoRichPaste);
         }
-        el.focus();
-        caretToEnd(el);
+        // Do not summon the Android soft keyboard merely by opening the
+        // editor; let the user tap into the surface when ready to type.
+        const touchOnly =
+          window.matchMedia &&
+          window.matchMedia("(hover: none), (pointer: coarse)").matches;
+        if (!touchOnly) {
+          el.focus();
+          caretToEnd(el);
+        }
         updateCount(el);
         return String(length(el.innerText || ""));
       }
@@ -1905,4 +1912,8 @@
       true
     );
   })();
+
+  window.__superTodoIsAndroid = function () {
+    return /Android/i.test((navigator && navigator.userAgent) || "");
+  };
 })();

@@ -214,8 +214,10 @@ fn App() -> Element {
         if let Ok(stamp) = api::external_change_stamp().await {
             external_stamp.set(stamp);
         }
-        if let Ok(status) = api::agent_mcp_status().await {
-            mcp_status.set(status);
+        if !api::is_android() {
+            if let Ok(status) = api::agent_mcp_status().await {
+                mcp_status.set(status);
+            }
         }
         if let Ok(view) = api::github_sync_get_settings().await {
             let enabled = view.enabled;
@@ -251,6 +253,7 @@ fn App() -> Element {
     // ------------------------------------------------------------- handlers
 
     let mut open_modal = move |state: ModalState| {
+        blur_active_element();
         modal_error.set(None);
         graph_edit_pending.set(false);
         modal.set(Some(state));
@@ -901,7 +904,7 @@ fn App() -> Element {
     let sync_modal_open_value = sync_modal_open();
     let theme_modal_open_value = theme_modal_open();
     let language_modal_open_value = language_modal_open();
-    let mcp_modal_open_value = mcp_modal_open();
+    let mcp_modal_open_value = !api::is_android() && mcp_modal_open();
 
     let lists = snapshot_value
         .as_ref()
@@ -1599,6 +1602,17 @@ fn focus_id(id: &str) {
 
 fn focus_id_if_desktop(id: &str) {
     focus_selector_if_desktop(&format!("#{id}"));
+}
+
+/// Dismisses the soft keyboard before an overlay (modal, date picker) takes
+/// over the screen so it is not covered on Android.
+pub(crate) fn blur_active_element() {
+    spawn(async move {
+        let _ = document::eval(
+            "if (document.activeElement && document.activeElement.blur) document.activeElement.blur();",
+        )
+        .await;
+    });
 }
 
 fn focus_selector(selector: &str) {

@@ -257,6 +257,7 @@ pub fn ProjectField(
                 "data-project-menu-trigger": "",
                 disabled: lists.is_empty(),
                 onclick: move |_| {
+                    crate::blur_active_element();
                     picker.set(Some(ProjectPicker {
                         trigger_id: trigger_id.clone(),
                         title: tr("所属项目", "Project").to_string(),
@@ -304,6 +305,7 @@ pub fn ProjectFilter(
                 aria_expanded: is_open,
                 "data-project-menu-trigger": "",
                 onclick: move |_| {
+                    crate::blur_active_element();
                     picker.set(Some(ProjectPicker {
                         trigger_id: trigger_id.clone(),
                         title: tr("按项目筛选", "Filter by project").to_string(),

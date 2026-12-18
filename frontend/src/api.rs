@@ -34,6 +34,15 @@ use wasm_bindgen_futures::JsFuture;
 extern "C" {
     #[wasm_bindgen(js_name = __superTodoInvoke, catch)]
     fn raw_invoke(cmd: &str, args_json: &str) -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(js_name = __superTodoIsAndroid)]
+    fn raw_is_android() -> bool;
+}
+
+/// Android cannot run the desktop MCP integration, so its settings entry is
+/// hidden there.
+pub fn is_android() -> bool {
+    raw_is_android()
 }
 
 #[derive(serde::Deserialize)]

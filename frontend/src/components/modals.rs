@@ -285,7 +285,7 @@ fn RichTextEditorModal(
     use_effect(move || {
         let html = crate::richtext::sanitize(&initial);
         let script = format!(
-            "window.__superTodoRichText(\"mount\", {}, {}, {});",
+            "if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); window.__superTodoRichText(\"mount\", {}, {}, {});",
             js_string(RICH_EDITOR_ID),
             js_string(&html),
             js_string(placeholder)

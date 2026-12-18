@@ -228,7 +228,7 @@ pub fn Sidebar(
         let _ = (&nav_active, is_collapsed);
         spawn(async move {
             let _ = document::eval(
-                "requestAnimationFrame(() => { const item = document.querySelector('.sidebar-scroll > .sidebar-section .nav-item.active'); const box = item && item.closest('.sidebar-section'); if (!box || box.scrollWidth <= box.clientWidth + 1) return; const r = item.getBoundingClientRect(), b = box.getBoundingClientRect(), pad = 8; if (r.left < b.left + pad) box.scrollLeft -= b.left + pad - r.left; else if (r.right > b.right - pad) box.scrollLeft += r.right - b.right + pad; });",
+                "requestAnimationFrame(() => { const item = document.querySelector('.sidebar-scroll > .sidebar-section .nav-item.active'); const box = item && item.closest('.sidebar-section'); if (!box || box.scrollWidth <= box.clientWidth + 1) return; const r = item.getBoundingClientRect(), b = box.getBoundingClientRect(); box.scrollLeft += (r.left + r.width / 2) - (b.left + b.width / 2); });",
             )
             .await;
         });
@@ -239,7 +239,7 @@ pub fn Sidebar(
         let _ = (progress_project, is_collapsed);
         spawn(async move {
             let _ = document::eval(
-                "requestAnimationFrame(() => requestAnimationFrame(() => { const row = document.querySelector('.project-list .list-row.active'); const box = row && row.closest('.project-list'); if (!box) return; const r = row.getBoundingClientRect(), b = box.getBoundingClientRect(), pad = 6; if (box.scrollHeight > box.clientHeight + 1) { if (r.top < b.top + pad) box.scrollTop -= b.top + pad - r.top; else if (r.bottom > b.bottom - pad) box.scrollTop += r.bottom - b.bottom + pad; } if (box.scrollWidth > box.clientWidth + 1) { if (r.left < b.left + pad) box.scrollLeft -= b.left + pad - r.left; else if (r.right > b.right - pad) box.scrollLeft += r.right - b.right + pad; } }));",
+                "requestAnimationFrame(() => requestAnimationFrame(() => { const row = document.querySelector('.project-list .list-row.active'); const box = row && row.closest('.project-list'); if (!box) return; const r = row.getBoundingClientRect(), b = box.getBoundingClientRect(), pad = 6; if (box.scrollHeight > box.clientHeight + 1) { if (r.top < b.top + pad) box.scrollTop -= b.top + pad - r.top; else if (r.bottom > b.bottom - pad) box.scrollTop += r.bottom - b.bottom + pad; } if (box.scrollWidth > box.clientWidth + 1) { box.scrollLeft += (r.left + r.width / 2) - (b.left + b.width / 2); } }));",
             )
             .await;
         });
@@ -625,22 +625,24 @@ pub fn Sidebar(
                                     Icon { name: "cloud", size: 15 }
                                 }
                             }
-                            button {
-                                class: "config-item",
-                                r#type: "button",
-                                role: "menuitem",
-                                title: tr("配置 AI Agent 的 MCP 接入", "Configure MCP for AI agents"),
-                                onclick: move |_| {
-                                    config_menu.set(false);
-                                    on_open_mcp.call(());
-                                },
-                                span { class: "status-dot" }
-                                span { class: "config-item-copy",
-                                    span { class: "config-item-title", {tr("AI Agent 接入", "AI Agent integration")} }
-                                    span { class: "config-item-value", "{mcp_value}" }
-                                }
-                                span { class: "config-item-icon", aria_hidden: "true",
-                                    Icon { name: "settings", size: 15 }
+                            if !crate::api::is_android() {
+                                button {
+                                    class: "config-item",
+                                    r#type: "button",
+                                    role: "menuitem",
+                                    title: tr("配置 AI Agent 的 MCP 接入", "Configure MCP for AI agents"),
+                                    onclick: move |_| {
+                                        config_menu.set(false);
+                                        on_open_mcp.call(());
+                                    },
+                                    span { class: "status-dot" }
+                                    span { class: "config-item-copy",
+                                        span { class: "config-item-title", {tr("AI Agent 接入", "AI Agent integration")} }
+                                        span { class: "config-item-value", "{mcp_value}" }
+                                    }
+                                    span { class: "config-item-icon", aria_hidden: "true",
+                                        Icon { name: "settings", size: 15 }
+                                    }
                                 }
                             }
                         }

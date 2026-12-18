@@ -13,15 +13,15 @@ pub fn McpModal(
     on_stop: EventHandler<()>,
     on_close: EventHandler<()>,
 ) -> Element {
-    let endpoint = if status.url.is_empty() {
-        tr("未启动", "Not running").to_string()
-    } else {
-        status.url.clone()
-    };
     let state = if status.enabled {
         tr("运行中", "Running").to_string()
     } else {
         tr("未启动", "Not running").to_string()
+    };
+    let status_value = if status.url.is_empty() {
+        state
+    } else {
+        format!("{state} · {}", status.url)
     };
     rsx! {
         div { class: "modal-overlay theme-modal-overlay", role: "presentation",
@@ -51,7 +51,7 @@ pub fn McpModal(
 
                 div { class: "mcp-status-row",
                     span { class: "mcp-status-label", {tr("服务状态", "Server status")} }
-                    span { class: "mcp-status-value", "{state} · {endpoint}" }
+                    span { class: "mcp-status-value", "{status_value}" }
                 }
 
                 div { class: "mcp-actions",
