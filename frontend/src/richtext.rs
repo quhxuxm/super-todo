@@ -31,6 +31,9 @@ const ALLOWED_TAGS: [&str; 22] = [
     "h3",
 ];
 
+// WebKit and Chromium use this fixed blockquote style for native indentation.
+const INDENT_ATTR: &str = r#"style="margin: 0 0 0 40px; border: none; padding: 0px;""#;
+
 fn allowed_tag(name: &str) -> bool {
     ALLOWED_TAGS.contains(&name)
 }
@@ -38,6 +41,29 @@ fn allowed_tag(name: &str) -> bool {
 fn safe_href(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}
+
+fn safe_img_src(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return true;
+    }
+    const PREFIXES: [&str; 6] = [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/jpg;base64,",
+        "data:image/gif;base64,",
+        "data:image/webp;base64,",
+        "data:image/bmp;base64,",
+    ];
+    let Some(prefix) = PREFIXES.iter().find(|prefix| lower.starts_with(**prefix)) else {
+        return false;
+    };
+    let payload = &lower[prefix.len()..];
+    !payload.is_empty()
+        && payload
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
 }
 
 fn escape_attr(value: &str) -> String {
@@ -54,18 +80,33 @@ fn escape_attr(value: &str) -> String {
     out
 }
 
-/// Returns the URL of an `<a ...>` tag only when it has a double- or
-/// single-quoted `href` attribute; otherwise returns `None`.
-fn extract_href(raw: &str) -> Option<String> {
-    let lower = raw.to_ascii_lowercase();
-    for quote in ['"', '\''] {
-        let needle = format!("href={quote}");
-        if let Some(at) = lower.find(&needle) {
-            let rest = &raw[at + needle.len()..];
-            if let Some(end) = rest.find(quote) {
-                return Some(rest[..end].to_string());
+/// Returns the value of a quoted attribute, e.g. `src="..."`, from the raw
+/// contents of a tag (the tag name included).
+fn extract_attr(raw: &str, attr: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let name = attr.as_bytes();
+    let mut i = 0;
+    while i + name.len() <= bytes.len() {
+        let boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        if boundary && bytes[i..i + name.len()].eq_ignore_ascii_case(name) {
+            let mut j = i + name.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                    let quote = bytes[j];
+                    let start = j + 1;
+                    let end = start + raw[start..].find(quote as char)?;
+                    return Some(raw[start..end].to_string());
+                }
             }
         }
+        i += 1;
     }
     None
 }
@@ -168,13 +209,26 @@ pub fn sanitize(input: &str) -> String {
                         } else {
                             out.push_str("</a>");
                         }
-                    } else if allowed_tag(&name) {
+                    } else if name != "img" && allowed_tag(&name) {
                         out.push_str("</");
                         out.push_str(&name);
                         out.push('>');
                     }
+                } else if name == "img" {
+                    let src = extract_attr(&raw, "src").filter(|url| safe_img_src(url));
+                    if let Some(src) = src {
+                        out.push_str("<img src=\"");
+                        out.push_str(&escape_attr(src.trim()));
+                        out.push('"');
+                        if let Some(alt) = extract_attr(&raw, "alt") {
+                            out.push_str(" alt=\"");
+                            out.push_str(&escape_attr(&alt));
+                            out.push('"');
+                        }
+                        out.push('>');
+                    }
                 } else if name == "a" {
-                    let href = extract_href(&raw).filter(|url| safe_href(url));
+                    let href = extract_attr(&raw, "href").filter(|url| safe_href(url));
                     if let Some(href) = href {
                         out.push_str("<a href=\"");
                         out.push_str(&escape_attr(&href));
@@ -185,6 +239,10 @@ pub fn sanitize(input: &str) -> String {
                 } else if allowed_tag(&name) {
                     out.push('<');
                     out.push_str(&name);
+                    if name == "blockquote" && raw[name.len()..].trim() == INDENT_ATTR {
+                        out.push(' ');
+                        out.push_str(INDENT_ATTR);
+                    }
                     out.push('>');
                 }
                 i = j + 1;
@@ -302,6 +360,47 @@ mod tests {
     fn sanitize_keeps_formatting_and_drops_scripts() {
         let html = "<p>Hello <strong>world</strong><script>alert(1)</script><img src=x onerror=alert(2)></p>";
         assert_eq!(sanitize(html), "<p>Hello <strong>world</strong></p>");
+    }
+
+    #[test]
+    fn sanitize_preserves_native_indent_across_saves() {
+        let html = format!(
+            "<blockquote {INDENT_ATTR}><blockquote {INDENT_ATTR}><p>Indented</p></blockquote>\
+             </blockquote><blockquote>Quote</blockquote>"
+        );
+        let saved = sanitize(&html);
+        assert_eq!(saved, html);
+        assert_eq!(sanitize(&saved), saved);
+        assert_eq!(plain_text(&saved), "Indented Quote");
+        assert_eq!(
+            sanitize(&format!(
+                "<blockquote {INDENT_ATTR} onclick=\"alert(1)\">Quote</blockquote>"
+            )),
+            "<blockquote>Quote</blockquote>"
+        );
+        assert_eq!(
+            sanitize(r#"<blockquote style="position: fixed;">Quote</blockquote>"#),
+            "<blockquote>Quote</blockquote>"
+        );
+    }
+
+    #[test]
+    fn sanitize_keeps_safe_images_only() {
+        assert_eq!(
+            sanitize("<p><img src=\"https://example.com/a.png\" onerror=\"x\"></p>"),
+            "<p><img src=\"https://example.com/a.png\"></p>"
+        );
+        let data = "data:image/png;base64,iVBORw0KGgo=";
+        assert_eq!(
+            sanitize(&format!("<img src=\"{data}\" alt=\"Shot\" />")),
+            format!("<img src=\"{data}\" alt=\"Shot\">")
+        );
+        assert_eq!(
+            sanitize("<img src=\"data:image/svg+xml;base64,PHN2Zz4=\">"),
+            ""
+        );
+        assert_eq!(sanitize("<img src=\"javascript:alert(1)\">"), "");
+        assert_eq!(sanitize("<img src=x onerror=alert(1)>"), "");
     }
 
     #[test]

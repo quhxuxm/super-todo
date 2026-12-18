@@ -286,7 +286,7 @@ pub fn clean_todo_fields(
     }
 
     let notes = notes.trim();
-    if notes.chars().count() > NOTES_MAX_CHARS {
+    if notes_char_count(notes) > NOTES_MAX_CHARS {
         return Err(crate::t_args(
             "error.task.notes_too_long",
             &[NOTES_MAX_CHARS.to_string()],
@@ -302,6 +302,32 @@ pub fn clean_todo_fields(
         due_date,
         risk_date,
     })
+}
+
+/// Counts note characters while ignoring the base64 payload of embedded
+/// images, so pasting a picture does not consume the text budget.
+fn notes_char_count(notes: &str) -> usize {
+    let bytes = notes.as_bytes();
+    let mut ignored = 0usize;
+    let mut i = 0usize;
+    while i + 11 <= bytes.len() {
+        let is_image_data = bytes[i..i + 11].eq_ignore_ascii_case(b"data:image/");
+        if is_image_data
+            && i >= 5
+            && bytes[i - 5..i - 1].eq_ignore_ascii_case(b"src=")
+            && matches!(bytes[i - 1], b'"' | b'\'')
+        {
+            let quote = bytes[i - 1];
+            if let Some(offset) = bytes[i..].iter().position(|&b| b == quote) {
+                let end = i + offset;
+                ignored += notes[i..end].chars().count();
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    notes.chars().count().saturating_sub(ignored)
 }
 
 /// Accepts `None`, an empty string, `YYYY-MM-DD` (legacy) or a local date/time
@@ -680,6 +706,17 @@ mod tests {
         assert!(clean_todo_fields("   ", "", None, None).is_err());
         assert!(clean_todo_fields(&"字".repeat(TITLE_MAX_CHARS + 1), "", None, None).is_err());
         assert!(clean_todo_fields("任务", &"字".repeat(NOTES_MAX_CHARS + 1), None, None).is_err());
+        let image = format!(
+            "<p>截图</p><img src=\"data:image/png;base64,{}\">",
+            "A".repeat(NOTES_MAX_CHARS * 2)
+        );
+        assert!(clean_todo_fields("任务", &image, None, None).is_ok());
+        let long_text = format!(
+            "<p>{}</p><img src=\"data:image/png;base64,{}\">",
+            "字".repeat(NOTES_MAX_CHARS),
+            "A".repeat(100)
+        );
+        assert!(clean_todo_fields("任务", &long_text, None, None).is_err());
         assert!(clean_todo_fields("任务", "", Some("2026-02-30"), None).is_err());
     }
 

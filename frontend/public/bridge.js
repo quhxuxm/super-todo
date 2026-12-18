@@ -387,7 +387,8 @@
       if (!title) throw "任务标题不能为空";
       if ([...title].length > 200) throw "任务标题不能超过 200 个字符";
       const notes = String(input.notes || "").trim();
-      if ([...notes].length > 20000) throw "备注不能超过 20000 个字符";
+      const notesText = notes.replace(/\bsrc\s*=\s*(["'])data:image\/[^"']*\1/gi, "");
+      if ([...notesText].length > 20000) throw "备注不能超过 20000 个字符";
       function cleanDate(value, label) {
         const text = value ? String(value).trim() : null;
         if (!text) return null;
@@ -1485,6 +1486,7 @@
     let savedRange = null;
 
     const length = (text) => [...(text || "")].length;
+    const IMAGE_MAX_CHARS = 1400000;
 
     function updateCount(el) {
       const counter = document.getElementById(el.id + "-count");
@@ -1502,6 +1504,122 @@
       }
     }
 
+    // Shrinks large pictures before embedding them in the note so notes stay
+    // light enough to store and sync.
+    function prepareImage(src, original) {
+      return new Promise((resolve) => {
+        if (!src) {
+          resolve("");
+          return;
+        }
+        if (original && /^data:image\/gif/i.test(original) && original.length <= IMAGE_MAX_CHARS) {
+          resolve(original);
+          return;
+        }
+        const img = new Image();
+        img.onload = () => {
+          const width0 = img.naturalWidth || 1;
+          const height0 = img.naturalHeight || 1;
+          const maxDim = 1600;
+          const scale = Math.min(1, maxDim / Math.max(width0, height0));
+          if (scale === 1 && original && original.length <= 700000) {
+            resolve(original);
+            return;
+          }
+          let width = Math.max(1, Math.round(width0 * scale));
+          let height = Math.max(1, Math.round(height0 * scale));
+          while (true) {
+            const canvas = document.createElement("canvas");
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) {
+              resolve(original || src);
+              return;
+            }
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, width, height);
+            ctx.drawImage(img, 0, 0, width, height);
+            let quality = 0.82;
+            let out = canvas.toDataURL("image/jpeg", quality);
+            while (out.length > IMAGE_MAX_CHARS && quality > 0.42) {
+              quality -= 0.1;
+              out = canvas.toDataURL("image/jpeg", quality);
+            }
+            if (out.length <= IMAGE_MAX_CHARS || Math.max(width, height) <= 640) {
+              resolve(out);
+              return;
+            }
+            width = Math.max(1, Math.round(width * 0.75));
+            height = Math.max(1, Math.round(height * 0.75));
+          }
+        };
+        img.onerror = () => resolve("");
+        img.src = src;
+      });
+    }
+
+    function insertImage(el, src) {
+      if (!src) return false;
+      el.focus();
+      const selection = window.getSelection();
+      if (savedRange && el.contains(savedRange.commonAncestorContainer)) {
+        selection.removeAllRanges();
+        selection.addRange(savedRange);
+      }
+      let inserted = false;
+      try {
+        inserted = document.execCommand("insertImage", false, src);
+      } catch (_) {}
+      if (!inserted) {
+        const img = document.createElement("img");
+        img.src = src;
+        const range =
+          selection && selection.rangeCount && el.contains(selection.anchorNode)
+            ? selection.getRangeAt(0)
+            : null;
+        if (range) {
+          range.deleteContents();
+          range.insertNode(img);
+          range.setStartAfter(img);
+          range.collapse(true);
+          selection.removeAllRanges();
+          selection.addRange(range);
+        } else {
+          el.appendChild(img);
+        }
+      }
+      savedRange = null;
+      updateCount(el);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      return true;
+    }
+
+    function handlePaste(event) {
+      const items = event.clipboardData && event.clipboardData.items;
+      if (!items) return;
+      let file = null;
+      for (const item of items) {
+        if (item.type && item.type.indexOf("image/") === 0) {
+          file = item.getAsFile();
+          if (file) break;
+        }
+      }
+      if (!file) return;
+      event.preventDefault();
+      const el = event.currentTarget;
+      const selection = window.getSelection();
+      if (selection && selection.rangeCount && el.contains(selection.anchorNode)) {
+        savedRange = selection.getRangeAt(0).cloneRange();
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const raw = String(reader.result || "");
+        prepareImage(raw, raw).then((src) => insertImage(el, src));
+      };
+      reader.readAsDataURL(file);
+    }
+
     window.__superTodoRichText = function (action, id, value, extra) {
       const el = document.getElementById(id);
       if (!el) return "";
@@ -1513,6 +1631,10 @@
         if (!el.__superTodoRichInput) {
           el.__superTodoRichInput = () => updateCount(el);
           el.addEventListener("input", el.__superTodoRichInput);
+        }
+        if (!el.__superTodoRichPaste) {
+          el.__superTodoRichPaste = handlePaste;
+          el.addEventListener("paste", el.__superTodoRichPaste);
         }
         el.focus();
         caretToEnd(el);
@@ -1526,6 +1648,25 @@
           savedRange = selection.getRangeAt(0).cloneRange();
         }
         return "";
+      }
+
+      if (action === "image-data") {
+        const raw = String(value || "");
+        prepareImage(raw, raw).then((src) => insertImage(el, src));
+        return "";
+      }
+
+      if (action === "image") {
+        const url = String(value || "").trim();
+        if (!url) return "";
+        el.focus();
+        const selection = window.getSelection();
+        if (savedRange && el.contains(savedRange.commonAncestorContainer)) {
+          selection.removeAllRanges();
+          selection.addRange(savedRange);
+        }
+        insertImage(el, url);
+        return String(length(el.innerText || ""));
       }
 
       if (action === "exec" || action === "link") {
@@ -1552,10 +1693,37 @@
           el.removeEventListener("input", el.__superTodoRichInput);
           el.__superTodoRichInput = null;
         }
+        if (el.__superTodoRichPaste) {
+          el.removeEventListener("paste", el.__superTodoRichPaste);
+          el.__superTodoRichPaste = null;
+        }
         savedRange = null;
         return "";
       }
       return "";
     };
+
+    // Local image picks go through the file input rendered by the editor
+    // toolbar. Reading the file here keeps large pictures out of the
+    // Rust/WASM bridge.
+    document.addEventListener(
+      "change",
+      (event) => {
+        const input = event.target;
+        if (!input || input.id !== "notes-image-input") return;
+        const file = input.files && input.files[0];
+        input.value = "";
+        if (!file || (file.type && file.type.indexOf("image/") !== 0)) return;
+        const el = document.getElementById("notes-rich-editor");
+        if (!el) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          const raw = String(reader.result || "");
+          prepareImage(raw, raw).then((src) => insertImage(el, src));
+        };
+        reader.readAsDataURL(file);
+      },
+      true
+    );
   })();
 })();

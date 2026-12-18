@@ -275,10 +275,12 @@ fn RichTextEditorModal(
 ) -> Element {
     let mut link_open = use_signal(|| false);
     let mut link_url = use_signal(String::new);
+    let mut image_open = use_signal(|| false);
+    let mut image_url = use_signal(String::new);
 
     let placeholder = tr(
-        "在这里写备注，可加粗、列表、插入链接…",
-        "Write notes here — bold, lists, links…",
+        "在这里写备注，可加粗、列表、插入链接和图片…",
+        "Write notes here — bold, lists, links and images…",
     );
     use_effect(move || {
         let html = crate::richtext::sanitize(&initial);
@@ -355,6 +357,14 @@ fn RichTextEditorModal(
                         title: tr("有序列表", "Numbered list"), aria_label: tr("有序列表", "Numbered list"),
                         onclick: move |_| rich_call("exec", "insertOrderedList", ""), "1." }
                     button { class: "rich-tool", r#type: "button",
+                        title: tr("减少缩进", "Decrease indent"), aria_label: tr("减少缩进", "Decrease indent"),
+                        onclick: move |_| rich_call("exec", "outdent", ""),
+                        Icon { name: "indent-decrease", size: 16 } }
+                    button { class: "rich-tool", r#type: "button",
+                        title: tr("增加缩进", "Increase indent"), aria_label: tr("增加缩进", "Increase indent"),
+                        onclick: move |_| rich_call("exec", "indent", ""),
+                        Icon { name: "indent-increase", size: 16 } }
+                    button { class: "rich-tool", r#type: "button",
                         title: tr("引用", "Quote"), aria_label: tr("引用", "Quote"),
                         onclick: move |_| rich_call("exec", "formatBlock", "blockquote"), "❝" }
                     button { class: "rich-tool", r#type: "button",
@@ -368,6 +378,14 @@ fn RichTextEditorModal(
                             link_open.set(true);
                         },
                         Icon { name: "external", size: 14 } }
+                    button { class: "rich-tool", r#type: "button",
+                        title: tr("插入图片", "Insert image"), aria_label: tr("插入图片", "Insert image"),
+                        onclick: move |_| {
+                            rich_call("save-range", "", "");
+                            image_url.set(String::new());
+                            image_open.set(!image_open());
+                        },
+                        Icon { name: "image", size: 15 } }
                     button { class: "rich-tool", r#type: "button",
                         title: tr("移除链接", "Remove link"), aria_label: tr("移除链接", "Remove link"),
                         onclick: move |_| rich_call("exec", "unlink", ""), "⤫" }
@@ -404,6 +422,39 @@ fn RichTextEditorModal(
                         button { r#type: "submit", class: "btn-soft", {tr("插入链接", "Insert link")} }
                         button { r#type: "button", class: "btn-secondary",
                             onclick: move |_| link_open.set(false), {tr("取消", "Cancel")} }
+                    }
+                }
+
+                if image_open() {
+                    form { class: "rich-link-form",
+                        onsubmit: move |event| {
+                            event.prevent_default();
+                            let url = image_url().trim().to_string();
+                            if !url.is_empty() {
+                                rich_call("image", "", &url);
+                            }
+                            image_url.set(String::new());
+                            image_open.set(false);
+                        },
+                        input {
+                            class: "text-input rich-link-input",
+                            r#type: "text",
+                            placeholder: tr("图片链接 https://…", "Image URL https://…"),
+                            value: "{image_url()}",
+                            oninput: move |event| image_url.set(event.value()),
+                        }
+                        label { class: "btn-soft rich-file-label", r#for: "notes-image-input",
+                            {tr("本地图片", "Local image")} }
+                        button { r#type: "submit", class: "btn-soft", {tr("插入", "Insert")} }
+                        button { r#type: "button", class: "btn-secondary",
+                            onclick: move |_| image_open.set(false), {tr("取消", "Cancel")} }
+                    }
+                    input {
+                        id: "notes-image-input",
+                        class: "rich-file-input",
+                        r#type: "file",
+                        accept: "image/*",
+                        onchange: move |_| image_open.set(false),
                     }
                 }
 

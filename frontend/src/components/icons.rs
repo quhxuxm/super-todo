@@ -143,6 +143,19 @@ pub fn Icon(name: &'static str, size: u32) -> Element {
                     path { d: "M12 3l7 2.7v5.5c0 4.3-2.8 7.7-7 9.6-4.2-1.9-7-5.3-7-9.6V5.7L12 3z" }
                     path { d: "M9 12.2l2.1 2.1 4-4.2" }
                 },
+                "image" => rsx! {
+                    rect { x: "3.5", y: "4.5", width: "17", height: "15", rx: "3" }
+                    circle { cx: "8.5", cy: "9.5", r: "1.5" }
+                    path { d: "M4 17l4.5-4.5 3.2 3.2 2.6-2.6L20 18.5" }
+                },
+                "indent-increase" => rsx! {
+                    path { d: "M11 6h10M11 12h10M11 18h10M3 6h5M3 18h5" }
+                    path { d: "M3 9.5L6.5 12 3 14.5" }
+                },
+                "indent-decrease" => rsx! {
+                    path { d: "M11 6h10M11 12h10M11 18h10M3 6h5M3 18h5" }
+                    path { d: "M6.5 9.5L3 12l3.5 2.5" }
+                },
                 _ => rsx! { circle { cx: "12", cy: "12", r: "4" } },
             }}
         }

@@ -2700,6 +2700,25 @@ button:focus-visible {
     height: 38px;
 }
 
+.rich-file-label {
+    display: inline-flex;
+    align-items: center;
+    height: 38px;
+    padding: 0 14px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.rich-file-input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    border: 0;
+    opacity: 0;
+    pointer-events: none;
+}
+
 .rich-surface {
     flex: 1;
     min-height: 260px;
@@ -2765,8 +2784,7 @@ button:focus-visible {
     margin: 2px 0;
 }
 
-.rich-surface blockquote,
-.notes-rich blockquote {
+:is(.rich-surface, .notes-rich) blockquote:not([style="margin: 0 0 0 40px; border: none; padding: 0px;"]) {
     margin: 8px 0;
     padding: 4px 0 4px 12px;
     border-left: 3px solid var(--coral);
@@ -2793,6 +2811,29 @@ button:focus-visible {
 .notes-rich a {
     color: var(--coral-deep);
     text-decoration: underline;
+}
+
+.rich-surface img,
+.notes-rich img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin: 8px 0;
+    border-radius: 8px;
+}
+
+.notes-field-rich img {
+    max-height: 180px;
+    width: auto;
+}
+
+.task-notes.notes-rich img {
+    display: inline-block;
+    max-height: 72px;
+    max-width: 160px;
+    width: auto;
+    margin: 0 4px 0 0;
+    vertical-align: middle;
 }
 
 .notes-field-rich > :first-child {
@@ -8195,8 +8236,7 @@ button:focus-visible {
     background: var(--t-surface-3);
 }
 
-:root[data-theme]:not([data-theme="paper"]) .rich-surface blockquote,
-:root[data-theme]:not([data-theme="paper"]) .notes-rich blockquote {
+:root[data-theme]:not([data-theme="paper"]) :is(.rich-surface, .notes-rich) blockquote:not([style="margin: 0 0 0 40px; border: none; padding: 0px;"]) {
     color: var(--t-text-soft);
 }
 
