@@ -1786,24 +1786,24 @@ fn apply_dependency_change(
     let removed = change.removed;
     let added = change.added;
     let inverse = DependencyChange {
-        removed: added,
-        added: removed,
+        removed: added.clone(),
+        added: removed.clone(),
     };
 
-    let build_input = |todo: &Todo, add: Option<i64>, remove: Option<i64>| {
+    let build_input = |todo: &Todo, add: &[i64], remove: &[i64]| {
         let mut ids: Vec<i64> = data
             .dependencies
             .iter()
             .filter(|edge| {
                 edge.todo_id == todo.id
                     && edge.depends_on_id != todo.id
-                    && edge.depends_on_id != remove.unwrap_or_default()
+                    && !remove.contains(&edge.depends_on_id)
             })
             .map(|edge| edge.depends_on_id)
             .collect();
-        if let Some(id) = add {
-            if !ids.contains(&id) {
-                ids.push(id);
+        for id in add {
+            if !ids.contains(id) {
+                ids.push(*id);
             }
         }
         ids.sort_unstable();
@@ -1821,39 +1821,236 @@ fn apply_dependency_change(
         }
     };
 
-    // Dropped on empty canvas: remove the dependency this arrow stood for.
-    // No cycle/completion checks are needed for a removal — it only unlocks
-    // work.
-    let Some((add_prerequisite_id, add_dependent_id)) = added else {
-        let Some((remove_prerequisite_id, remove_dependent_id)) = removed else {
+    // Removing dependencies: a task-to-task edge removes one link, while a
+    // cross-project edge removes every link from the waiting task into that
+    // project.
+    if added.is_empty() {
+        let removed: Vec<(i64, i64)> = removed
+            .into_iter()
+            .filter(|(prerequisite_id, dependent_id)| {
+                data.dependencies.iter().any(|edge| {
+                    edge.todo_id == *dependent_id && edge.depends_on_id == *prerequisite_id
+                })
+            })
+            .collect();
+        if removed.is_empty() {
             clear_undo_busy(busy);
             return;
+        }
+        let mut dependent_ids: Vec<i64> = removed.iter().map(|(_, id)| *id).collect();
+        dependent_ids.sort_unstable();
+        dependent_ids.dedup();
+        let mut inputs = Vec::new();
+        for dependent_id in &dependent_ids {
+            let Some(dependent) = data.todos.iter().find(|todo| todo.id == *dependent_id) else {
+                clear_undo_busy(busy);
+                return;
+            };
+            let remove_ids: Vec<i64> = removed
+                .iter()
+                .filter(|(_, id)| id == dependent_id)
+                .map(|(prerequisite_id, _)| *prerequisite_id)
+                .collect();
+            inputs.push(build_input(dependent, &[], &remove_ids));
+        }
+        let message = if undoable {
+            if removed.len() == 1 {
+                let remove_prerequisite_id = removed[0].0;
+                let prerequisite_title = data
+                    .todos
+                    .iter()
+                    .find(|todo| todo.id == remove_prerequisite_id)
+                    .map(|todo| shorten(&todo.title, 16))
+                    .unwrap_or_default();
+                tf(
+                    format!("已移除前置依赖「{prerequisite_title}」"),
+                    format!("Removed prerequisite \"{prerequisite_title}\""),
+                )
+            } else {
+                let project_name = removed
+                    .first()
+                    .and_then(|(prerequisite_id, _)| {
+                        data.todos.iter().find(|todo| todo.id == *prerequisite_id)
+                    })
+                    .and_then(|todo| data.lists.iter().find(|list| list.id == todo.list_id))
+                    .map(|list| shorten(&list.name, 16));
+                match project_name {
+                    Some(name) => tf(
+                        format!("已移除与「{name}」的依赖"),
+                        format!("Removed dependencies on \"{name}\""),
+                    ),
+                    None => tf(
+                        format!("已移除 {} 项依赖", removed.len()),
+                        format!("Removed {} dependencies", removed.len()),
+                    ),
+                }
+            }
+        } else {
+            tr("已撤销依赖更改", "Dependency change undone").to_string()
         };
-        if !data.dependencies.iter().any(|edge| {
-            edge.todo_id == remove_dependent_id && edge.depends_on_id == remove_prerequisite_id
-        }) {
+        let undo_action = if undoable {
+            Some(UndoAction::Dependency(inverse))
+        } else {
+            None
+        };
+        spawn(async move {
+            let mut latest = None;
+            for input in inputs {
+                match api::update_todo(input).await {
+                    Ok(data) => latest = Some(data),
+                    Err(message) => {
+                        toast_now(toast, message, ToastTone::Error);
+                        clear_undo_busy(busy);
+                        return;
+                    }
+                }
+            }
+            let Some(data) = latest else {
+                clear_undo_busy(busy);
+                return;
+            };
+            snapshot.set(Some(data));
+            if let Some(action) = undo_action {
+                if let Some(stack) = graph_undo_stack {
+                    record_graph_undo(stack, action.clone());
+                }
+                push_toast(toast, message, ToastTone::Success, Some(action));
+            } else {
+                toast_now(toast, message, ToastTone::Success);
+            }
+            clear_undo_busy(busy);
+            sync_after_mutation(sync_config, sync_running, sync_dirty, toast, snapshot);
+        });
+        return;
+    }
+
+    if added.len() > 1 {
+        let add_dependent_id = added[0].1;
+        if added.iter().any(|(_, dependent_id)| *dependent_id != add_dependent_id) {
             clear_undo_busy(busy);
             return;
         }
         let Some(dependent) = data
             .todos
             .iter()
-            .find(|todo| todo.id == remove_dependent_id)
+            .find(|todo| todo.id == add_dependent_id)
+            .cloned()
         else {
             clear_undo_busy(busy);
             return;
         };
-        let prerequisite_title = data
-            .todos
+        let removed_existing: Vec<(i64, i64)> = removed
             .iter()
-            .find(|todo| todo.id == remove_prerequisite_id)
-            .map(|todo| shorten(&todo.title, 16))
-            .unwrap_or_default();
-        let input = build_input(dependent, None, Some(remove_prerequisite_id));
+            .filter(|(prerequisite_id, dependent_id)| {
+                data.dependencies.iter().any(|edge| {
+                    edge.todo_id == *dependent_id && edge.depends_on_id == *prerequisite_id
+                })
+            })
+            .copied()
+            .collect();
+        let mut graph: Vec<TodoDependency> = data
+            .dependencies
+            .iter()
+            .filter(|edge| !removed_existing.contains(&(edge.depends_on_id, edge.todo_id)))
+            .cloned()
+            .collect();
+        let mut add_ids: Vec<i64> = Vec::new();
+        for &(add_prerequisite_id, add_dependent_id) in &added {
+            if add_prerequisite_id == add_dependent_id {
+                clear_undo_busy(busy);
+                return;
+            }
+            let Some(prerequisite) = data
+                .todos
+                .iter()
+                .find(|todo| todo.id == add_prerequisite_id)
+                .cloned()
+            else {
+                clear_undo_busy(busy);
+                return;
+            };
+            if graph.iter().any(|edge| {
+                edge.todo_id == add_dependent_id && edge.depends_on_id == add_prerequisite_id
+            }) {
+                continue;
+            }
+            if dependent.completed && !prerequisite.completed {
+                toast_now(
+                    toast,
+                    tf(
+                        format!(
+                            "已完成的「{}」不能依赖未完成的任务",
+                            shorten(&dependent.title, 16)
+                        ),
+                        format!(
+                            "Completed task \"{}\" cannot depend on an unfinished task",
+                            shorten(&dependent.title, 16)
+                        ),
+                    ),
+                    ToastTone::Error,
+                );
+                clear_undo_busy(busy);
+                return;
+            }
+            if would_create_cycle(add_dependent_id, add_prerequisite_id, &graph) {
+                toast_now(
+                    toast,
+                    tr(
+                        "不能添加该依赖：会形成循环依赖",
+                        "Cannot add this dependency: it would create a cycle",
+                    ),
+                    ToastTone::Error,
+                );
+                clear_undo_busy(busy);
+                return;
+            }
+            graph.push(TodoDependency {
+                todo_id: add_dependent_id,
+                depends_on_id: add_prerequisite_id,
+            });
+            if !add_ids.contains(&add_prerequisite_id) {
+                add_ids.push(add_prerequisite_id);
+            }
+        }
+        if add_ids.is_empty() {
+            clear_undo_busy(busy);
+            return;
+        }
+        let remove_ids: Vec<i64> = removed_existing
+            .iter()
+            .filter(|(_, dependent_id)| *dependent_id == add_dependent_id)
+            .map(|(prerequisite_id, _)| *prerequisite_id)
+            .collect();
+        let mut old_dependent_ids: Vec<i64> = removed_existing
+            .iter()
+            .filter(|(_, dependent_id)| *dependent_id != add_dependent_id)
+            .map(|(_, dependent_id)| *dependent_id)
+            .collect();
+        old_dependent_ids.sort_unstable();
+        old_dependent_ids.dedup();
+        let mut old_inputs = Vec::new();
+        for dependent_id in old_dependent_ids {
+            let Some(old_dependent) = data
+                .todos
+                .iter()
+                .find(|todo| todo.id == dependent_id)
+                .cloned()
+            else {
+                clear_undo_busy(busy);
+                return;
+            };
+            let old_remove_ids: Vec<i64> = removed_existing
+                .iter()
+                .filter(|(_, dep)| *dep == dependent_id)
+                .map(|(prerequisite_id, _)| *prerequisite_id)
+                .collect();
+            old_inputs.push(build_input(&old_dependent, &[], &old_remove_ids));
+        }
+        let input = build_input(&dependent, &add_ids, &remove_ids);
         let message = if undoable {
             tf(
-                format!("已移除前置依赖「{prerequisite_title}」"),
-                format!("Removed prerequisite \"{prerequisite_title}\""),
+                format!("已添加 {} 项依赖", add_ids.len()),
+                format!("Added {} dependencies", add_ids.len()),
             )
         } else {
             tr("已撤销依赖更改", "Dependency change undone").to_string()
@@ -1864,6 +2061,16 @@ fn apply_dependency_change(
             None
         };
         spawn(async move {
+            for old_input in old_inputs {
+                match api::update_todo(old_input).await {
+                    Ok(data) => snapshot.set(Some(data)),
+                    Err(message) => {
+                        toast_now(toast, message, ToastTone::Error);
+                        clear_undo_busy(busy);
+                        return;
+                    }
+                }
+            }
             match api::update_todo(input).await {
                 Ok(data) => {
                     snapshot.set(Some(data));
@@ -1885,13 +2092,23 @@ fn apply_dependency_change(
             }
         });
         return;
-    };
+    }
 
+    let (add_prerequisite_id, add_dependent_id) = added[0];
+    let removed_existing: Vec<(i64, i64)> = removed
+        .iter()
+        .filter(|(prerequisite_id, dependent_id)| {
+            data.dependencies.iter().any(|edge| {
+                edge.todo_id == *dependent_id && edge.depends_on_id == *prerequisite_id
+            })
+        })
+        .copied()
+        .collect();
     if add_prerequisite_id == add_dependent_id {
         clear_undo_busy(busy);
         return;
     }
-    if removed == Some((add_prerequisite_id, add_dependent_id)) {
+    if removed_existing.contains(&(add_prerequisite_id, add_dependent_id)) {
         clear_undo_busy(busy);
         return;
     }
@@ -1924,7 +2141,7 @@ fn apply_dependency_change(
     let graph: Vec<TodoDependency> = data
         .dependencies
         .iter()
-        .filter(|edge| Some((edge.depends_on_id, edge.todo_id)) != removed)
+        .filter(|edge| !removed_existing.contains(&(edge.depends_on_id, edge.todo_id)))
         .cloned()
         .collect();
     if would_create_cycle(add_dependent_id, add_prerequisite_id, &graph) {
@@ -1958,31 +2175,37 @@ fn apply_dependency_change(
         return;
     }
 
-    let same_dependent_move =
-        removed.is_some_and(|(_, remove_dependent_id)| remove_dependent_id == add_dependent_id);
-    // Moving the prerequisite of the same dependent updates it in one go;
-    // moving the dependent of a prerequisite removes from the old task first
-    // and then adds to the new one.
-    let old_input = if same_dependent_move {
-        None
-    } else {
-        removed.and_then(|(remove_prerequisite_id, remove_dependent_id)| {
-            data.todos
-                .iter()
-                .find(|todo| todo.id == remove_dependent_id)
-                .map(|todo| build_input(todo, None, Some(remove_prerequisite_id)))
-        })
-    };
-    let removal_from_dependent = if same_dependent_move {
-        removed.map(|(remove_prerequisite_id, _)| remove_prerequisite_id)
-    } else {
-        None
-    };
-    let moved_edge = removed.is_some();
+    let removal_from_dependent: Vec<i64> = removed_existing
+        .iter()
+        .filter(|(_, dependent_id)| *dependent_id == add_dependent_id)
+        .map(|(prerequisite_id, _)| *prerequisite_id)
+        .collect();
+    let mut old_dependent_ids: Vec<i64> = removed_existing
+        .iter()
+        .filter(|(_, dependent_id)| *dependent_id != add_dependent_id)
+        .map(|(_, dependent_id)| *dependent_id)
+        .collect();
+    old_dependent_ids.sort_unstable();
+    old_dependent_ids.dedup();
+    let mut old_inputs = Vec::new();
+    for dependent_id in old_dependent_ids {
+        let Some(old_dependent) = data.todos.iter().find(|todo| todo.id == dependent_id) else {
+            clear_undo_busy(busy);
+            return;
+        };
+        let remove_ids: Vec<i64> = removed_existing
+            .iter()
+            .filter(|(_, dep)| *dep == dependent_id)
+            .map(|(prerequisite_id, _)| *prerequisite_id)
+            .collect();
+        old_inputs.push(build_input(old_dependent, &[], &remove_ids));
+    }
+    let moved_edge = !removed_existing.is_empty();
+    let same_dependent_move = moved_edge && old_inputs.is_empty();
     let next_input = build_input(
         &dependent,
-        Some(add_prerequisite_id),
-        removal_from_dependent,
+        &[add_prerequisite_id],
+        &removal_from_dependent,
     );
     let prerequisite_title = shorten(&prerequisite.title, 16);
     let dependent_title = shorten(&dependent.title, 16);
@@ -2010,8 +2233,8 @@ fn apply_dependency_change(
         None
     };
     spawn(async move {
-        if let Some(input) = old_input {
-            match api::update_todo(input).await {
+        for old_input in old_inputs {
+            match api::update_todo(old_input).await {
                 Ok(data) => snapshot.set(Some(data)),
                 Err(message) => {
                     toast_now(toast, message, ToastTone::Error);

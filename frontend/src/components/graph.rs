@@ -241,8 +241,8 @@ fn curved_edge(
 /// anchored while dragging.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DependencyChange {
-    pub removed: Option<(i64, i64)>,
-    pub added: Option<(i64, i64)>,
+    pub removed: Vec<(i64, i64)>,
+    pub added: Vec<(i64, i64)>,
 }
 
 /// A graph change recorded after a node drag, layout reset, or layout switch
@@ -291,7 +291,7 @@ fn load_stored_positions(project_id: i64) -> HashMap<i64, (f32, f32)> {
     loaded
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct LinkDrag {
     /// Node that stays anchored during the drag: the prerequisite in forward
     /// mode, the dependent in reverse mode, or the handle's node for a new link.
@@ -299,6 +299,9 @@ struct LinkDrag {
     /// Some when an existing edge is being moved or removed: the endpoint that
     /// is being retargeted (dependent in forward mode, prerequisite in reverse).
     previous_partner_id: Option<i64>,
+    /// Concrete stored dependency pairs represented by this edge. A
+    /// cross-project edge aggregates every prerequisite link it stands for.
+    previous_removals: Vec<(i64, i64)>,
     pointer: (f64, f64),
     /// Pointer-down position, used to tell a click from a real drag.
     start: (f64, f64),
@@ -457,7 +460,6 @@ struct GraphEdgeView {
     project: bool,
     prerequisite_id: i64,
     dependent_id: i64,
-    draggable: bool,
     start: (f32, f32),
     end: (f32, f32),
     tip: (f32, f32),
@@ -1636,6 +1638,12 @@ fn GraphCanvasView(
             cross_pairs.push((*waiting, link.project_id, prerequisites.clone()));
         }
     }
+    let cross_edge_prereqs: HashMap<(i64, i64), Vec<i64>> = cross_pairs
+        .iter()
+        .map(|(waiting, linked_project, prerequisites)| {
+            ((*waiting, *linked_project), prerequisites.clone())
+        })
+        .collect();
     let project_node_ids: BTreeSet<i64> = external_projects
         .iter()
         .map(|link| -link.project_id)
@@ -1754,11 +1762,16 @@ fn GraphCanvasView(
     // dragging it dims the rest of the canvas just like a task in a chain, so
     // the grabbed card stays the clear center of attention.
     // A selected dependency focuses its two endpoint tasks, matching the
-    // list view's edge focus behavior.
+    // list view's edge focus behavior. Cross-project edges focus the waiting
+    // task and the external project node.
     let selected_edge_focus: Option<(i64, i64)> = selected_edge_key.as_deref().and_then(|key| {
         let rest = key.strip_prefix("edge-")?;
-        if rest.contains("-p") {
-            return None;
+        if let Some((waiting, project)) = rest.split_once("-p") {
+            let waiting = waiting.parse::<i64>().ok()?;
+            let project_node = -project.parse::<i64>().ok()?;
+            return (visible_ids.contains(&waiting)
+                && project_node_ids.contains(&project_node))
+            .then_some((project_node, waiting));
         }
         let (dependent, prerequisite) = rest.split_once('-')?;
         let prerequisite = prerequisite.parse::<i64>().ok()?;
@@ -2269,7 +2282,6 @@ fn GraphCanvasView(
             project: edge.project,
             prerequisite_id: edge.depends_on_id,
             dependent_id: edge.todo_id,
-            draggable: !edge.project,
             start,
             end: tip,
             tip: arrow_tip,
@@ -2278,26 +2290,42 @@ fn GraphCanvasView(
     let focus_edges: Vec<GraphEdgeView> =
         edges.iter().filter(|edge| edge.related).cloned().collect();
 
-    // The selected edge's endpoints, when the selection is a task-to-task
-    // dependency (project links are not editable dependencies).
-    let selected_edge_pair = selected_edge_key.as_deref().and_then(|key| {
-        edges
-            .iter()
-            .find(|edge| edge.key == key && !edge.project)
-            .map(|edge| (edge.prerequisite_id, edge.dependent_id))
+    // Dependencies represented by the selected edge. A cross-project edge
+    // aggregates every prerequisite the waiting task has in that project.
+    let selected_edge_removals = selected_edge_key.as_deref().and_then(|key| {
+        edges.iter().find(|edge| edge.key == key).and_then(|edge| {
+            if edge.project {
+                cross_pairs
+                    .iter()
+                    .find(|(waiting, linked_project, _)| {
+                        *waiting == edge.dependent_id && -*linked_project == edge.prerequisite_id
+                    })
+                    .map(|(waiting, _, prerequisites)| {
+                        prerequisites
+                            .iter()
+                            .map(|prerequisite| (*prerequisite, *waiting))
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|removals| !removals.is_empty())
+            } else {
+                Some(vec![(edge.prerequisite_id, edge.dependent_id)])
+            }
+        })
     });
-    let mut delete_selected_edge = move |live: &Rc<RefCell<HashMap<i64, (f32, f32)>>>| {
-        let Some((prerequisite_id, dependent_id)) = selected_edge_pair else {
-            return;
+    let has_selected_edge = selected_edge_removals.is_some();
+    let selected_edge_removals = Rc::new(selected_edge_removals);
+    let mut delete_edge_now =
+        move |live: &Rc<RefCell<HashMap<i64, (f32, f32)>>>, removed: Vec<(i64, i64)>| {
+            selected_edge.set(None);
+            edge_menu.set(None);
+            freeze_graph_positions(manual_positions, live, project_id);
+            on_relink.call(DependencyChange {
+                removed,
+                added: Vec::new(),
+            });
         };
-        selected_edge.set(None);
-        edge_menu.set(None);
-        freeze_graph_positions(manual_positions, live, project_id);
-        on_relink.call(DependencyChange {
-            removed: Some((prerequisite_id, dependent_id)),
-            added: None,
-        });
-    };
+    let hotkey_edge_removals = selected_edge_removals.clone();
+    let menu_edge_removals = selected_edge_removals.clone();
 
     // ------------------------------------------------------------------ nodes
     let mut node_views: Vec<GraphNodeView> = Vec::new();
@@ -3285,26 +3313,31 @@ fn GraphCanvasView(
                         }
                         selected_edge.set(None);
                         let reverse = arrow_direction == GraphArrowDirection::Reverse;
-                        let removed = drag.previous_partner_id.map(|partner| {
-                            if reverse {
-                                (partner, drag.anchor_id)
-                            } else {
-                                (drag.anchor_id, partner)
-                            }
-                        });
+                        let removed: Vec<(i64, i64)> = drag.previous_removals.clone();
                         if let Some(target_id) = drag.target {
                             // Forward: keep the prerequisite and retarget the
                             // dependent. Reverse: keep the dependent and
-                            // retarget the prerequisite.
-                            let added = if reverse {
-                                (target_id, drag.anchor_id)
+                            // retarget the prerequisite. A cross-project edge
+                            // retargets every underlying prerequisite link.
+                            let added_edges: Vec<(i64, i64)> = if drag.anchor_id < 0 {
+                                removed
+                                    .iter()
+                                    .map(|(prerequisite_id, _)| (*prerequisite_id, target_id))
+                                    .collect()
+                            } else if reverse {
+                                vec![(target_id, drag.anchor_id)]
                             } else {
-                                (drag.anchor_id, target_id)
+                                vec![(drag.anchor_id, target_id)]
                             };
-                            let already_linked = dependencies.iter().any(|edge| {
-                                edge.todo_id == added.1 && edge.depends_on_id == added.0
-                            });
-                            if !already_linked && removed != Some(added) {
+                            let new_edges: Vec<(i64, i64)> = added_edges
+                                .into_iter()
+                                .filter(|added| {
+                                    !dependencies.iter().any(|edge| {
+                                        edge.todo_id == added.1 && edge.depends_on_id == added.0
+                                    }) && !removed.contains(added)
+                                })
+                                .collect();
+                            if !new_edges.is_empty() {
                                 freeze_graph_positions(
                                     manual_positions,
                                     &live_positions_for_pointerup,
@@ -3312,13 +3345,13 @@ fn GraphCanvasView(
                                 );
                                 on_relink.call(DependencyChange {
                                     removed,
-                                    added: Some(added),
+                                    added: new_edges,
                                 });
                             }
                         } else if drag.moved && !drag.over_node {
                             // Dropped on empty canvas: remove the dependency
                             // this arrow stood for.
-                            if removed.is_some() {
+                            if !removed.is_empty() {
                                 freeze_graph_positions(
                                     manual_positions,
                                     &live_positions_for_pointerup,
@@ -3326,7 +3359,7 @@ fn GraphCanvasView(
                                 );
                                 on_relink.call(DependencyChange {
                                     removed,
-                                    added: None,
+                                    added: Vec::new(),
                                 });
                             }
                         }
@@ -3489,8 +3522,21 @@ fn GraphCanvasView(
                         width: "{canvas_w}",
                         height: "{canvas_h}",
                         view_box: "0 0 {canvas_w} {canvas_h}",
-                        for edge in edges.iter().filter(|edge| edge.draggable) {
+                        for edge in &edges {
                             {
+                                let previous_removals: Vec<(i64, i64)> = if edge.project {
+                                    cross_edge_prereqs
+                                        .get(&(edge.dependent_id, -edge.prerequisite_id))
+                                        .map(|prerequisites| {
+                                            prerequisites
+                                                .iter()
+                                                .map(|prerequisite| (*prerequisite, edge.dependent_id))
+                                                .collect()
+                                        })
+                                        .unwrap_or_default()
+                                } else {
+                                    vec![(edge.prerequisite_id, edge.dependent_id)]
+                                };
                                 let reverse = arrow_direction == GraphArrowDirection::Reverse;
                                 let (anchor_id, previous_partner_id, origin) = if reverse {
                                     (edge.dependent_id, Some(edge.prerequisite_id), edge.end)
@@ -3521,6 +3567,7 @@ fn GraphCanvasView(
                                     link_drag.set(Some(LinkDrag {
                                         anchor_id,
                                         previous_partner_id,
+                                        previous_removals: previous_removals.clone(),
                                         pointer: (point.x, point.y),
                                         start: (point.x, point.y),
                                         moved: false,
@@ -3888,6 +3935,7 @@ fn GraphCanvasView(
                                             link_drag.set(Some(LinkDrag {
                                                 anchor_id: node_id,
                                                 previous_partner_id: None,
+                                                previous_removals: Vec::new(),
                                                 pointer: (point.x, point.y),
                                                 start: (point.x, point.y),
                                                 moved: false,
@@ -3910,14 +3958,18 @@ fn GraphCanvasView(
                 }
                 }
             }
-            if selected_edge_pair.is_some() {
+            if has_selected_edge {
                 button {
                     id: "graph-edge-delete",
                     class: "graph-edge-delete-hotkey",
                     r#type: "button",
                     tabindex: "-1",
                     aria_hidden: "true",
-                    onclick: move |_| delete_selected_edge(&live_positions_for_delete_hotkey),
+                    onclick: move |_| {
+                        if let Some(removed) = hotkey_edge_removals.as_ref().clone() {
+                            delete_edge_now(&live_positions_for_delete_hotkey, removed);
+                        }
+                    },
                     {tr("删除依赖", "Delete dependency")}
                 }
             }
@@ -4074,11 +4126,12 @@ fn GraphCanvasView(
             }
             if let Some(menu) = edge_menu().filter(|menu| {
                 edges.iter().any(|edge| {
-                    !edge.project
-                        && edge.prerequisite_id == menu.prerequisite_id
+                    edge.prerequisite_id == menu.prerequisite_id
                         && edge.dependent_id == menu.dependent_id
                 })
             }) {
+                {
+                    rsx! {
                 div {
                     class: "graph-edge-menu-layer",
                     onpointerdown: move |_| edge_menu.set(None),
@@ -4102,7 +4155,11 @@ fn GraphCanvasView(
                             r#type: "button",
                             role: "menuitem",
                             onmounted: move |_| crate::focus_selector("#graph-edge-menu-delete"),
-                            onclick: move |_| delete_selected_edge(&live_positions_for_delete_menu),
+                            onclick: move |_| {
+                                if let Some(removed) = menu_edge_removals.as_ref().clone() {
+                                    delete_edge_now(&live_positions_for_delete_menu, removed);
+                                }
+                            },
                             Icon { name: "trash", size: 14 }
                             span { {tr("删除依赖", "Delete dependency")} }
                         }
@@ -4115,6 +4172,8 @@ fn GraphCanvasView(
                         aria_hidden: "true",
                         onclick: move |_| edge_menu.set(None),
                         {tr("关闭菜单", "Close menu")}
+                    }
+                }
                     }
                 }
             }
