@@ -258,7 +258,25 @@ adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-u
 adb shell am start -n com.supertodo.desktop/.MainActivity
 ```
 
-开发调试可使用 `cargo tauri android dev`。正式发布执行 `cargo tauri android build --apk --aab`，并按 Tauri Android 文档配置 `keystore.properties` 签名；默认去掉 `--target` 会构建全部 ABI（arm64-v8a、armeabi-v7a、x86、x86_64）。如本机缺少 `src-tauri/gen/android`，可用 `cargo tauri android init --ci` 重新生成。
+开发调试可使用 `cargo tauri android dev`。构建自签名 Release APK：
+
+- macOS / Linux：`scripts/build-android-release.sh`
+- Windows：`scripts\build-android-release.cmd`（调用同目录的 PowerShell 脚本）
+
+脚本兼容 macOS、Windows、Linux，不依赖 Python；会自动检测 Android SDK / NDK / JDK、补齐 Rust Android targets、把 `src-tauri/icons/android` 的启动图标同步到 Android 工程，并在缺少签名密钥时用 `keytool` 生成自签名 keystore（默认位于 `src-tauri/android-keystore/`，已加入 `.gitignore`，请妥善备份）。默认构建包含全部 ABI（arm64-v8a、armeabi-v7a、x86、x86_64）的 universal release APK，产物位于 `src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk`。
+
+常用参数：
+
+```bash
+# 只构建 arm64
+scripts/build-android-release.sh --targets aarch64
+# 按 ABI 拆分 APK，并同时构建 AAB
+scripts/build-android-release.sh --split-per-abi --aab
+# 使用已有 keystore
+scripts/build-android-release.sh --keystore /path/to/release.jks --key-alias my-key
+```
+
+Windows 下将参数改为 PowerShell 写法，例如 `scripts\build-android-release.cmd -Targets aarch64`。也可用环境变量 `ANDROID_HOME`、`NDK_HOME`、`JAVA_HOME` 指定工具链，用 `ANDROID_KEYSTORE_PATH` / `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD` 指定签名信息。如本机缺少 `src-tauri/gen/android`，脚本会自动执行 `cargo tauri android init --ci` 并重新应用签名配置与图标。
 
 ### 仅浏览器预览前端
 
