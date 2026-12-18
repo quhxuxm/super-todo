@@ -563,6 +563,7 @@ pub fn GraphView(
     on_undo: EventHandler<()>,
     on_toggle_arrow: EventHandler<()>,
     on_edit: EventHandler<Todo>,
+    on_view_notes: EventHandler<Todo>,
     on_toggle: EventHandler<i64>,
     on_open_all: EventHandler<()>,
     on_open_project: EventHandler<i64>,
@@ -603,6 +604,7 @@ pub fn GraphView(
             on_undo: on_undo,
             on_toggle_arrow: on_toggle_arrow,
             on_edit: on_edit,
+            on_view_notes: on_view_notes,
             on_toggle: on_toggle,
             on_open_all: on_open_all,
             on_open_project: on_open_project,
@@ -1484,6 +1486,7 @@ fn GraphCanvasView(
     on_undo: EventHandler<()>,
     on_toggle_arrow: EventHandler<()>,
     on_edit: EventHandler<Todo>,
+    on_view_notes: EventHandler<Todo>,
     on_toggle: EventHandler<i64>,
     on_open_all: EventHandler<()>,
     on_open_project: EventHandler<i64>,
@@ -3946,6 +3949,7 @@ fn GraphCanvasView(
                 {
                     let menu_todo = by_id.get(&menu.todo_id).copied();
                     let completed = menu_todo.is_some_and(|todo| todo.completed);
+                    let notes_todo = menu_todo.cloned().filter(|todo| !todo.notes.trim().is_empty());
                     let prerequisites = direct_dependencies(menu.todo_id, &dependencies);
                     let blocked_names: Vec<String> = prerequisites
                         .iter()
@@ -3986,10 +3990,25 @@ fn GraphCanvasView(
                                 role: "menu",
                                 aria_label: tr("任务操作", "Task actions"),
                                 style: format!(
-                                    "left: min({:.1}px, calc(100vw - 196px)); top: min({:.1}px, calc(100vh - 104px));",
+                                    "left: min({:.1}px, calc(100vw - 196px)); top: min({:.1}px, calc(100vh - 144px));",
                                     menu.client_x, menu.client_y
                                 ),
                                 onpointerdown: move |event| event.stop_propagation(),
+                                if let Some(todo) = notes_todo {
+                                    button {
+                                        id: "graph-task-menu-notes",
+                                        class: "graph-edge-menu-item graph-context-menu-item",
+                                        r#type: "button",
+                                        role: "menuitem",
+                                        title: {tr("查看任务备注", "View task notes")},
+                                        onclick: move |_| {
+                                            task_menu.set(None);
+                                            on_view_notes.call(todo.clone());
+                                        },
+                                        Icon { name: "notes", size: 14 }
+                                        span { {tr("显示备注", "Show notes")} }
+                                    }
+                                }
                                 button {
                                     id: "graph-task-menu-done",
                                     class: "graph-edge-menu-item graph-context-menu-item",

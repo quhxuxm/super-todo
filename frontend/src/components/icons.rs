@@ -51,6 +51,10 @@ pub fn Icon(name: &'static str, size: u32) -> Element {
                     path { d: "M4 20h4L18.5 9.5a2.1 2.1 0 0 0-3-3L5 17v3z" }
                     path { d: "M13.5 7.5l3 3" }
                 },
+                "notes" => rsx! {
+                    path { d: "M6 3.5h8l4 4V20a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 20V3.5z" }
+                    path { d: "M14 3.5V8h4M9 12h6M9 16h5" }
+                },
                 "trash" => rsx! {
                     path { d: "M4 7h16M9 7V4.5h6V7M6.5 7l.8 12.2a1.8 1.8 0 0 0 1.8 1.8h5.8a1.8 1.8 0 0 0 1.8-1.8L17.5 7M10 11v6M14 11v6" }
                 },

@@ -1205,6 +1205,9 @@ fn App() -> Element {
                                             });
                                         },
                                         on_delete_task: move |id| delete_todo(id),
+                                        on_view_notes: move |todo| {
+                                            open_modal(ModalState::ViewNotes(todo));
+                                        },
                                     }
                                 }
                             } else if groups.is_empty() {
