@@ -72,6 +72,12 @@ const HOTKEY_SCRIPT: &str = r#"
                     if (projectPicker && projectPicker.getClientRects().length) {
                         event.preventDefault();
                         projectPicker.click();
+                    } else if (!document.documentElement.classList.contains('graph-zen')) {
+                        const clearFocus = document.getElementById('graph-focus-clear');
+                        if (clearFocus) {
+                            event.preventDefault();
+                            clearFocus.click();
+                        }
                     }
                 }
                 return;
@@ -140,6 +146,14 @@ fn main() {
 #[component]
 fn App() -> Element {
     let mut snapshot = use_signal(|| None::<AppSnapshot>);
+    // Graph canvas state is authored in the browser but lives in SQLite so it
+    // survives restarts and travels with backups. Whenever a snapshot arrives
+    // (startup, sync pull, undo), seed the browser cache from it.
+    use_effect(move || {
+        if let Some(data) = snapshot().as_ref() {
+            components::graph::hydrate_graph_state(&data.graph_state);
+        }
+    });
     let mut load_error = use_signal(|| None::<String>);
     // Last change stamp observed from an external MCP write. The initial value
     // is captured at startup so our own writes do not trigger a refresh loop.
@@ -1305,7 +1319,7 @@ fn App() -> Element {
                                         },
                                         on_delete_task: move |id| delete_todo(id),
                                         on_view_notes: move |todo| {
-                                            open_modal(ModalState::ViewNotes(todo));
+                                            open_modal(ModalState::TaskOverview(todo));
                                         },
                                     }
                                 }

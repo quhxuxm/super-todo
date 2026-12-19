@@ -198,6 +198,16 @@ pub async fn set_graph_arrow_direction(direction: &str) -> Result<AppSnapshot, S
     .await
 }
 
+/// Persists the whole graph canvas state in SQLite.
+pub async fn save_graph_state(json: &str) -> Result<AppSnapshot, String> {
+    call("save_graph_state", json!({ "json": json })).await
+}
+
+/// Enters or leaves fullscreen for the graph's Zen mode.
+pub async fn set_graph_fullscreen(enabled: bool) -> Result<(), String> {
+    call("set_graph_fullscreen", json!({ "enabled": enabled })).await
+}
+
 /// Saves a base64 PNG of the dependency graph and returns the chosen file path,
 /// or `None` if the user cancelled the save dialog.
 pub async fn export_graph_image(data: String, file_name: String) -> Result<Option<String>, String> {

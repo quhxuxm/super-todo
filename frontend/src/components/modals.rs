@@ -25,6 +25,8 @@ pub enum ModalState {
     EditTodo(Todo),
     CreateTodo { list_id: i64 },
     ViewNotes(Todo),
+    /// Graph-only dialog showing a task's title, notes and both dates.
+    TaskOverview(Todo),
     CreateList,
     EditList(TodoList),
     DeleteList(TodoList),
@@ -177,6 +179,19 @@ pub fn ModalHost(
                     key: "{key}",
                     html: html,
                     edit_label: tr("编辑任务", "Edit task").to_string(),
+                    on_close: on_close,
+                    on_edit: move |_| on_edit_todo.call(todo_for_edit.clone()),
+                }
+            }
+        }
+        ModalState::TaskOverview(todo) => {
+            let key = format!("task-overview-{}", todo.id);
+            let todo_for_edit = todo.clone();
+            rsx! {
+                TaskOverviewModal {
+                    key: "{key}",
+                    todo: todo.clone(),
+                    today: today.clone(),
                     on_close: on_close,
                     on_edit: move |_| on_edit_todo.call(todo_for_edit.clone()),
                 }
@@ -592,6 +607,86 @@ fn NotesViewerModal(
                             {tr("关闭", "Close")} }
                         button { r#type: "button", class: "btn-primary", onclick: move |_| on_edit.call(()),
                             "{edit_label}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Read-only task summary opened from the graph's right-click menu. Shows the
+/// title, both dates and the sanitized notes in one place.
+#[component]
+fn TaskOverviewModal(
+    todo: Todo,
+    today: String,
+    on_close: EventHandler<()>,
+    on_edit: EventHandler<()>,
+) -> Element {
+    let clean = crate::richtext::sanitize(&todo.notes);
+    let has_notes = !clean.trim().is_empty();
+    let date_label = |value: &Option<String>| {
+        value
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| date::date_field_summary(value, &today).0)
+            .unwrap_or_else(|| tr("未设置", "Not set").to_string())
+    };
+    let risk_label = date_label(&todo.risk_date);
+    let due_label = date_label(&todo.due_date);
+    let close = move |_| on_close.call(());
+    rsx! {
+        div { class: "modal-overlay notes-editor-overlay",
+            div { class: "modal-backdrop", onclick: close }
+            div {
+                class: "modal-card notes-viewer-card task-overview-card",
+                role: "dialog",
+                aria_label: tr("任务概况", "Task overview"),
+                div { class: "modal-head",
+                    div {
+                        div { class: "modal-eyebrow", "OVERVIEW" }
+                        h2 { class: "modal-title", {tr("任务概况", "Task overview")} }
+                    }
+                    button {
+                        class: "icon-btn modal-close",
+                        title: tr("关闭", "Close"),
+                        aria_label: tr("关闭", "Close"),
+                        onclick: close,
+                        Icon { name: "close", size: 18 }
+                    }
+                }
+
+                div { class: "task-overview-fields",
+                    div { class: "task-overview-field",
+                        span { class: "task-overview-label", {tr("任务标题", "Title")} }
+                        span { class: "task-overview-value", "{todo.title}" }
+                    }
+                    div { class: "task-overview-dates",
+                        div { class: "task-overview-field",
+                            span { class: "task-overview-label", {tr("预警时间", "Risk date")} }
+                            span { class: "task-overview-value", "{risk_label}" }
+                        }
+                        div { class: "task-overview-field",
+                            span { class: "task-overview-label", {tr("结束时间", "Due date")} }
+                            span { class: "task-overview-value", "{due_label}" }
+                        }
+                    }
+                    div { class: "task-overview-field task-overview-notes",
+                        span { class: "task-overview-label", {tr("备注", "Notes")} }
+                        div {
+                            class: if has_notes { "rich-surface notes-viewer-surface" } else { "rich-surface notes-viewer-surface is-empty" },
+                            dangerous_inner_html: "{clean}",
+                        }
+                    }
+                }
+
+                div { class: "rich-footer",
+                    span { class: "rich-count-wrap", {tr("只读预览", "Read-only preview")} }
+                    div { class: "rich-footer-actions",
+                        button { r#type: "button", class: "btn-secondary", onclick: close,
+                            {tr("关闭", "Close")} }
+                        button { r#type: "button", class: "btn-primary", onclick: move |_| on_edit.call(()),
+                            {tr("编辑任务", "Edit task")} }
                     }
                 }
             }

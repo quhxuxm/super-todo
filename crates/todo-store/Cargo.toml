@@ -7,5 +7,6 @@ license = "MIT"
 
 [dependencies]
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
+serde_json = "1"
 tempfile = "3"
 super-todo-core = { path = "../todo-core" }

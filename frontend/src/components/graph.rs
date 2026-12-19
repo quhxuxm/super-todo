@@ -45,6 +45,24 @@ extern "C" {
 
     #[wasm_bindgen(js_name = __superTodoSetGraphLayout)]
     fn save_graph_layout(mode: &str);
+
+    #[wasm_bindgen(js_name = __superTodoGraphState)]
+    fn graph_state_json() -> String;
+
+    #[wasm_bindgen(js_name = __superTodoSetGraphState)]
+    fn set_graph_state_json(json: &str);
+
+    #[wasm_bindgen(js_name = __superTodoGraphNodeSizes)]
+    fn graph_node_sizes_json(project_id: i64) -> String;
+
+    #[wasm_bindgen(js_name = __superTodoSetGraphNodeSizes)]
+    fn save_graph_node_sizes_json(project_id: i64, sizes_json: &str);
+
+    #[wasm_bindgen(js_name = __superTodoGraphViewport)]
+    fn graph_viewport_json(project_id: i64) -> String;
+
+    #[wasm_bindgen(js_name = __superTodoSetGraphViewport)]
+    fn save_graph_viewport_json(project_id: i64, viewport_json: &str);
 }
 
 const CANVAS_PAD: f32 = 24.0;
@@ -76,6 +94,15 @@ struct NodeDrag {
     pointer: (f32, f32),
     position: (f32, f32),
     view_origin: (f32, f32),
+}
+
+/// Resizing a task card from its bottom-right corner. The starting size is
+/// kept so the new size follows the pointer without accumulating drift.
+#[derive(Clone, Copy)]
+struct NodeResize {
+    id: i64,
+    pointer: (f64, f64),
+    size: (f32, f32),
 }
 
 /// Remembers the last rendered graph positions so dependency changes can keep
@@ -145,12 +172,12 @@ impl AnchorSide {
         }
     }
 
-    fn anchor(self, x: f32, y: f32) -> (f32, f32) {
+    fn anchor(self, x: f32, y: f32, size: (f32, f32)) -> (f32, f32) {
         match self {
-            AnchorSide::Left => (x, y + NODE_HEIGHT / 2.0),
-            AnchorSide::Right => (x + NODE_WIDTH, y + NODE_HEIGHT / 2.0),
-            AnchorSide::Top => (x + NODE_WIDTH / 2.0, y),
-            AnchorSide::Bottom => (x + NODE_WIDTH / 2.0, y + NODE_HEIGHT),
+            AnchorSide::Left => (x, y + size.1 / 2.0),
+            AnchorSide::Right => (x + size.0, y + size.1 / 2.0),
+            AnchorSide::Top => (x + size.0 / 2.0, y),
+            AnchorSide::Bottom => (x + size.0 / 2.0, y + size.1),
         }
     }
 }
@@ -163,16 +190,22 @@ fn dynamic_edge_sides(
     source: (f32, f32),
     target: (f32, f32),
     mode: GraphMode,
+    source_size: (f32, f32),
+    target_size: (f32, f32),
 ) -> (AnchorSide, AnchorSide) {
-    let dx = (target.0 + NODE_WIDTH / 2.0) - (source.0 + NODE_WIDTH / 2.0);
-    let dy = (target.1 + NODE_HEIGHT / 2.0) - (source.1 + NODE_HEIGHT / 2.0);
+    let dx = (target.0 + target_size.0 / 2.0) - (source.0 + source_size.0 / 2.0);
+    let dy = (target.1 + target_size.1 / 2.0) - (source.1 + source_size.1 / 2.0);
     if dx.abs() < 0.5 && dy.abs() < 0.5 {
         return match mode {
             GraphMode::Vertical | GraphMode::Tree => (AnchorSide::Bottom, AnchorSide::Top),
             GraphMode::Horizontal | GraphMode::Star => (AnchorSide::Right, AnchorSide::Left),
         };
     }
-    if dx.abs() * NODE_HEIGHT >= dy.abs() * NODE_WIDTH {
+    let (avg_w, avg_h) = (
+        (source_size.0 + target_size.0) / 2.0,
+        (source_size.1 + target_size.1) / 2.0,
+    );
+    if dx.abs() * avg_h >= dy.abs() * avg_w {
         if dx >= 0.0 {
             (AnchorSide::Right, AnchorSide::Left)
         } else {
@@ -185,10 +218,10 @@ fn dynamic_edge_sides(
     }
 }
 
-fn side_toward_point(node: (f32, f32), point: (f32, f32)) -> AnchorSide {
-    let dx = point.0 - (node.0 + NODE_WIDTH / 2.0);
-    let dy = point.1 - (node.1 + NODE_HEIGHT / 2.0);
-    if dx.abs() * NODE_HEIGHT >= dy.abs() * NODE_WIDTH {
+fn side_toward_point(node: (f32, f32), point: (f32, f32), size: (f32, f32)) -> AnchorSide {
+    let dx = point.0 - (node.0 + size.0 / 2.0);
+    let dy = point.1 - (node.1 + size.1 / 2.0);
+    if dx.abs() * size.1 >= dy.abs() * size.0 {
         if dx >= 0.0 {
             AnchorSide::Right
         } else {
@@ -211,9 +244,11 @@ fn curved_edge(
     target_side: AnchorSide,
     start_gap: f32,
     tip_gap: f32,
+    source_size: (f32, f32),
+    target_size: (f32, f32),
 ) -> (String, (f32, f32), (f32, f32), (f32, f32)) {
-    let (sx, sy) = source_side.anchor(source.0, source.1);
-    let (tx, ty) = target_side.anchor(target.0, target.1);
+    let (sx, sy) = source_side.anchor(source.0, source.1, source_size);
+    let (tx, ty) = target_side.anchor(target.0, target.1, target_size);
     let (snx, sny) = source_side.normal();
     let (tnx, tny) = target_side.normal();
     let start = (sx + snx * start_gap, sy + sny * start_gap);
@@ -255,6 +290,25 @@ pub struct GraphHistoryChange {
     pub message: String,
 }
 
+/// Mirrors the browser-side graph state into SQLite. The bridge keeps the
+/// JSON current synchronously; the database write happens in the background.
+fn persist_graph_state() {
+    let json = graph_state_json();
+    spawn(async move {
+        let _ = api::save_graph_state(&json).await;
+    });
+}
+
+/// Hydrates the graph state from a freshly loaded snapshot. Called at startup
+/// and after a backup restore so positions/sizes/viewport survive a restart or
+/// a move to another machine.
+pub fn hydrate_graph_state(json: &str) {
+    if json.trim().is_empty() || graph_state_json() == json {
+        return;
+    }
+    set_graph_state_json(json);
+}
+
 /// Persists manually dragged node positions for a project.
 pub fn store_graph_positions(project_id: i64, positions: &HashMap<i64, (f32, f32)>) {
     let map: HashMap<String, (f32, f32)> = positions
@@ -263,6 +317,7 @@ pub fn store_graph_positions(project_id: i64, positions: &HashMap<i64, (f32, f32
         .collect();
     let json = serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string());
     save_graph_positions(project_id, &json);
+    persist_graph_state();
 }
 
 /// Stores one task's manual canvas position. Used after creating a task from
@@ -276,12 +331,12 @@ pub fn store_graph_node_position(project_id: i64, todo_id: i64, x: f32, y: f32) 
 /// Persists the chosen automatic layout mode.
 pub fn store_graph_layout(mode: &str) {
     save_graph_layout(mode);
+    persist_graph_state();
 }
 
-fn load_stored_positions(project_id: i64) -> HashMap<i64, (f32, f32)> {
+fn load_id_map(raw: &str) -> HashMap<i64, (f32, f32)> {
     let mut loaded = HashMap::new();
-    let raw = graph_positions(project_id);
-    if let Ok(stored) = serde_json::from_str::<HashMap<String, (f32, f32)>>(&raw) {
+    if let Ok(stored) = serde_json::from_str::<HashMap<String, (f32, f32)>>(raw) {
         for (key, point) in stored {
             if let Ok(id) = key.parse::<i64>() {
                 loaded.insert(id, point);
@@ -289,6 +344,37 @@ fn load_stored_positions(project_id: i64) -> HashMap<i64, (f32, f32)> {
         }
     }
     loaded
+}
+
+fn load_stored_positions(project_id: i64) -> HashMap<i64, (f32, f32)> {
+    load_id_map(&graph_positions(project_id))
+}
+
+/// Per-task card sizes, keyed by project.
+pub fn load_stored_node_sizes(project_id: i64) -> HashMap<i64, (f32, f32)> {
+    load_id_map(&graph_node_sizes_json(project_id))
+}
+
+pub fn store_graph_node_sizes(project_id: i64, sizes: &HashMap<i64, (f32, f32)>) {
+    let map: HashMap<String, (f32, f32)> = sizes
+        .iter()
+        .map(|(&id, &size)| (id.to_string(), size))
+        .collect();
+    let json = serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string());
+    save_graph_node_sizes_json(project_id, &json);
+    persist_graph_state();
+}
+
+/// `[zoom, scrollLeft, scrollTop]` for one project's canvas.
+pub fn load_stored_viewport(project_id: i64) -> (f32, f32, f32) {
+    let raw = graph_viewport_json(project_id);
+    serde_json::from_str::<(f32, f32, f32)>(&raw).unwrap_or((1.0, 0.0, 0.0))
+}
+
+pub fn store_graph_viewport(project_id: i64, zoom: f32, left: f32, top: f32) {
+    let json = serde_json::to_string(&(zoom, left, top)).unwrap_or_else(|_| "[1,0,0]".to_string());
+    save_graph_viewport_json(project_id, &json);
+    persist_graph_state();
 }
 
 #[derive(Clone)]
@@ -404,6 +490,8 @@ struct GraphNodeView {
     title: String,
     class: String,
     style: String,
+    /// Plain-text notes preview, shown only on enlarged cards.
+    notes_preview: Option<String>,
     x: f32,
     y: f32,
     completed: bool,
@@ -1195,6 +1283,21 @@ fn GraphListView(
                     }
                 }
             }
+            if focus_active {
+                button {
+                    id: "graph-focus-clear",
+                    class: "graph-edge-delete-hotkey",
+                    r#type: "button",
+                    tabindex: "-1",
+                    aria_hidden: "true",
+                    onclick: move |_| {
+                        focused.set(None);
+                        focused_edge.set(None);
+                        tap_target.set(None);
+                    },
+                    {tr("取消聚焦", "Clear focus")}
+                }
+            }
             div { class: "graph-list", style: "{list_style}",
                 if !edge_views.is_empty() {
                     svg {
@@ -1520,7 +1623,16 @@ fn GraphCanvasView(
     let mut critical_mode = use_signal(|| false);
     // Node positions the user has dragged, persisted per project in the browser.
     let mut manual_positions = use_signal(|| HashMap::<i64, (f32, f32)>::new());
+    // Per-task card sizes. Cards grow on demand to show a notes preview.
+    let mut node_sizes = use_signal(|| load_stored_node_sizes(project_id));
+    let size_of = move |id: i64| -> (f32, f32) {
+        node_sizes()
+            .get(&id)
+            .copied()
+            .unwrap_or((NODE_WIDTH, NODE_HEIGHT))
+    };
     let mut drag_state = use_signal(|| None::<NodeDrag>);
+    let mut resize_state = use_signal(|| None::<NodeResize>);
     let mut drag_before_positions = use_signal(|| None::<HashMap<i64, (f32, f32)>>);
     let mut drag_pointer = use_signal(|| (0.0f64, 0.0f64));
     // Furthest canvas edges reached by drags in this view, in canvas units:
@@ -1541,10 +1653,37 @@ fn GraphCanvasView(
     let mut tap_target = use_signal(|| None::<i64>);
     let mut tap_at = use_signal(|| 0.0_f64);
     let mut exporting = use_signal(|| false);
+    // Zen mode makes the graph the only thing on screen, with the window in
+    // fullscreen. The class on <html> lets CSS hide the surrounding chrome.
+    let mut zen = use_signal(|| false);
+
+    let mut toggle_zen = move || {
+        let next = !zen();
+        zen.set(next);
+        let script = if next {
+            "document.documentElement.classList.add('graph-zen'); const b=document.querySelector('.graph-board'); if(b&&b.focus)b.focus();"
+        } else {
+            "document.documentElement.classList.remove('graph-zen');"
+        };
+        let _ = document::eval(script);
+        spawn(async move {
+            let _ = api::set_graph_fullscreen(next).await;
+        });
+    };
+
+    use_drop(move || {
+        let _ = document::eval(
+            "document.documentElement.classList.remove('graph-zen');",
+        );
+        spawn(async move {
+            let _ = api::set_graph_fullscreen(false).await;
+        });
+    });
 
     use_effect(move || {
         let _ = project_id;
-        zoom.set(1.0);
+        let (saved_zoom, _, _) = load_stored_viewport(project_id);
+        zoom.set(saved_zoom.clamp(MIN_ZOOM, MAX_ZOOM));
         zoom_pending.set(1.0);
         zoom_anchor.set(None);
         zoom_frame.set(false);
@@ -1556,18 +1695,61 @@ fn GraphCanvasView(
         task_menu.set(None);
         focused.set(None);
         drag_state.set(None);
+        resize_state.set(None);
         drag_before_positions.set(None);
         drag_moved.set(false);
         link_drag.set(None);
         tap_target.set(None);
         drag_bounds.set((0.0, 0.0, 0.0, 0.0));
         manual_positions.set(load_stored_positions(project_id));
+        node_sizes.set(load_stored_node_sizes(project_id));
+    });
+
+    // Restore the saved pan offset once the canvas has mounted and its size is
+    // known. A couple of frames let the scaled canvas settle before scrolling.
+    use_effect(move || {
+        let Some(data) = mounted() else {
+            return;
+        };
+        let (_, left, top) = load_stored_viewport(project_id);
+        spawn(async move {
+            NextFrame {
+                fired: Rc::new(Cell::new(false)),
+                closure: None,
+            }
+            .await;
+            NextFrame {
+                fired: Rc::new(Cell::new(false)),
+                closure: None,
+            }
+            .await;
+            let coordinates = PixelsVector2D::new(left as f64, top as f64);
+            let _ = data.scroll(coordinates, ScrollBehavior::Instant).await;
+        });
     });
 
     // Persist the current dragged positions for this project. Captures only
     // Copy handles, so it can be reused by every pointer handler.
     let persist_positions = move || {
         store_graph_positions(project_id, &manual_positions());
+    };
+
+    // Reads the live scroll offset from the DOM, so the saved viewport
+    // reflects exactly what the user sees rather than a stale scroll signal.
+    let persist_viewport = move || {
+        let current_zoom = zoom();
+        let data = mounted();
+        spawn(async move {
+            let (left, top) = match data {
+                Some(data) => data
+                    .get_scroll_offset()
+                    .await
+                    .map(|offset| (offset.x as f32, offset.y as f32))
+                    .unwrap_or((0.0, 0.0)),
+                None => (0.0, 0.0),
+            };
+            store_graph_viewport(project_id, current_zoom, left, top);
+        });
     };
 
     let mut applied_history_version = use_signal(|| history_version());
@@ -1581,6 +1763,7 @@ fn GraphCanvasView(
         }
         applied_history_version.set(version);
         manual_positions.set(load_stored_positions(project_id));
+        node_sizes.set(load_stored_node_sizes(project_id));
         if let Some(next) = GraphMode::from_str(&graph_layout_mode()) {
             if graph_mode() != next {
                 graph_mode.set(next);
@@ -1591,6 +1774,7 @@ fn GraphCanvasView(
             }
         }
         drag_state.set(None);
+        resize_state.set(None);
         drag_before_positions.set(None);
         drag_bounds.set((0.0, 0.0, 0.0, 0.0));
         edge_menu.set(None);
@@ -1867,18 +2051,19 @@ fn GraphCanvasView(
     // Size the canvas from the visible nodes, including any manually moved
     // nodes, while leaving the automatic nodes in their original positions.
     let (mut left, mut top, mut right, mut bottom) = (0.0f32, 0.0f32, base_w, base_h);
-    for &(x, y) in positions.values() {
+    for (&id, &(x, y)) in positions.iter() {
+        let (node_w, node_h) = size_of(id);
         if x < 0.0 {
             left = left.min(x - CANVAS_PAD);
         }
         if y < 0.0 {
             top = top.min(y - CANVAS_PAD);
         }
-        if x + NODE_WIDTH > base_w {
-            right = right.max(x + NODE_WIDTH + CANVAS_PAD);
+        if x + node_w > base_w {
+            right = right.max(x + node_w + CANVAS_PAD);
         }
-        if y + NODE_HEIGHT > base_h {
-            bottom = bottom.max(y + NODE_HEIGHT + CANVAS_PAD);
+        if y + node_h > base_h {
+            bottom = bottom.max(y + node_h + CANVAS_PAD);
         }
     }
 
@@ -2171,37 +2356,39 @@ fn GraphCanvasView(
         // Leave the small 3px gap at whichever end carries the arrowhead so
         // both directions look identical (and the curve ends at the arrow).
         let (start_gap, tip_gap): (f32, f32) = if reverse { (3.0, 0.0) } else { (0.0, 3.0) };
+        let source_size = size_of(edge.depends_on_id);
+        let target_size = size_of(edge.todo_id);
         let (path, start, tip, forward) = match mode {
             GraphMode::Star => {
                 // Straight edge between node borders, arrow at one end.
-                let sx = source_x + NODE_WIDTH / 2.0;
-                let sy = source_y + NODE_HEIGHT / 2.0;
-                let tx = target_x + NODE_WIDTH / 2.0;
-                let ty = target_y + NODE_HEIGHT / 2.0;
+                let sx = source_x + source_size.0 / 2.0;
+                let sy = source_y + source_size.1 / 2.0;
+                let tx = target_x + target_size.0 / 2.0;
+                let ty = target_y + target_size.1 / 2.0;
                 let dx = tx - sx;
                 let dy = ty - sy;
                 let len = (dx * dx + dy * dy).sqrt().max(1.0);
                 let (ux, uy) = (dx / len, dy / len);
-                let reach = |distance: f32| {
+                let reach = |size: (f32, f32), distance: f32| {
                     let along_x = if ux.abs() > 1e-3 {
-                        (NODE_WIDTH / 2.0) / ux.abs()
+                        (size.0 / 2.0) / ux.abs()
                     } else {
                         f32::INFINITY
                     };
                     let along_y = if uy.abs() > 1e-3 {
-                        (NODE_HEIGHT / 2.0) / uy.abs()
+                        (size.1 / 2.0) / uy.abs()
                     } else {
                         f32::INFINITY
                     };
                     along_x.min(along_y) + distance
                 };
                 let start = (
-                    sx + ux * reach(start_gap.max(3.0)),
-                    sy + uy * reach(start_gap.max(3.0)),
+                    sx + ux * reach(source_size, start_gap.max(3.0)),
+                    sy + uy * reach(source_size, start_gap.max(3.0)),
                 );
                 let tip = (
-                    tx - ux * reach(tip_gap.max(3.0)),
-                    ty - uy * reach(tip_gap.max(3.0)),
+                    tx - ux * reach(target_size, tip_gap.max(3.0)),
+                    ty - uy * reach(target_size, tip_gap.max(3.0)),
                 );
                 let path = format!(
                     "M {:.1} {:.1} L {:.1} {:.1}",
@@ -2210,8 +2397,13 @@ fn GraphCanvasView(
                 (path, start, tip, (ux, uy))
             }
             GraphMode::Horizontal | GraphMode::Vertical | GraphMode::Tree => {
-                let (source_side, target_side) =
-                    dynamic_edge_sides((source_x, source_y), (target_x, target_y), mode);
+                let (source_side, target_side) = dynamic_edge_sides(
+                    (source_x, source_y),
+                    (target_x, target_y),
+                    mode,
+                    source_size,
+                    target_size,
+                );
                 curved_edge(
                     (source_x, source_y),
                     (target_x, target_y),
@@ -2219,6 +2411,8 @@ fn GraphCanvasView(
                     target_side,
                     start_gap,
                     tip_gap,
+                    source_size,
+                    target_size,
                 )
             }
         };
@@ -2406,13 +2600,27 @@ fn GraphCanvasView(
         if drag_moved() && drag_state().is_some_and(|drag| drag.id == todo.id) {
             class.push_str(" dragging");
         }
+        let (node_w, node_h) = size_of(todo.id);
+        // Enlarged cards make room for a compact notes preview.
+        let notes_preview = if node_h >= NODE_HEIGHT * 1.5 && node_w >= NODE_WIDTH {
+            let text = crate::richtext::plain_text(&todo.notes);
+            let text = text.trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(crate::shorten(text, 160))
+            }
+        } else {
+            None
+        };
         node_views.push(GraphNodeView {
             id: todo.id,
             title: todo.title.clone(),
             class,
             style: format!(
-                "left: {x:.1}px; top: {y:.1}px; width: {NODE_WIDTH}px; height: {NODE_HEIGHT}px;"
+                "left: {x:.1}px; top: {y:.1}px; width: {node_w:.1}px; height: {node_h:.1}px;"
             ),
+            notes_preview,
             x,
             y,
             completed: todo.completed,
@@ -2456,19 +2664,20 @@ fn GraphCanvasView(
                 ((point.1 - rect.top() + element.scroll_top() as f64) / zoom_value as f64) as f32
                     + origin_y,
             );
-            let mut target_rect: Option<(f32, f32)> = None;
+            let mut target_rect: Option<(i64, (f32, f32))> = None;
             for node in hit_nodes.iter().rev() {
+                let size = size_of(node.id);
                 if canvas.0 >= node.x
-                    && canvas.0 <= node.x + NODE_WIDTH
+                    && canvas.0 <= node.x + size.0
                     && canvas.1 >= node.y
-                    && canvas.1 <= node.y + NODE_HEIGHT
+                    && canvas.1 <= node.y + size.1
                 {
                     drag.over_node = true;
                     // Dropping on the anchor or on the edge's current partner
                     // is a no-op, not a removal.
                     if node.id != drag.anchor_id && Some(node.id) != drag.previous_partner_id {
                         drag.target = Some(node.id);
-                        target_rect = Some((node.x, node.y));
+                        target_rect = Some((node.id, (node.x, node.y)));
                     }
                     break;
                 }
@@ -2478,18 +2687,26 @@ fn GraphCanvasView(
                 .find(|node| node.id == drag.anchor_id)
                 .map(|node| (node.x, node.y));
             if let Some(anchor) = anchor_rect {
-                if let Some(target) = target_rect {
-                    let (source_side, target_side) = dynamic_edge_sides(anchor, target, mode);
-                    let (ox, oy) = source_side.anchor(anchor.0, anchor.1);
+                let anchor_size = size_of(drag.anchor_id);
+                if let Some((target_id, target)) = target_rect {
+                    let target_size = size_of(target_id);
+                    let (source_side, target_side) = dynamic_edge_sides(
+                        anchor,
+                        target,
+                        mode,
+                        anchor_size,
+                        target_size,
+                    );
+                    let (ox, oy) = source_side.anchor(anchor.0, anchor.1, anchor_size);
                     let (onx, ony) = source_side.normal();
                     drag.origin_side = source_side;
                     drag.origin = (ox + onx * 3.0, oy + ony * 3.0);
-                    let (tx, ty) = target_side.anchor(target.0, target.1);
+                    let (tx, ty) = target_side.anchor(target.0, target.1, target_size);
                     let (tnx, tny) = target_side.normal();
                     drag.canvas = (tx + tnx * 3.0, ty + tny * 3.0);
                 } else {
-                    let side = side_toward_point(anchor, canvas);
-                    let (ox, oy) = side.anchor(anchor.0, anchor.1);
+                    let side = side_toward_point(anchor, canvas, anchor_size);
+                    let (ox, oy) = side.anchor(anchor.0, anchor.1, anchor_size);
                     let (nx, ny) = side.normal();
                     drag.origin_side = side;
                     drag.origin = (ox + nx * 3.0, oy + ny * 3.0);
@@ -3095,7 +3312,10 @@ fn GraphCanvasView(
                         title: tr("缩小画布", "Zoom out"),
                         aria_label: tr("缩小画布", "Zoom out"),
                         disabled: zoom_value <= MIN_ZOOM,
-                        onclick: move |_| zoom.set((zoom() - 0.1).max(MIN_ZOOM)),
+                        onclick: move |_| {
+                            zoom.set((zoom() - 0.1).max(MIN_ZOOM));
+                            persist_viewport();
+                        },
                         Icon { name: "minus", size: 14 }
                     }
                     button {
@@ -3103,7 +3323,10 @@ fn GraphCanvasView(
                         r#type: "button",
                         title: tr("重置缩放", "Reset zoom"),
                         aria_label: tr("重置缩放", "Reset zoom"),
-                        onclick: move |_| zoom.set(1.0),
+                        onclick: move |_| {
+                            zoom.set(1.0);
+                            persist_viewport();
+                        },
                         "{zoom_percent}"
                     }
                     button {
@@ -3112,7 +3335,10 @@ fn GraphCanvasView(
                         title: tr("放大画布", "Zoom in"),
                         aria_label: tr("放大画布", "Zoom in"),
                         disabled: zoom_value >= MAX_ZOOM,
-                        onclick: move |_| zoom.set((zoom() + 0.1).min(MAX_ZOOM)),
+                        onclick: move |_| {
+                            zoom.set((zoom() + 0.1).min(MAX_ZOOM));
+                            persist_viewport();
+                        },
                         Icon { name: "plus", size: 14 }
                     }
                     button {
@@ -3150,10 +3376,45 @@ fn GraphCanvasView(
                         Icon { name: "download", size: 13 }
                         if exporting() { {tr("导出中…", "Exporting…")} } else { {tr("导出图片", "Export image")} }
                     }
+                    button {
+                        class: if zen() { "graph-control graph-zen active" } else { "graph-control graph-zen" },
+                        r#type: "button",
+                        title: if zen() {
+                            tr("退出禅模式 (Esc)", "Exit Zen mode (Esc)").to_string()
+                        } else {
+                            tr("进入禅模式，全屏显示图谱", "Enter Zen mode (fullscreen)").to_string()
+                        },
+                        aria_label: if zen() {
+                            tr("退出禅模式", "Exit Zen mode").to_string()
+                        } else {
+                            tr("禅模式", "Zen mode").to_string()
+                        },
+                        aria_pressed: if zen() { "true" } else { "false" },
+                        onclick: move |_| toggle_zen(),
+                        Icon { name: "zen", size: 14 }
+                    }
                 }
             }
 
-            div { class: "graph-board",
+            div {
+                class: "graph-board",
+                tabindex: "0",
+                onkeydown: move |event| {
+                    if event.key() != Key::Escape {
+                        return;
+                    }
+                    if zen() {
+                        event.prevent_default();
+                        event.stop_propagation();
+                        toggle_zen();
+                    } else if focus_active {
+                        event.prevent_default();
+                        event.stop_propagation();
+                        selected.set(None);
+                        focused.set(None);
+                        selected_edge.set(None);
+                    }
+                },
                 div { class: "graph-main",
                 div {
                 class: if panning() { "graph-scroll panning" } else { "graph-scroll" },
@@ -3240,6 +3501,7 @@ fn GraphCanvasView(
                             let _ = data.scroll(coordinates, ScrollBehavior::Instant).await;
                         }
                         zoom_frame.set(false);
+                        persist_viewport();
                     });
                 },
                 onpointerdown: move |event| {
@@ -3277,6 +3539,20 @@ fn GraphCanvasView(
                         update_link_drag.borrow_mut()((point.x, point.y));
                         return;
                     }
+                    if let Some(resize) = resize_state() {
+                        let point = event.client_coordinates();
+                        let scale = zoom() as f64;
+                        let width = (resize.size.0
+                            + ((point.x - resize.pointer.0) / scale) as f32)
+                            .clamp(NODE_WIDTH, 560.0);
+                        let height = (resize.size.1
+                            + ((point.y - resize.pointer.1) / scale) as f32)
+                            .clamp(NODE_HEIGHT, 460.0);
+                        let mut sizes = node_sizes();
+                        sizes.insert(resize.id, (width, height));
+                        node_sizes.set(sizes);
+                        return;
+                    }
                     if drag_state().is_some() {
                         let point = event.client_coordinates();
                         drag_pointer.set((point.x, point.y));
@@ -3304,6 +3580,11 @@ fn GraphCanvasView(
                     }
                 },
                 onpointerup: move |event| {
+                    if resize_state().is_some() {
+                        resize_state.set(None);
+                        store_graph_node_sizes(project_id, &node_sizes());
+                        return;
+                    }
                     if let Some(drag) = link_drag() {
                         let was_drag = drag.moved;
                         link_drag.set(None);
@@ -3388,6 +3669,9 @@ fn GraphCanvasView(
                     let was_panning = panning();
                     panning.set(false);
                     drag_origin.set(None);
+                    if was_panning {
+                        persist_viewport();
+                    }
                     if !was_panning {
                         selected.set(None);
                         selected_edge.set(None);
@@ -3395,6 +3679,11 @@ fn GraphCanvasView(
                     }
                 },
                 onpointercancel: move |_| {
+                    if resize_state().is_some() {
+                        resize_state.set(None);
+                        store_graph_node_sizes(project_id, &node_sizes());
+                        return;
+                    }
                     if link_drag().is_some() {
                         link_drag.set(None);
                         return;
@@ -3772,6 +4061,7 @@ fn GraphCanvasView(
                             let node_id = node.id;
                             let node_x = node.x;
                             let node_y = node.y;
+                            let node_size = size_of(node_id);
                             let aria = tf(
                                 format!("查看依赖关系：{}", node.title),
                                 format!("View dependencies: {}", node.title),
@@ -3783,7 +4073,10 @@ fn GraphCanvasView(
                             } else {
                                 "node-link-handle"
                             };
-                            let handle_origin = (node.x + NODE_WIDTH, node.y + NODE_HEIGHT);
+                            // The link handle sits at the bottom edge's center,
+                            // away from the resize grip in the bottom-right corner.
+                            let handle_origin =
+                                (node.x + node_size.0 / 2.0, node.y + node_size.1);
                             let node_update = update_link_drag.clone();
                             let handle_tip = if arrow_direction == GraphArrowDirection::Reverse {
                                 tf(
@@ -3919,6 +4212,28 @@ fn GraphCanvasView(
                                             span { class: "node-status", "{node.status}" }
                                         }
                                     }
+                                    if let Some(preview) = &node.notes_preview {
+                                        div { class: "node-notes-preview", "{preview}" }
+                                    }
+                                    span {
+                                        class: "node-resize-handle",
+                                        title: {tr("拖拽调整任务卡片大小", "Drag to resize task card")},
+                                        aria_label: {tr("调整卡片大小", "Resize card")},
+                                        onpointerdown: move |event| {
+                                            event.stop_propagation();
+                                            if event.trigger_button() != Some(MouseButton::Primary) {
+                                                return;
+                                            }
+                                            event.prevent_default();
+                                            blur_canvas_input();
+                                            let point = event.client_coordinates();
+                                            resize_state.set(Some(NodeResize {
+                                                id: node_id,
+                                                pointer: (point.x, point.y),
+                                                size: node_size,
+                                            }));
+                                        },
+                                    }
                                     span {
                                         class: "{handle_class}",
                                         title: "{handle_tip}",
@@ -3940,7 +4255,7 @@ fn GraphCanvasView(
                                                 start: (point.x, point.y),
                                                 moved: false,
                                                 origin: handle_origin,
-                                                origin_side: AnchorSide::Right,
+                                                origin_side: AnchorSide::Bottom,
                                                 canvas: handle_origin,
                                                 target: None,
                                                 over_node: false,
@@ -3971,6 +4286,21 @@ fn GraphCanvasView(
                         }
                     },
                     {tr("删除依赖", "Delete dependency")}
+                }
+            }
+            if focus_active {
+                button {
+                    id: "graph-focus-clear",
+                    class: "graph-edge-delete-hotkey",
+                    r#type: "button",
+                    tabindex: "-1",
+                    aria_hidden: "true",
+                    onclick: move |_| {
+                        selected.set(None);
+                        focused.set(None);
+                        selected_edge.set(None);
+                    },
+                    {tr("取消聚焦", "Clear focus")}
                 }
             }
             if let Some(menu) = canvas_menu() {
@@ -4074,13 +4404,13 @@ fn GraphCanvasView(
                                         class: "graph-edge-menu-item graph-context-menu-item",
                                         r#type: "button",
                                         role: "menuitem",
-                                        title: {tr("查看任务备注", "View task notes")},
+                                        title: {tr("查看任务概况", "View task overview")},
                                         onclick: move |_| {
                                             task_menu.set(None);
                                             on_view_notes.call(todo.clone());
                                         },
                                         Icon { name: "notes", size: 14 }
-                                        span { {tr("显示备注", "Show notes")} }
+                                        span { {tr("任务概况", "Task overview")} }
                                     }
                                 }
                                 button {

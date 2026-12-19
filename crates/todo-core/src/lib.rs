@@ -150,6 +150,25 @@ impl GraphArrowDirection {
     }
 }
 
+/// Everything needed to restore a dependency graph exactly as the user left
+/// it. Stored as JSON in a single `app_settings` row so it is included in
+/// database backups and travels to other machines with them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphState {
+    /// project id -> task id -> [x, y]
+    #[serde(default)]
+    pub positions: std::collections::HashMap<i64, std::collections::HashMap<i64, (f32, f32)>>,
+    /// project id -> task id -> [width, height]
+    #[serde(default)]
+    pub sizes: std::collections::HashMap<i64, std::collections::HashMap<i64, (f32, f32)>>,
+    /// project id -> [zoom, scrollLeft, scrollTop]
+    #[serde(default)]
+    pub viewports: std::collections::HashMap<i64, (f32, f32, f32)>,
+    #[serde(default)]
+    pub layout_mode: Option<String>,
+}
+
 /// A complete view of persisted state. Every mutating command returns a fresh
 /// snapshot so the UI never has to reconcile partial updates.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +182,10 @@ pub struct AppSnapshot {
     /// How dependency arrows are drawn in the graph. Persisted in SQLite.
     #[serde(default)]
     pub arrow_direction: GraphArrowDirection,
+    /// Serialized `GraphState`. Kept as a string so the snapshot stays `Eq`
+    /// and the canvas geometry stays independent of the domain model.
+    #[serde(default)]
+    pub graph_state: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

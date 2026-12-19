@@ -244,7 +244,27 @@ impl Database {
             todos,
             dependencies,
             arrow_direction,
+            graph_state: self.setting("graphState")?.unwrap_or_default(),
         })
+    }
+
+    /// Replaces the whole persisted graph canvas state. The JSON is validated
+    /// so a corrupt payload cannot be written back on the next edit.
+    pub fn set_graph_state(&mut self, json: String) -> Result<AppSnapshot, String> {
+        if json.len() > 2 * 1024 * 1024 {
+            return Err(super_todo_core::t("db.graph_state.too_large").to_string());
+        }
+        serde_json::from_str::<super_todo_core::GraphState>(&json)
+            .map_err(|error| super_todo_core::t_args("db.graph_state.invalid", &[error.to_string()]))?;
+        let tx = self.conn.transaction().map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('graphState', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [json.as_str()],
+        )
+        .map_err(db_error)?;
+        Self::commit_change(tx, true)?;
+        self.snapshot()
     }
 
     /// Writes a consistent, standalone copy of the database (including any

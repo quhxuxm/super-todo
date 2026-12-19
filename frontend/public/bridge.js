@@ -8,8 +8,9 @@
   const SIDEBAR_KEY = "__super_todo_sidebar_collapsed";
   const SIDEBAR_WIDTH_KEY = "__super_todo_sidebar_width_v1";
   const PINNED_PROJECTS_KEY = "__super_todo_pinned_projects_v1";
-  const GRAPH_POSITIONS_KEY = "__super_todo_graph_positions_v1";
-  const GRAPH_LAYOUT_KEY = "__super_todo_graph_layout_v1";
+  const GRAPH_STATE_KEY = "__super_todo_graph_state_v1";
+  const LEGACY_GRAPH_POSITIONS_KEY = "__super_todo_graph_positions_v1";
+  const LEGACY_GRAPH_LAYOUT_KEY = "__super_todo_graph_layout_v1";
   const THEMES = {
     paper: "light",
     "github-light": "light",
@@ -114,48 +115,106 @@
     } catch (_) {}
   };
 
-  window.__superTodoGraphLayout = function () {
+  // The whole graph canvas state lives in one JSON object. The frontend
+  // mirrors it to SQLite so it can be restored on another machine.
+  let graphStateCache = null;
+  function emptyGraphState() {
+    return { positions: {}, sizes: {}, viewports: {}, layoutMode: "horizontal" };
+  }
+  function normalizeGraphState(value) {
+    const state = emptyGraphState();
+    if (!value || typeof value !== "object") return state;
+    if (value.positions && typeof value.positions === "object") state.positions = value.positions;
+    if (value.sizes && typeof value.sizes === "object") state.sizes = value.sizes;
+    if (value.viewports && typeof value.viewports === "object") state.viewports = value.viewports;
+    if (typeof value.layoutMode === "string" && value.layoutMode) state.layoutMode = value.layoutMode;
+    if (typeof value.layout_mode === "string" && value.layout_mode) state.layoutMode = value.layout_mode;
+    return state;
+  }
+  function readGraphState() {
+    if (graphStateCache) return graphStateCache;
+    let state = null;
     try {
-      return localStorage.getItem(GRAPH_LAYOUT_KEY) || "horizontal";
-    } catch (_) {
-      return "horizontal";
+      const raw = localStorage.getItem(GRAPH_STATE_KEY);
+      if (raw) state = JSON.parse(raw);
+    } catch (_) {}
+    if (!state) {
+      state = emptyGraphState();
+      // Migrate the old separate localStorage keys on first run.
+      try {
+        const oldPositions = localStorage.getItem(LEGACY_GRAPH_POSITIONS_KEY);
+        if (oldPositions) state.positions = JSON.parse(oldPositions) || {};
+        const oldLayout = localStorage.getItem(LEGACY_GRAPH_LAYOUT_KEY);
+        if (oldLayout) state.layoutMode = oldLayout;
+      } catch (_) {}
     }
+    graphStateCache = normalizeGraphState(state);
+    return graphStateCache;
+  }
+  function writeGraphState() {
+    try {
+      localStorage.setItem(GRAPH_STATE_KEY, JSON.stringify(graphStateCache));
+    } catch (_) {}
+  }
+
+  window.__superTodoGraphState = function () {
+    return JSON.stringify(readGraphState());
+  };
+
+  window.__superTodoSetGraphState = function (json) {
+    try {
+      graphStateCache = normalizeGraphState(JSON.parse(json));
+      writeGraphState();
+    } catch (_) {}
+  };
+
+  window.__superTodoGraphLayout = function () {
+    return readGraphState().layoutMode;
   };
 
   window.__superTodoSetGraphLayout = function (mode) {
-    try {
-      localStorage.setItem(GRAPH_LAYOUT_KEY, String(mode || "horizontal"));
-    } catch (_) {}
+    readGraphState().layoutMode = String(mode || "horizontal");
+    writeGraphState();
   };
 
-  // Manually dragged graph node positions, stored per project.
   window.__superTodoGraphPositions = function (projectId) {
-    try {
-      const raw = localStorage.getItem(GRAPH_POSITIONS_KEY);
-      if (!raw) return "{}";
-      const parsed = JSON.parse(raw);
-      return JSON.stringify((parsed && parsed[String(projectId)]) || {});
-    } catch (_) {
-      return "{}";
-    }
+    const positions = readGraphState().positions[String(projectId)];
+    return JSON.stringify(positions || {});
   };
 
   window.__superTodoSetGraphPositions = function (projectId, positionsJson) {
-    try {
-      const raw = localStorage.getItem(GRAPH_POSITIONS_KEY);
-      let parsed = {};
-      if (raw) {
-        try {
-          parsed = JSON.parse(raw) || {};
-        } catch (_) {}
-      }
-      if (positionsJson) {
-        parsed[String(projectId)] = JSON.parse(positionsJson);
-      } else {
-        delete parsed[String(projectId)];
-      }
-      localStorage.setItem(GRAPH_POSITIONS_KEY, JSON.stringify(parsed));
-    } catch (_) {}
+    const state = readGraphState();
+    if (positionsJson) {
+      state.positions[String(projectId)] = JSON.parse(positionsJson);
+    } else {
+      delete state.positions[String(projectId)];
+    }
+    writeGraphState();
+  };
+
+  window.__superTodoGraphNodeSizes = function (projectId) {
+    const sizes = readGraphState().sizes[String(projectId)];
+    return JSON.stringify(sizes || {});
+  };
+
+  window.__superTodoSetGraphNodeSizes = function (projectId, sizesJson) {
+    const state = readGraphState();
+    if (sizesJson) {
+      state.sizes[String(projectId)] = JSON.parse(sizesJson);
+    } else {
+      delete state.sizes[String(projectId)];
+    }
+    writeGraphState();
+  };
+
+  window.__superTodoGraphViewport = function (projectId) {
+    const viewport = readGraphState().viewports[String(projectId)];
+    return JSON.stringify(viewport || [1, 0, 0]);
+  };
+
+  window.__superTodoSetGraphViewport = function (projectId, viewportJson) {
+    readGraphState().viewports[String(projectId)] = JSON.parse(viewportJson);
+    writeGraphState();
   };
 
   // WebKit (Safari and Tauri's WKWebView on macOS) reports a trackpad pinch

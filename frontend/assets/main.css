@@ -4336,8 +4336,9 @@ button:focus-visible {
 
 .node-link-handle {
     position: absolute;
-    right: -7px;
+    left: 50%;
     bottom: -8px;
+    transform: translateX(-50%);
     z-index: 5;
     display: flex;
     width: 16px;
@@ -4354,7 +4355,6 @@ button:focus-visible {
 }
 
 .node-link-handle.vertical {
-    right: -7px;
     bottom: -8px;
 }
 
@@ -9610,4 +9610,142 @@ button:focus-visible {
         border-radius: 0 0 20px 20px;
         box-shadow: none;
     }
+}
+
+/* Task overview dialog (graph right-click menu). */
+.task-overview-card {
+    width: min(560px, calc(100vw - 32px));
+}
+
+.task-overview-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 4px 0 8px;
+}
+
+.task-overview-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+}
+
+.task-overview-label {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--t-muted, #8a7e6f);
+}
+
+.task-overview-value {
+    font-size: 15px;
+    line-height: 1.5;
+    color: var(--t-text, #3c342b);
+    overflow-wrap: anywhere;
+}
+
+.task-overview-dates {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+}
+
+.task-overview-notes .rich-surface {
+    min-height: 120px;
+    max-height: 42vh;
+    overflow: auto;
+}
+
+.task-overview-notes .rich-surface.is-empty::before {
+    content: attr(data-empty);
+    content: "—";
+    color: var(--t-muted, #8a7e6f);
+}
+
+/* Resizable task cards and their enlarged-card notes preview. */
+.node-resize-handle {
+    position: absolute;
+    right: 4px;
+    bottom: 4px;
+    z-index: 4;
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    color: var(--t-muted, #8a7e6f);
+    cursor: nwse-resize;
+    opacity: 0.5;
+    touch-action: none;
+}
+
+.node-resize-handle::after {
+    content: "";
+    position: absolute;
+    right: 3px;
+    bottom: 3px;
+    width: 8px;
+    height: 8px;
+    border-right: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    border-bottom-right-radius: 2px;
+}
+
+.graph-node:hover .node-resize-handle,
+.graph-node.selected .node-resize-handle {
+    opacity: 1;
+}
+
+.node-notes-preview {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+    padding: 8px 9px;
+    border-radius: 9px;
+    border: 1px solid var(--t-border, #e3d8ca);
+    background: var(--t-surface-2, rgba(255, 253, 249, 0.86));
+    color: var(--t-text, #413a31);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 8;
+    -webkit-box-orient: vertical;
+}
+
+/* Zen mode: the graph owns the whole window. Set on <html> by GraphView. */
+html.graph-zen .sidebar,
+html.graph-zen .composer-dock {
+    display: none;
+}
+
+html.graph-zen .app-shell,
+html.graph-zen .main {
+    width: 100vw;
+    height: 100vh;
+}
+
+html.graph-zen .main-scroll.graph-scroll-mode {
+    overflow: hidden;
+    padding-bottom: 0;
+}
+
+html.graph-zen .main-inner.graph-mode {
+    height: 100vh;
+    padding-top: 12px;
+}
+
+html.graph-zen .main-inner.graph-mode > .topbar {
+    display: none;
+}
+
+html.graph-zen .graph-board:focus {
+    outline: none;
+}
+
+.graph-control.graph-zen.active {
+    background: var(--coral);
+    border-color: var(--coral);
+    color: #fff;
 }

@@ -310,6 +310,7 @@ mod tests {
             todos,
             dependencies: Vec::new(),
             arrow_direction: Default::default(),
+            graph_state: String::new(),
         }
     }
 

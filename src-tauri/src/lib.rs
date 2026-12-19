@@ -362,6 +362,30 @@ fn set_graph_arrow_direction(
     with_db(&state, |db| db.set_graph_arrow_direction(direction))
 }
 
+/// Stores the graph canvas state (positions, node sizes, viewport and layout)
+/// as JSON so it survives restarts and travels with database backups.
+#[tauri::command]
+fn save_graph_state(state: State<'_, AppState>, json: String) -> Result<AppSnapshot, String> {
+    with_db(&state, |db| db.set_graph_state(json))
+}
+
+/// Switches the main window to fullscreen for the graph's Zen mode. Android
+/// has no desktop window to resize, so the call is a no-op there.
+#[tauri::command]
+fn set_graph_fullscreen(app: AppHandle, enabled: bool) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        if let Some(window) = app.get_webview_window("main") {
+            window
+                .set_fullscreen(enabled)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    #[cfg(not(desktop))]
+    let _ = (app, enabled);
+    Ok(())
+}
+
 // -------------------------------------------------------- graph image export
 
 fn sanitize_export_name(file_name: &str) -> String {
@@ -724,7 +748,9 @@ pub fn run() {
             github_sync_now,
             export_graph_image,
             set_ui_language,
-            set_graph_arrow_direction
+            set_graph_arrow_direction,
+            save_graph_state,
+            set_graph_fullscreen
         ])
         .build(tauri::generate_context!())
         .expect("error while building Super Todo")
