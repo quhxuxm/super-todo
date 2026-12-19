@@ -670,6 +670,12 @@ pub fn store_graph_layout(mode: &str) {
     persist_graph_state();
 }
 
+/// Current layout mode, used to capture graph state before an undo so it can
+/// be restored by redo.
+pub fn current_graph_layout_mode() -> String {
+    graph_layout_mode()
+}
+
 fn load_id_map(raw: &str) -> HashMap<i64, (f32, f32)> {
     let mut loaded = HashMap::new();
     if let Ok(stored) = serde_json::from_str::<HashMap<String, (f32, f32)>>(raw) {
@@ -682,7 +688,7 @@ fn load_id_map(raw: &str) -> HashMap<i64, (f32, f32)> {
     loaded
 }
 
-fn load_stored_positions(project_id: i64) -> HashMap<i64, (f32, f32)> {
+pub fn load_stored_positions(project_id: i64) -> HashMap<i64, (f32, f32)> {
     load_id_map(&graph_positions(project_id))
 }
 
@@ -1081,8 +1087,10 @@ pub fn GraphView(
     history_version: Signal<u64>,
     graph_state_version: Signal<u64>,
     can_undo: bool,
+    can_redo: bool,
     on_history: EventHandler<GraphHistoryChange>,
     on_undo: EventHandler<()>,
+    on_redo: EventHandler<()>,
     on_toggle_arrow: EventHandler<()>,
     on_edit: EventHandler<Todo>,
     on_view_notes: EventHandler<Todo>,
@@ -1104,7 +1112,9 @@ pub fn GraphView(
                 project_id: project_id,
                 today: today,
                 can_undo: can_undo,
+                can_redo: can_redo,
                 on_undo: on_undo,
+                on_redo: on_redo,
                 on_edit: on_edit,
                 on_toggle: on_toggle,
                 on_open_all: on_open_all,
@@ -1123,8 +1133,10 @@ pub fn GraphView(
             history_version: history_version,
             graph_state_version: graph_state_version,
             can_undo: can_undo,
+            can_redo: can_redo,
             on_history: on_history,
             on_undo: on_undo,
+            on_redo: on_redo,
             on_toggle_arrow: on_toggle_arrow,
             on_edit: on_edit,
             on_view_notes: on_view_notes,
@@ -1148,7 +1160,9 @@ fn GraphListView(
     project_id: i64,
     today: String,
     can_undo: bool,
+    can_redo: bool,
     on_undo: EventHandler<()>,
+    on_redo: EventHandler<()>,
     on_edit: EventHandler<Todo>,
     on_toggle: EventHandler<i64>,
     on_open_all: EventHandler<()>,
@@ -1671,7 +1685,7 @@ fn GraphListView(
     );
     rsx! {
         div { class: "graph-list-shell",
-            if !edge_views.is_empty() || can_undo || focus_active {
+            if !edge_views.is_empty() || can_undo || can_redo || focus_active {
                 div { class: "graph-legend graph-list-legend",
                     if !edge_views.is_empty() {
                         span { class: "legend-title", {tr("依赖线", "Dependency lines")} }
@@ -1697,6 +1711,17 @@ fn GraphListView(
                             onclick: move |_| on_undo.call(()),
                             Icon { name: "restore", size: 13 }
                             {tr("回退", "Undo")}
+                        }
+                    }
+                    if can_redo {
+                        button {
+                            class: "graph-list-redo",
+                            r#type: "button",
+                            title: tr("重做上次修改", "Redo last change"),
+                            aria_label: tr("重做", "Redo"),
+                            onclick: move |_| on_redo.call(()),
+                            Icon { name: "redo", size: 13 }
+                            {tr("重做", "Redo")}
                         }
                     }
                     if focus_active {
@@ -2021,8 +2046,10 @@ fn GraphCanvasView(
     history_version: Signal<u64>,
     graph_state_version: Signal<u64>,
     can_undo: bool,
+    can_redo: bool,
     on_history: EventHandler<GraphHistoryChange>,
     on_undo: EventHandler<()>,
+    on_redo: EventHandler<()>,
     on_toggle_arrow: EventHandler<()>,
     on_edit: EventHandler<Todo>,
     on_view_notes: EventHandler<Todo>,
@@ -4019,6 +4046,17 @@ fn GraphCanvasView(
                         onclick: move |_| on_undo.call(()),
                         Icon { name: "restore", size: 14 }
                         span { {tr("回退", "Undo")} }
+                    }
+                    button {
+                        id: "graph-redo",
+                        class: "graph-control graph-redo",
+                        r#type: "button",
+                        title: tr("重做 (Ctrl/Cmd+Shift+Z)", "Redo (Ctrl/Cmd+Shift+Z)"),
+                        aria_label: tr("重做", "Redo"),
+                        disabled: !can_redo,
+                        onclick: move |_| on_redo.call(()),
+                        Icon { name: "redo", size: 14 }
+                        span { {tr("重做", "Redo")} }
                     }
                     button {
                         class: "graph-control",

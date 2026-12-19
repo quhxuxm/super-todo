@@ -86,6 +86,10 @@ pub fn Icon(name: &'static str, size: u32) -> Element {
                     path { d: "M4 5v5h5" }
                     path { d: "M5 10a8 8 0 1 1 1.8 8.4" }
                 },
+                "redo" => rsx! {
+                    path { d: "M20 5v5h-5" }
+                    path { d: "M19 10a8 8 0 1 0-1.8 8.4" }
+                },
                 "shuffle" => rsx! {
                     path { d: "M18 2l4 4-4 4" }
                     path { d: "M18 14l4 4-4 4" }

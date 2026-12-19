@@ -5042,7 +5042,8 @@ button:focus-visible {
     width: 25px;
 }
 
-.graph-undo {
+.graph-undo,
+.graph-redo {
     width: auto;
     padding: 0 7px;
     white-space: nowrap;
@@ -7283,6 +7284,7 @@ button:focus-visible {
 }
 
 .graph-list-undo,
+.graph-list-redo,
 .graph-list-clear {
     display: inline-flex;
     align-items: center;
@@ -7303,11 +7305,13 @@ button:focus-visible {
     color: var(--t-accent, #cf512b);
 }
 
-.graph-list-undo + .graph-list-clear {
+.graph-list-undo + .graph-list-redo,
+.graph-list-redo + .graph-list-clear {
     margin-left: 6px;
 }
 
 .graph-list-undo:hover,
+.graph-list-redo:hover,
 .graph-list-clear:hover {
     background: var(--t-surface-2, #f2ece3);
     color: var(--t-text, #413a31);

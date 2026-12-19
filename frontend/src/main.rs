@@ -38,6 +38,10 @@ use i18n::{current_lang, tf, tr};
 
 static MAIN_CSS: Asset = asset!("/assets/main.css");
 
+/// Graph changes that were undone and can be redone. Kept globally so every
+/// entry point that records an undo can invalidate stale redo states.
+static GRAPH_REDO_STACK: GlobalSignal<Vec<UndoAction>> = Signal::global(|| Vec::new());
+
 const HOTKEY_SCRIPT: &str = r#"
     if (!window.__superTodoHotkeys) {
         window.__superTodoHotkeys = true;
@@ -101,6 +105,17 @@ const HOTKEY_SCRIPT: &str = r#"
                 if (undo) {
                     event.preventDefault();
                     undo.click();
+                    return;
+                }
+            }
+            const isRedo = (event.metaKey || event.ctrlKey) && !editingText &&
+                !document.querySelector('.modal-overlay') &&
+                ((event.shiftKey && event.key.toLowerCase() === 'z') || event.key.toLowerCase() === 'y');
+            if (isRedo) {
+                const graphRedo = document.getElementById('graph-redo');
+                if (graphRedo && !graphRedo.disabled) {
+                    event.preventDefault();
+                    graphRedo.click();
                     return;
                 }
             }
@@ -675,6 +690,7 @@ fn App() -> Element {
             return;
         };
         graph_undo_stack.set(items);
+        prepare_graph_redo(&action);
         apply_undo_action(
             action,
             snapshot,
@@ -685,6 +701,22 @@ fn App() -> Element {
             graph_undo_busy,
             graph_history_version,
         );
+    };
+
+    let redo_graph_last = move |_| {
+        if graph_undo_busy() {
+            return;
+        }
+        let mut items = GRAPH_REDO_STACK();
+        let Some(action) = items.pop() else {
+            return;
+        };
+        *GRAPH_REDO_STACK.write() = items;
+        // Undoing the redo must land back on the state we just left.
+        if let Some(undo) = capture_graph_state_action(&action) {
+            push_graph_undo(graph_undo_stack, undo);
+        }
+        apply_redo_action(action, toast, graph_history_version);
     };
 
     let mut save_todo = move |input: UpdateTodoInput| {
@@ -1286,6 +1318,7 @@ fn App() -> Element {
                                         history_version: graph_history_version,
                                         graph_state_version: graph_state_version,
                                         can_undo: !graph_undo_stack().is_empty() && !graph_undo_busy(),
+                                        can_redo: !GRAPH_REDO_STACK().is_empty() && !graph_undo_busy(),
                                         on_history: move |change: GraphHistoryChange| {
                                             let action = UndoAction::GraphState {
                                                 project_id: change.project_id,
@@ -1301,6 +1334,7 @@ fn App() -> Element {
                                             );
                                         },
                                         on_undo: move |_| undo_graph_last(()),
+                                        on_redo: move |_| redo_graph_last(()),
                                         on_toggle_arrow: move |_| toggle_arrow_direction(()),
                                         on_edit: move |todo| {
                                             open_modal(ModalState::EditTodo(todo));
@@ -1615,6 +1649,7 @@ fn App() -> Element {
                             toast: current_toast,
                             on_dismiss: move |_| toast.set(None),
                             on_undo: move |action| {
+                                prepare_graph_redo(&action);
                                 remove_graph_undo_action(graph_undo_stack, &action);
                                 apply_undo_action(
                                     action,
@@ -1692,13 +1727,71 @@ fn shorten(text: &str, max_chars: usize) -> String {
 
 const GRAPH_UNDO_LIMIT: usize = 100;
 
-fn record_graph_undo(mut stack: Signal<Vec<UndoAction>>, action: UndoAction) {
+fn record_graph_undo(stack: Signal<Vec<UndoAction>>, action: UndoAction) {
+    // A new change makes any previously undone state stale.
+    *GRAPH_REDO_STACK.write() = Vec::new();
+    push_graph_undo(stack, action);
+}
+
+fn push_graph_undo(mut stack: Signal<Vec<UndoAction>>, action: UndoAction) {
     let mut items = stack();
     items.push(action);
     if items.len() > GRAPH_UNDO_LIMIT {
         items.remove(0);
     }
     stack.set(items);
+}
+
+/// Captures the current graph state as an undo action, so the state a user is
+/// leaving can be restored by redo. Only graph layout changes are redone.
+fn capture_graph_state_action(action: &UndoAction) -> Option<UndoAction> {
+    let UndoAction::GraphState { project_id, .. } = action else {
+        return None;
+    };
+    Some(UndoAction::GraphState {
+        project_id: *project_id,
+        positions: components::graph::load_stored_positions(*project_id),
+        layout_mode: Some(components::graph::current_graph_layout_mode()),
+    })
+}
+
+/// Remembers the state being left behind when an undo runs.
+fn prepare_graph_redo(action: &UndoAction) {
+    let Some(redo) = capture_graph_state_action(action) else {
+        *GRAPH_REDO_STACK.write() = Vec::new();
+        return;
+    };
+    let mut items = GRAPH_REDO_STACK();
+    items.push(redo);
+    if items.len() > GRAPH_UNDO_LIMIT {
+        items.remove(0);
+    }
+    *GRAPH_REDO_STACK.write() = items;
+}
+
+fn apply_redo_action(
+    action: UndoAction,
+    toast: Signal<Option<Toast>>,
+    mut graph_history_version: Signal<u64>,
+) {
+    let UndoAction::GraphState {
+        project_id,
+        positions,
+        layout_mode,
+    } = action
+    else {
+        return;
+    };
+    components::graph::store_graph_positions(project_id, &positions);
+    if let Some(mode) = layout_mode {
+        components::graph::store_graph_layout(&mode);
+    }
+    graph_history_version.set(graph_history_version() + 1);
+    toast_now(
+        toast,
+        tr("已重做图谱更改", "Graph change redone"),
+        ToastTone::Success,
+    );
 }
 
 fn remove_graph_undo_action(mut stack: Signal<Vec<UndoAction>>, action: &UndoAction) {
