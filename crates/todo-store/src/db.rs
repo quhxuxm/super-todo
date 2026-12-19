@@ -1250,6 +1250,35 @@ mod tests {
     }
 
     #[test]
+    fn graph_layout_state_travels_with_github_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        let mut source = Database::open(&path).unwrap();
+        let layout = r#"{"positions":{"1":{"7":[120,80]}},"sizes":{"1":{"7":[280,210]}},"viewports":{"1":[1.25,40,90]},"layoutMode":"tree"}"#;
+        let before = source.revision().unwrap();
+        source.set_graph_state(layout.to_string()).unwrap();
+        assert!(source.revision().unwrap() > before);
+        let exported = dir.path().join("export.db");
+        source.export_snapshot(&exported).unwrap();
+        let bytes = std::fs::read(exported).unwrap();
+
+        let mut local = Database::open_in_memory().unwrap();
+        let SyncDecision::Pull(restored) = local.reconcile_backup(dir.path(), &bytes).unwrap()
+        else {
+            panic!("the newer graph layout should replace the fresh database");
+        };
+        assert_eq!(restored.graph_state, layout);
+        assert_eq!(local.snapshot().unwrap().graph_state, layout);
+
+        let moved = r#"{"positions":{"1":{"7":[200,160]}},"sizes":{},"viewports":{},"layoutMode":"tree"}"#;
+        local.set_graph_state(moved.to_string()).unwrap();
+        assert!(matches!(
+            local.reconcile_backup(dir.path(), &bytes).unwrap(),
+            SyncDecision::Upload
+        ));
+    }
+
+    #[test]
     fn sync_compares_both_directions_and_propagates_deletions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("older.db");

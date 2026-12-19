@@ -290,23 +290,30 @@ pub struct GraphHistoryChange {
     pub message: String,
 }
 
+/// Incremented after a graph state save reaches SQLite so the app can run
+/// the same automatic GitHub sync other mutations use.
+pub static GRAPH_STATE_SAVED: GlobalSignal<u64> = Signal::global(|| 0);
+
 /// Mirrors the browser-side graph state into SQLite. The bridge keeps the
 /// JSON current synchronously; the database write happens in the background.
 fn persist_graph_state() {
     let json = graph_state_json();
     spawn(async move {
-        let _ = api::save_graph_state(&json).await;
+        if api::save_graph_state(&json).await.is_ok() {
+            *GRAPH_STATE_SAVED.write() += 1;
+        }
     });
 }
 
 /// Hydrates the graph state from a freshly loaded snapshot. Called at startup
 /// and after a backup restore so positions/sizes/viewport survive a restart or
-/// a move to another machine.
-pub fn hydrate_graph_state(json: &str) {
+/// a move to another machine. Returns whether the browser cache changed.
+pub fn hydrate_graph_state(json: &str) -> bool {
     if json.trim().is_empty() || graph_state_json() == json {
-        return;
+        return false;
     }
     set_graph_state_json(json);
+    true
 }
 
 /// Persists manually dragged node positions for a project.
@@ -648,6 +655,7 @@ pub fn GraphView(
     today: String,
     arrow_direction: GraphArrowDirection,
     history_version: Signal<u64>,
+    graph_state_version: Signal<u64>,
     can_undo: bool,
     on_history: EventHandler<GraphHistoryChange>,
     on_undo: EventHandler<()>,
@@ -689,6 +697,7 @@ pub fn GraphView(
             today: today,
             arrow_direction: arrow_direction,
             history_version: history_version,
+            graph_state_version: graph_state_version,
             can_undo: can_undo,
             on_history: on_history,
             on_undo: on_undo,
@@ -1586,6 +1595,7 @@ fn GraphCanvasView(
     today: String,
     arrow_direction: GraphArrowDirection,
     history_version: Signal<u64>,
+    graph_state_version: Signal<u64>,
     can_undo: bool,
     on_history: EventHandler<GraphHistoryChange>,
     on_undo: EventHandler<()>,
@@ -1778,6 +1788,65 @@ fn GraphCanvasView(
         drag_before_positions.set(None);
         drag_bounds.set((0.0, 0.0, 0.0, 0.0));
         edge_menu.set(None);
+    });
+
+    // A synced snapshot can replace the graph layout while this project is
+    // already open. Reload positions, card sizes, layout mode and viewport as
+    // soon as the hydrated graph state changes.
+    let mut applied_graph_state_version = use_signal(|| graph_state_version());
+    let live_cache_for_state = live_cache.clone();
+    use_effect(move || {
+        let version = graph_state_version();
+        if version == applied_graph_state_version() {
+            return;
+        }
+        applied_graph_state_version.set(version);
+        {
+            let mut cache = live_cache_for_state.borrow_mut();
+            cache.project_id = 0;
+            cache.edges.clear();
+            cache.positions.clear();
+            cache.pending_freeze = None;
+        }
+        let (saved_zoom, left, top) = load_stored_viewport(project_id);
+        zoom.set(saved_zoom.clamp(MIN_ZOOM, MAX_ZOOM));
+        zoom_pending.set(1.0);
+        zoom_anchor.set(None);
+        zoom_frame.set(false);
+        if let Some(mode) = GraphMode::from_str(&graph_layout_mode()) {
+            graph_mode.set(mode);
+        }
+        manual_positions.set(load_stored_positions(project_id));
+        node_sizes.set(load_stored_node_sizes(project_id));
+        selected.set(None);
+        selected_edge.set(None);
+        edge_menu.set(None);
+        canvas_menu.set(None);
+        task_menu.set(None);
+        focused.set(None);
+        drag_state.set(None);
+        resize_state.set(None);
+        drag_before_positions.set(None);
+        drag_moved.set(false);
+        link_drag.set(None);
+        tap_target.set(None);
+        drag_bounds.set((0.0, 0.0, 0.0, 0.0));
+        if let Some(data) = mounted() {
+            spawn(async move {
+                NextFrame {
+                    fired: Rc::new(Cell::new(false)),
+                    closure: None,
+                }
+                .await;
+                NextFrame {
+                    fired: Rc::new(Cell::new(false)),
+                    closure: None,
+                }
+                .await;
+                let coordinates = PixelsVector2D::new(left as f64, top as f64);
+                let _ = data.scroll(coordinates, ScrollBehavior::Instant).await;
+            });
+        }
     });
 
     // Keep the project's tasks (still subject to the search box) and only the
@@ -2034,6 +2103,7 @@ fn GraphCanvasView(
         if cache.project_id == project_id
             && cache.edges != edge_signature
             && !cache.positions.is_empty()
+            && graph_state_version() == applied_graph_state_version()
         {
             let previous = cache.positions.clone();
             for (id, point) in &previous {
@@ -2081,8 +2151,12 @@ fn GraphCanvasView(
 
     let live_cache_for_effect = live_cache.clone();
     let effect_edges = edge_signature.clone();
-    use_effect(use_reactive!(|(project_id, effect_edges)| {
+    use_effect(use_reactive!(|(project_id, effect_edges, graph_state_version)| {
         let _ = effect_edges;
+        if graph_state_version() != applied_graph_state_version() {
+            live_cache_for_effect.borrow_mut().pending_freeze = None;
+            return;
+        }
         let snapshot = live_cache_for_effect.borrow_mut().pending_freeze.take();
         if let Some(snapshot) = snapshot {
             if manual_positions.peek().clone() != snapshot {

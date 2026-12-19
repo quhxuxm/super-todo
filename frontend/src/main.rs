@@ -146,12 +146,27 @@ fn main() {
 #[component]
 fn App() -> Element {
     let mut snapshot = use_signal(|| None::<AppSnapshot>);
+    let mut graph_state_version = use_signal(|| 0u64);
+    // Last `graphState` value observed in a database snapshot. Local graph
+    // edits are saved asynchronously, so an unrelated mutation's snapshot can
+    // still carry the previous value; only a genuinely new database value
+    // should be hydrated back into the browser.
+    let mut seen_db_graph_state = use_signal(|| None::<String>);
     // Graph canvas state is authored in the browser but lives in SQLite so it
     // survives restarts and travels with backups. Whenever a snapshot arrives
     // (startup, sync pull, undo), seed the browser cache from it.
     use_effect(move || {
-        if let Some(data) = snapshot().as_ref() {
-            components::graph::hydrate_graph_state(&data.graph_state);
+        let db_state = snapshot
+            .read()
+            .as_ref()
+            .map(|data| data.graph_state.clone());
+        if let Some(json) = db_state {
+            if seen_db_graph_state.peek().as_deref() != Some(json.as_str()) {
+                seen_db_graph_state.set(Some(json.clone()));
+                if components::graph::hydrate_graph_state(&json) {
+                    graph_state_version.set(graph_state_version() + 1);
+                }
+            }
         }
     });
     let mut load_error = use_signal(|| None::<String>);
@@ -208,6 +223,17 @@ fn App() -> Element {
     let mut sync_saving = use_signal(|| false);
     let sync_running = use_signal(|| false);
     let mut sync_dirty = use_signal(|| false);
+    // Graph layout edits are persisted on the canvas and share the automatic
+    // GitHub sync with every other mutation.
+    let mut applied_graph_save = use_signal(|| components::graph::GRAPH_STATE_SAVED());
+    use_effect(move || {
+        let version = components::graph::GRAPH_STATE_SAVED();
+        if version == applied_graph_save() {
+            return;
+        }
+        applied_graph_save.set(version);
+        sync_after_mutation(sync_config, sync_running, sync_dirty, toast, snapshot);
+    });
 
     // Keep backend messages (errors, sync feedback) in the chosen language.
     use_effect(move || {
@@ -1258,6 +1284,7 @@ fn App() -> Element {
                                         today: today.clone(),
                                         arrow_direction,
                                         history_version: graph_history_version,
+                                        graph_state_version: graph_state_version,
                                         can_undo: !graph_undo_stack().is_empty() && !graph_undo_busy(),
                                         on_history: move |change: GraphHistoryChange| {
                                             let action = UndoAction::GraphState {
