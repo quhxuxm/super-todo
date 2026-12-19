@@ -13,7 +13,7 @@ use dioxus::prelude::*;
 use dioxus::web::WebEventExt;
 use super_todo_core::{
     critical_path, dependency_ancestors, dependency_descendants, direct_dependencies,
-    direct_dependents, external_project_links, is_at_risk, layout_graph_positions,
+    direct_dependents, external_project_links, is_at_risk, layout_graph_positions_sized,
     project_graph_scope, GraphArrowDirection, GraphMode, GraphPoint, Todo, TodoDependency,
     TodoList, NODE_HEIGHT, NODE_WIDTH, ROW_GAP,
 };
@@ -1923,35 +1923,86 @@ fn GraphCanvasView(
     let has_graph = !scoped_todos.is_empty();
 
     let mode = graph_mode();
+    let node_sizes_snapshot = node_sizes();
     let mut layout_ids = connected_ids.clone();
     layout_ids.extend(project_node_ids.iter().copied());
     let mut layout_edges = visible_deps.clone();
     layout_edges.extend(cross_edges.iter().cloned());
-    let mut layout = layout_graph_positions(&layout_ids, &layout_edges, mode);
+    let mut layout =
+        layout_graph_positions_sized(&layout_ids, &layout_edges, mode, &node_sizes_snapshot);
     let (viewport_w, viewport_h) = viewport();
 
     // Standalone cards sit in a fixed grid keyed by each task's position in
     // the project list, with the column count derived only from the viewport.
     // A dependency drag moves the linked tasks into the flow layout below the
     // grid while every task that stayed standalone keeps its exact slot.
+    // Column widths and row heights follow the largest card in each lane so
+    // enlarged cards never overlap after a re-arrange.
     let total_tasks = scoped_todos.len();
     let column_step = NODE_WIDTH + ROW_GAP;
-    let row_step = NODE_HEIGHT + ROW_GAP;
     let visible_width = viewport_w - CANVAS_PAD * 2.0;
     let columns = (((visible_width + ROW_GAP) / column_step) as usize).max(1);
     let ref_cols = columns.min(total_tasks);
     let ref_rows = total_tasks.div_ceil(columns);
-    let ref_width = if total_tasks == 0 {
+    let mut ref_col_widths = vec![NODE_WIDTH; ref_cols];
+    let mut ref_row_heights = vec![NODE_HEIGHT; ref_rows];
+    for (index, todo) in scoped_todos.iter().enumerate() {
+        let col = index % columns;
+        let row = index / columns;
+        let (node_w, node_h) = size_of(todo.id);
+        if let Some(width) = ref_col_widths.get_mut(col) {
+            *width = width.max(node_w);
+        }
+        if let Some(height) = ref_row_heights.get_mut(row) {
+            *height = height.max(node_h);
+        }
+    }
+    let ref_width = if ref_cols == 0 {
         0.0
     } else {
-        ref_cols as f32 * column_step - ROW_GAP
+        ref_col_widths.iter().sum::<f32>() + ROW_GAP * (ref_cols - 1) as f32
     };
     let ref_height = if ref_rows == 0 {
         0.0
     } else {
-        ref_rows as f32 * row_step - ROW_GAP
+        ref_row_heights.iter().sum::<f32>() + ROW_GAP * (ref_rows - 1) as f32
     };
     if !standalone_ids.is_empty() {
+        let rows = total_tasks.div_ceil(columns);
+        let mut col_widths = vec![0.0_f32; columns];
+        let mut row_heights = vec![0.0_f32; rows];
+        for (index, todo) in scoped_todos.iter().enumerate() {
+            if involved.contains(&todo.id) {
+                continue;
+            }
+            let col = index % columns;
+            let row = index / columns;
+            let (node_w, node_h) = size_of(todo.id);
+            col_widths[col] = col_widths[col].max(node_w);
+            row_heights[row] = row_heights[row].max(node_h);
+        }
+        for width in &mut col_widths {
+            if *width <= 0.0 {
+                *width = NODE_WIDTH;
+            }
+        }
+        for height in &mut row_heights {
+            if *height <= 0.0 {
+                *height = NODE_HEIGHT;
+            }
+        }
+        let mut col_x = Vec::with_capacity(columns);
+        let mut x = 0.0_f32;
+        for width in &col_widths {
+            col_x.push(x);
+            x += *width + ROW_GAP;
+        }
+        let mut row_y = Vec::with_capacity(rows);
+        let mut y = 0.0_f32;
+        for height in &row_heights {
+            row_y.push(y);
+            y += *height + ROW_GAP;
+        }
         let mut grid_points = Vec::new();
         let mut max_col = 0usize;
         let mut max_row = 0usize;
@@ -1965,12 +2016,12 @@ fn GraphCanvasView(
             max_row = max_row.max(row);
             grid_points.push(GraphPoint {
                 todo_id: todo.id,
-                x: col as f32 * column_step,
-                y: row as f32 * row_step,
+                x: col_x[col],
+                y: row_y[row],
             });
         }
-        let grid_width = (max_col + 1) as f32 * column_step - ROW_GAP;
-        let grid_height = (max_row + 1) as f32 * row_step - ROW_GAP;
+        let grid_width = col_x[max_col] + col_widths[max_col];
+        let grid_height = row_y[max_row] + row_heights[max_row];
         let has_connected = !layout.points.is_empty();
         let connected_top = if has_connected {
             grid_height + ROW_GAP * 2.0
@@ -4149,6 +4200,7 @@ fn GraphCanvasView(
                             let handle_origin =
                                 (node.x + node_size.0 / 2.0, node.y + node_size.1);
                             let node_update = update_link_drag.clone();
+                            let live_positions_for_resize = live_positions.clone();
                             let handle_tip = if arrow_direction == GraphArrowDirection::Reverse {
                                 tf(
                                     format!("拖拽到其他任务，将其设为「{}」的前置", node.title),
@@ -4302,6 +4354,11 @@ fn GraphCanvasView(
                                             }
                                             event.prevent_default();
                                             blur_canvas_input();
+                                            freeze_graph_positions(
+                                                manual_positions,
+                                                &live_positions_for_resize,
+                                                project_id,
+                                            );
                                             let point = event.client_coordinates();
                                             resize_state.set(Some(NodeResize {
                                                 id: node_id,
@@ -4429,7 +4486,7 @@ fn GraphCanvasView(
                 {
                     let menu_todo = by_id.get(&menu.todo_id).copied();
                     let completed = menu_todo.is_some_and(|todo| todo.completed);
-                    let notes_todo = menu_todo.cloned().filter(|todo| !todo.notes.trim().is_empty());
+                    let overview_todo = menu_todo.cloned();
                     let prerequisites = direct_dependencies(menu.todo_id, &dependencies);
                     let blocked_names: Vec<String> = prerequisites
                         .iter()
@@ -4474,9 +4531,9 @@ fn GraphCanvasView(
                                     menu.client_x, menu.client_y
                                 ),
                                 onpointerdown: move |event| event.stop_propagation(),
-                                if let Some(todo) = notes_todo {
+                                if let Some(todo) = overview_todo {
                                     button {
-                                        id: "graph-task-menu-notes",
+                                        id: "graph-task-menu-overview",
                                         class: "graph-edge-menu-item graph-context-menu-item",
                                         r#type: "button",
                                         role: "menuitem",
