@@ -1254,7 +1254,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("source.db");
         let mut source = Database::open(&path).unwrap();
-        let layout = r#"{"positions":{"1":{"7":[120,80]}},"sizes":{"1":{"7":[280,210]}},"viewports":{"1":[1.25,40,90]},"layoutMode":"tree"}"#;
+        let layout = r#"{"positions":{"1":{"7":[120,80]}},"sizes":{"1":{"7":[280,210]}},"viewports":{"1":[1.25,40,90]},"edgeRoutes":{"1":{"edge-8-7":{"mode":"polyline","points":[[160,90],[200,140]]}}},"layoutMode":"tree"}"#;
         let before = source.revision().unwrap();
         source.set_graph_state(layout.to_string()).unwrap();
         assert!(source.revision().unwrap() > before);
@@ -1270,7 +1270,7 @@ mod tests {
         assert_eq!(restored.graph_state, layout);
         assert_eq!(local.snapshot().unwrap().graph_state, layout);
 
-        let moved = r#"{"positions":{"1":{"7":[200,160]}},"sizes":{},"viewports":{},"layoutMode":"tree"}"#;
+        let moved = r#"{"positions":{"1":{"7":[200,160]}},"sizes":{},"viewports":{},"edgeRoutes":{"1":{"edge-8-7":{"mode":"curved","points":[]}}},"layoutMode":"tree"}"#;
         local.set_graph_state(moved.to_string()).unwrap();
         assert!(matches!(
             local.reconcile_backup(dir.path(), &bytes).unwrap(),

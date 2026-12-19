@@ -58,6 +58,12 @@ extern "C" {
     #[wasm_bindgen(js_name = __superTodoSetGraphNodeSizes)]
     fn save_graph_node_sizes_json(project_id: i64, sizes_json: &str);
 
+    #[wasm_bindgen(js_name = __superTodoGraphEdgeRoutes)]
+    fn graph_edge_routes_json(project_id: i64) -> String;
+
+    #[wasm_bindgen(js_name = __superTodoSetGraphEdgeRoutes)]
+    fn save_graph_edge_routes_json(project_id: i64, routes_json: &str);
+
     #[wasm_bindgen(js_name = __superTodoGraphViewport)]
     fn graph_viewport_json(project_id: i64) -> String;
 
@@ -104,6 +110,72 @@ struct NodeResize {
     pointer: (f64, f64),
     size: (f32, f32),
 }
+/// One dependency line's saved style and custom bend points.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EdgeRoute {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    points: Vec<(f32, f32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EdgeLineShape {
+    Straight,
+    Curved,
+}
+
+impl EdgeLineShape {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Straight => "straight",
+            Self::Curved => "curved",
+        }
+    }
+
+    fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "straight" => Some(Self::Straight),
+            "curved" => Some(Self::Curved),
+            // Legacy polyline routes now render as a straight line through
+            // their saved bend points.
+            "polyline" => Some(Self::Straight),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> (String, String) {
+        match self {
+            Self::Straight => (
+                tr("直线", "Straight").to_string(),
+                tr("直线连接线；双击线段可添加折点", "Straight connector; double-click a segment to add a bend point").to_string(),
+            ),
+            Self::Curved => (
+                tr("曲线", "Curved").to_string(),
+                tr("曲线连接线；双击线段可添加折点", "Curved connector; double-click a segment to add a bend point").to_string(),
+            ),
+        }
+    }
+
+}
+
+fn route_shape(route: &EdgeRoute, default: EdgeLineShape) -> EdgeLineShape {
+    route
+        .mode
+        .as_deref()
+        .and_then(EdgeLineShape::from_str)
+        .unwrap_or(default)
+}
+
+/// Dragging one bend point of the selected connector.
+#[derive(Clone, Debug, PartialEq)]
+struct BendDrag {
+    edge_key: String,
+    index: usize,
+    pointer: (f64, f64),
+    point: (f32, f32),
+}
 
 /// Remembers the last rendered graph positions so dependency changes can keep
 /// every existing node where it was instead of jumping to a new auto layout.
@@ -131,8 +203,9 @@ fn freeze_graph_positions(
 /// Right-click menu opened on a selected dependency edge. It remembers the
 /// edge's two ends so the menu can delete that exact dependency, plus the
 /// viewport point where the menu should open.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct EdgeMenuState {
+    edge_key: String,
     prerequisite_id: i64,
     dependent_id: i64,
     x: f64,
@@ -234,40 +307,296 @@ fn side_toward_point(node: (f32, f32), point: (f32, f32), size: (f32, f32)) -> A
     }
 }
 
-/// Builds a cubic curve leaving `source_side` and entering `target_side`.
-/// Returned `forward` is the outward normal at the source, used to orient the
-/// arrowhead at either end of the reversed arrow.
-fn curved_edge(
-    source: (f32, f32),
-    target: (f32, f32),
-    source_side: AnchorSide,
-    target_side: AnchorSide,
-    start_gap: f32,
-    tip_gap: f32,
-    source_size: (f32, f32),
-    target_size: (f32, f32),
-) -> (String, (f32, f32), (f32, f32), (f32, f32)) {
-    let (sx, sy) = source_side.anchor(source.0, source.1, source_size);
-    let (tx, ty) = target_side.anchor(target.0, target.1, target_size);
-    let (snx, sny) = source_side.normal();
-    let (tnx, tny) = target_side.normal();
-    let start = (sx + snx * start_gap, sy + sny * start_gap);
-    let tip = (tx + tnx * tip_gap, ty + tny * tip_gap);
-    let horizontal = matches!(source_side, AnchorSide::Left | AnchorSide::Right);
-    let span = if horizontal {
-        (tx - sx).abs()
+/// Outward normal of the card border at an arbitrary connection point.
+fn border_normal(center: (f32, f32), size: (f32, f32), point: (f32, f32)) -> (f32, f32) {
+    let dx = point.0 - center.0;
+    let dy = point.1 - center.1;
+    let sx = dx.abs() / (size.0 * 0.5).max(1e-3);
+    let sy = dy.abs() / (size.1 * 0.5).max(1e-3);
+    if sx >= sy {
+        (if dx >= 0.0 { 1.0 } else { -1.0 }, 0.0)
     } else {
-        (ty - sy).abs()
+        (0.0, if dy >= 0.0 { 1.0 } else { -1.0 })
+    }
+}
+
+/// Builds a cubic between two arbitrary border points, leaving and entering
+/// along each card's outward border normal. Returned `forward` is the outward
+/// normal at the source, used to orient the arrowhead in reverse mode.
+fn curved_edge(
+    start: (f32, f32),
+    tip: (f32, f32),
+    source_normal: (f32, f32),
+    target_normal: (f32, f32),
+) -> (String, (f32, f32)) {
+    let horizontal = source_normal.0.abs() >= source_normal.1.abs();
+    let span = if horizontal {
+        (tip.0 - start.0).abs()
+    } else {
+        (tip.1 - start.1).abs()
     };
     let min_control = if horizontal { 36.0 } else { 28.0 };
     let control = (span * 0.5).max(min_control);
-    let c1 = (start.0 + snx * control, start.1 + sny * control);
-    let c2 = (tip.0 + tnx * control, tip.1 + tny * control);
+    let c1 = (
+        start.0 + source_normal.0 * control,
+        start.1 + source_normal.1 * control,
+    );
+    let c2 = (
+        tip.0 + target_normal.0 * control,
+        tip.1 + target_normal.1 * control,
+    );
     let path = format!(
         "M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}",
         start.0, start.1, c1.0, c1.1, c2.0, c2.1, tip.0, tip.1
     );
-    (path, start, tip, (snx, sny))
+    (path, source_normal)
+}
+
+fn unit_vector(dx: f32, dy: f32, fallback: (f32, f32)) -> (f32, f32) {
+    let length = (dx * dx + dy * dy).sqrt();
+    if length > 1e-3 {
+        (dx / length, dy / length)
+    } else {
+        fallback
+    }
+}
+
+fn point_segment_distance_sq(point: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1e-4 {
+        let px = point.0 - a.0;
+        let py = point.1 - a.1;
+        return px * px + py * py;
+    }
+    let t = (((point.0 - a.0) * dx + (point.1 - a.1) * dy) / len_sq).clamp(0.0, 1.0);
+    let px = point.0 - (a.0 + dx * t);
+    let py = point.1 - (a.1 + dy * t);
+    px * px + py * py
+}
+
+fn push_distinct(points: &mut Vec<(f32, f32)>, point: (f32, f32)) {
+    if !point.0.is_finite() || !point.1.is_finite() {
+        return;
+    }
+    if let Some(last) = points.last() {
+        let dx = point.0 - last.0;
+        let dy = point.1 - last.1;
+        if dx * dx + dy * dy < 0.25 {
+            return;
+        }
+    }
+    points.push(point);
+}
+
+fn polyline_chain(
+    start: (f32, f32),
+    tip: (f32, f32),
+    bends: &[(f32, f32)],
+) -> Vec<(f32, f32)> {
+    let mut points = vec![start];
+    for &point in bends {
+        push_distinct(&mut points, point);
+    }
+    let last = *points.last().unwrap_or(&start);
+    let dx = tip.0 - last.0;
+    let dy = tip.1 - last.1;
+    if points.len() == 1 || dx * dx + dy * dy >= 0.25 {
+        points.push(tip);
+    }
+    if points.len() < 2 {
+        points.push(tip);
+    }
+    points
+}
+
+fn edge_from_points(points: &[(f32, f32)]) -> (String, (f32, f32), (f32, f32)) {
+    let mut path = String::new();
+    for (index, point) in points.iter().enumerate() {
+        if index == 0 {
+            path.push_str(&format!("M {:.1} {:.1}", point.0, point.1));
+        } else {
+            path.push_str(&format!(" L {:.1} {:.1}", point.0, point.1));
+        }
+    }
+    let mut start_forward = (1.0, 0.0);
+    if points.len() >= 2 {
+        for pair in points.windows(2) {
+            let dx = pair[1].0 - pair[0].0;
+            let dy = pair[1].1 - pair[0].1;
+            if dx * dx + dy * dy >= 1e-4 {
+                start_forward = unit_vector(dx, dy, (1.0, 0.0));
+                break;
+            }
+        }
+    }
+    let mut end_back = (-1.0, 0.0);
+    if points.len() >= 2 {
+        for pair in points.windows(2).rev() {
+            let dx = pair[0].0 - pair[1].0;
+            let dy = pair[0].1 - pair[1].1;
+            if dx * dx + dy * dy >= 1e-4 {
+                end_back = unit_vector(dx, dy, (-1.0, 0.0));
+                break;
+            }
+        }
+    }
+    (path, start_forward, end_back)
+}
+
+fn polyline_edge(
+    start: (f32, f32),
+    tip: (f32, f32),
+    bends: &[(f32, f32)],
+) -> (String, (f32, f32), (f32, f32)) {
+    let points = polyline_chain(start, tip, bends);
+    edge_from_points(&points)
+}
+
+/// A smooth spline through every custom waypoint. Replacing the endpoint
+/// effects lets waypoints work on any connector style, like draw.io.
+fn curved_spline_edge(
+    start: (f32, f32),
+    tip: (f32, f32),
+    bends: &[(f32, f32)],
+) -> (String, (f32, f32), (f32, f32)) {
+    let points = polyline_chain(start, tip, bends);
+    if points.len() < 3 {
+        return edge_from_points(&points);
+    }
+    let count = points.len();
+    let mut path = format!("M {:.1} {:.1}", points[0].0, points[0].1);
+    let mut first_forward: Option<(f32, f32)> = None;
+    let mut last_back = (-1.0, 0.0);
+    for index in 0..count - 1 {
+        let previous = if index == 0 {
+            points[0]
+        } else {
+            points[index - 1]
+        };
+        let current = points[index];
+        let next = points[index + 1];
+        let following = if index + 2 < count {
+            points[index + 2]
+        } else {
+            points[count - 1]
+        };
+        let control_1 = (
+            current.0 + (next.0 - previous.0) / 6.0,
+            current.1 + (next.1 - previous.1) / 6.0,
+        );
+        let control_2 = (
+            next.0 - (following.0 - current.0) / 6.0,
+            next.1 - (following.1 - current.1) / 6.0,
+        );
+        path.push_str(&format!(
+            " C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}",
+            control_1.0,
+            control_1.1,
+            control_2.0,
+            control_2.1,
+            next.0,
+            next.1
+        ));
+        if first_forward.is_none() {
+            first_forward = Some(unit_vector(
+                control_1.0 - current.0,
+                control_1.1 - current.1,
+                unit_vector(next.0 - current.0, next.1 - current.1, (1.0, 0.0)),
+            ));
+        }
+        last_back = unit_vector(
+            control_2.0 - next.0,
+            control_2.1 - next.1,
+            unit_vector(current.0 - next.0, current.1 - next.1, (-1.0, 0.0)),
+        );
+    }
+    (
+        path,
+        first_forward.unwrap_or((1.0, 0.0)),
+        last_back,
+    )
+}
+
+type EdgeRouteSegment = ((f32, f32), (f32, f32), usize);
+
+fn route_anchors(
+    start: (f32, f32),
+    tip: (f32, f32),
+    bends: &[(f32, f32)],
+) -> Vec<((f32, f32), usize)> {
+    let mut anchors = vec![(start, 0usize)];
+    for (index, &point) in bends.iter().enumerate() {
+        if point.0.is_finite() && point.1.is_finite() {
+            anchors.push((point, index + 1));
+        }
+    }
+    anchors.push((tip, bends.len()));
+    anchors
+}
+
+fn linear_route_segments(
+    start: (f32, f32),
+    tip: (f32, f32),
+    bends: &[(f32, f32)],
+) -> Vec<EdgeRouteSegment> {
+    let anchors = route_anchors(start, tip, bends);
+    let mut segments = Vec::new();
+    let mut previous_point = start;
+    let mut previous_gap = 0usize;
+    for &(point, gap_after) in anchors.iter().skip(1) {
+        if !point.0.is_finite() || !point.1.is_finite() {
+            previous_gap = gap_after;
+            continue;
+        }
+        let dx = point.0 - previous_point.0;
+        let dy = point.1 - previous_point.1;
+        if dx * dx + dy * dy >= 0.25 {
+            segments.push((previous_point, point, previous_gap));
+            previous_point = point;
+        }
+        previous_gap = gap_after;
+    }
+    segments
+}
+
+fn nearest_route_insert_index(
+    segments: &[EdgeRouteSegment],
+    clicked: (f32, f32),
+) -> Option<usize> {
+    if !clicked.0.is_finite() || !clicked.1.is_finite() {
+        return None;
+    }
+    let mut best: Option<(f32, usize)> = None;
+    for &(a, b, gap) in segments {
+        let distance = point_segment_distance_sq(clicked, a, b);
+        if best.is_none_or(|(closest, _)| distance < closest) {
+            best = Some((distance, gap));
+        }
+    }
+    best.map(|(_, gap)| gap)
+}
+
+fn border_point_toward(
+    center: (f32, f32),
+    size: (f32, f32),
+    toward: (f32, f32),
+    gap: f32,
+) -> (f32, f32) {
+    let (ux, uy) = unit_vector(toward.0 - center.0, toward.1 - center.1, (1.0, 0.0));
+    let along_x = if ux.abs() > 1e-3 {
+        (size.0 / 2.0) / ux.abs()
+    } else {
+        f32::INFINITY
+    };
+    let along_y = if uy.abs() > 1e-3 {
+        (size.1 / 2.0) / uy.abs()
+    } else {
+        f32::INFINITY
+    };
+    let reach = along_x.min(along_y) + gap;
+    (center.0 + ux * reach, center.1 + uy * reach)
 }
 
 /// A dependency change produced by dragging a connection on the canvas.
@@ -372,6 +701,83 @@ pub fn store_graph_node_sizes(project_id: i64, sizes: &HashMap<i64, (f32, f32)>)
     persist_graph_state();
 }
 
+fn load_stored_edge_routes(project_id: i64) -> HashMap<String, EdgeRoute> {
+    let raw = graph_edge_routes_json(project_id);
+    let mut routes: HashMap<String, EdgeRoute> =
+        serde_json::from_str(&raw).unwrap_or_default();
+    for route in routes.values_mut() {
+        route.points.retain(|(x, y)| x.is_finite() && y.is_finite());
+        if route
+            .mode
+            .as_deref()
+            .and_then(EdgeLineShape::from_str)
+            .is_none()
+        {
+            route.mode = None;
+        }
+    }
+    routes.retain(|_, route| route.mode.is_some() || !route.points.is_empty());
+    routes
+}
+
+pub fn store_graph_edge_routes(project_id: i64, routes: &HashMap<String, EdgeRoute>) {
+    let json = serde_json::to_string(routes).unwrap_or_else(|_| "{}".to_string());
+    save_graph_edge_routes_json(project_id, &json);
+    persist_graph_state();
+}
+
+fn set_edge_route_shape(
+    mut edge_routes: Signal<HashMap<String, EdgeRoute>>,
+    project_id: i64,
+    edge_key: String,
+    shape: EdgeLineShape,
+) {
+    let mut routes = edge_routes();
+    let route = routes.entry(edge_key).or_default();
+    route.mode = Some(shape.as_str().to_string());
+    edge_routes.set(routes);
+    store_graph_edge_routes(project_id, &edge_routes());
+}
+
+fn clear_edge_route_bends(
+    mut edge_routes: Signal<HashMap<String, EdgeRoute>>,
+    project_id: i64,
+    edge_key: String,
+) {
+    let mut routes = edge_routes();
+    if let Some(route) = routes.get_mut(&edge_key) {
+        route.points.clear();
+    }
+    edge_routes.set(routes);
+    store_graph_edge_routes(project_id, &edge_routes());
+}
+
+/// Bend points belong to a specific arrangement. Re-layout invalidates all
+/// of them, while each line's chosen style is kept.
+fn clear_all_edge_route_bends(
+    mut edge_routes: Signal<HashMap<String, EdgeRoute>>,
+    project_id: i64,
+) {
+    let mut routes = edge_routes();
+    for route in routes.values_mut() {
+        route.points.clear();
+    }
+    edge_routes.set(routes);
+    store_graph_edge_routes(project_id, &edge_routes());
+}
+
+fn remove_edge_route(
+    mut edge_routes: Signal<HashMap<String, EdgeRoute>>,
+    project_id: i64,
+    edge_key: &str,
+) {
+    let mut routes = edge_routes();
+    if routes.remove(edge_key).is_some() {
+        edge_routes.set(routes);
+        store_graph_edge_routes(project_id, &edge_routes());
+    }
+}
+
 /// `[zoom, scrollLeft, scrollTop]` for one project's canvas.
 pub fn load_stored_viewport(project_id: i64) -> (f32, f32, f32) {
     let raw = graph_viewport_json(project_id);
@@ -386,6 +792,21 @@ pub fn store_graph_viewport(project_id: i64, zoom: f32, left: f32, top: f32) {
 
 #[derive(Clone)]
 struct LinkDrag {
+    /// Existing edge when dragging or clicking a line; `None` for a new link
+    /// dragged out of a node's plus handle.
+    edge_key: Option<String>,
+    /// Whether the press started on the line's endpoint grip. Only a drag
+    /// from the grip onto empty canvas may delete the dependency.
+    from_endpoint: bool,
+    /// Current shape and displayed bend handles, captured when the line is
+    /// pressed so a double click can add a bend point without moving.
+    edge_shape: EdgeLineShape,
+    edge_bends: Vec<(f32, f32)>,
+    /// Rendered route segments with the waypoint insertion index each maps to.
+    edge_segments: Vec<EdgeRouteSegment>,
+    /// Canvas position where the press began, used to detect a double click
+    /// and as the inserted bend point.
+    down_canvas: Option<(f32, f32)>,
     /// Node that stays anchored during the drag: the prerequisite in forward
     /// mode, the dependent in reverse mode, or the handle's node for a new link.
     anchor_id: i64,
@@ -547,6 +968,9 @@ struct GraphEdgeView {
     arrow_path: String,
     class: String,
     arrow_class: String,
+    shape: EdgeLineShape,
+    bend_points: Vec<(f32, f32)>,
+    route_segments: Vec<EdgeRouteSegment>,
     related: bool,
     done: bool,
     risk: bool,
@@ -1643,6 +2067,8 @@ fn GraphCanvasView(
     };
     let mut drag_state = use_signal(|| None::<NodeDrag>);
     let mut resize_state = use_signal(|| None::<NodeResize>);
+    let mut bend_drag = use_signal(|| None::<BendDrag>);
+    let mut edge_routes = use_signal(|| load_stored_edge_routes(project_id));
     let mut drag_before_positions = use_signal(|| None::<HashMap<i64, (f32, f32)>>);
     let mut drag_pointer = use_signal(|| (0.0f64, 0.0f64));
     // Furthest canvas edges reached by drags in this view, in canvas units:
@@ -1660,8 +2086,15 @@ fn GraphCanvasView(
     let mut scroll_home = use_signal(|| false);
     let mut drag_moved = use_signal(|| false);
     let mut link_drag = use_signal(|| None::<LinkDrag>);
+    // Set by the endpoint grip's pointer-down before the parent line group
+    // handles the same event, so a drag can tell the two origins apart.
+    let mut endpoint_drag_pending = use_signal(|| false);
     let mut tap_target = use_signal(|| None::<i64>);
     let mut tap_at = use_signal(|| 0.0_f64);
+    // Last plain click on a dependency line, used to detect a double click
+    // that materializes a bend point without moving the line.
+    let mut edge_tap_target = use_signal(|| None::<(String, (f32, f32))>);
+    let mut edge_tap_at = use_signal(|| 0.0_f64);
     let mut exporting = use_signal(|| false);
     // Zen mode makes the graph the only thing on screen, with the window in
     // fullscreen. The class on <html> lets CSS hide the surrounding chrome.
@@ -1706,6 +2139,7 @@ fn GraphCanvasView(
         focused.set(None);
         drag_state.set(None);
         resize_state.set(None);
+        bend_drag.set(None);
         drag_before_positions.set(None);
         drag_moved.set(false);
         link_drag.set(None);
@@ -1713,6 +2147,7 @@ fn GraphCanvasView(
         drag_bounds.set((0.0, 0.0, 0.0, 0.0));
         manual_positions.set(load_stored_positions(project_id));
         node_sizes.set(load_stored_node_sizes(project_id));
+        edge_routes.set(load_stored_edge_routes(project_id));
     });
 
     // Restore the saved pan offset once the canvas has mounted and its size is
@@ -1774,6 +2209,7 @@ fn GraphCanvasView(
         applied_history_version.set(version);
         manual_positions.set(load_stored_positions(project_id));
         node_sizes.set(load_stored_node_sizes(project_id));
+        edge_routes.set(load_stored_edge_routes(project_id));
         if let Some(next) = GraphMode::from_str(&graph_layout_mode()) {
             if graph_mode() != next {
                 graph_mode.set(next);
@@ -1785,6 +2221,7 @@ fn GraphCanvasView(
         }
         drag_state.set(None);
         resize_state.set(None);
+        bend_drag.set(None);
         drag_before_positions.set(None);
         drag_bounds.set((0.0, 0.0, 0.0, 0.0));
         edge_menu.set(None);
@@ -1818,6 +2255,7 @@ fn GraphCanvasView(
         }
         manual_positions.set(load_stored_positions(project_id));
         node_sizes.set(load_stored_node_sizes(project_id));
+        edge_routes.set(load_stored_edge_routes(project_id));
         selected.set(None);
         selected_edge.set(None);
         edge_menu.set(None);
@@ -1826,6 +2264,7 @@ fn GraphCanvasView(
         focused.set(None);
         drag_state.set(None);
         resize_state.set(None);
+        bend_drag.set(None);
         drag_before_positions.set(None);
         drag_moved.set(false);
         link_drag.set(None);
@@ -2464,6 +2903,7 @@ fn GraphCanvasView(
         });
     }
 
+    let routes_snapshot = edge_routes();
     let mut edges: Vec<GraphEdgeView> = Vec::new();
     for edge in &edge_links {
         let (Some(&(source_x, source_y)), Some(&(target_x, target_y))) = (
@@ -2472,83 +2912,244 @@ fn GraphCanvasView(
         ) else {
             continue;
         };
-        // The curve always runs prerequisite -> dependent; the arrowhead may
+        // The line always runs prerequisite -> dependent; the arrowhead may
         // sit at either end depending on the persisted direction setting.
-        // `forward` is the curve's tangent at the node border, NOT the plain
-        // start->tip direction: with curved layouts the two differ, and using
-        // the latter would draw skewed arrowheads.
         let reverse = arrow_direction == GraphArrowDirection::Reverse;
         // Leave the small 3px gap at whichever end carries the arrowhead so
-        // both directions look identical (and the curve ends at the arrow).
+        // both directions look identical (and the line ends at the arrow).
         let (start_gap, tip_gap): (f32, f32) = if reverse { (3.0, 0.0) } else { (0.0, 3.0) };
         let source_size = size_of(edge.depends_on_id);
         let target_size = size_of(edge.todo_id);
-        let (path, start, tip, forward) = match mode {
-            GraphMode::Star => {
-                // Straight edge between node borders, arrow at one end.
-                let sx = source_x + source_size.0 / 2.0;
-                let sy = source_y + source_size.1 / 2.0;
-                let tx = target_x + target_size.0 / 2.0;
-                let ty = target_y + target_size.1 / 2.0;
-                let dx = tx - sx;
-                let dy = ty - sy;
-                let len = (dx * dx + dy * dy).sqrt().max(1.0);
-                let (ux, uy) = (dx / len, dy / len);
-                let reach = |size: (f32, f32), distance: f32| {
-                    let along_x = if ux.abs() > 1e-3 {
-                        (size.0 / 2.0) / ux.abs()
+        let default_shape = if mode == GraphMode::Star {
+            EdgeLineShape::Straight
+        } else {
+            EdgeLineShape::Curved
+        };
+        let stored_route = routes_snapshot.get(&edge.key);
+        let shape = stored_route
+            .map(|route| route_shape(route, default_shape))
+            .unwrap_or(default_shape);
+        let stored_points = stored_route
+            .map(|route| route.points.clone())
+            .unwrap_or_default();
+        let (
+            path,
+            start,
+            tip,
+            start_forward,
+            end_back,
+            bend_points,
+            route_segments,
+        ) = match shape {
+            EdgeLineShape::Straight => {
+                if mode == GraphMode::Star {
+                    if stored_points.is_empty() {
+                        // Straight star edge between node borders, arrow at one end.
+                        let sx = source_x + source_size.0 / 2.0;
+                        let sy = source_y + source_size.1 / 2.0;
+                        let tx = target_x + target_size.0 / 2.0;
+                        let ty = target_y + target_size.1 / 2.0;
+                        let dx = tx - sx;
+                        let dy = ty - sy;
+                        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                        let (ux, uy) = (dx / len, dy / len);
+                        let reach = |size: (f32, f32), distance: f32| {
+                            let along_x = if ux.abs() > 1e-3 {
+                                (size.0 / 2.0) / ux.abs()
+                            } else {
+                                f32::INFINITY
+                            };
+                            let along_y = if uy.abs() > 1e-3 {
+                                (size.1 / 2.0) / uy.abs()
+                            } else {
+                                f32::INFINITY
+                            };
+                            along_x.min(along_y) + distance
+                        };
+                        let start = (
+                            sx + ux * reach(source_size, start_gap.max(3.0)),
+                            sy + uy * reach(source_size, start_gap.max(3.0)),
+                        );
+                        let tip = (
+                            tx - ux * reach(target_size, tip_gap.max(3.0)),
+                            ty - uy * reach(target_size, tip_gap.max(3.0)),
+                        );
+                        let path = format!(
+                            "M {:.1} {:.1} L {:.1} {:.1}",
+                            start.0, start.1, tip.0, tip.1
+                        );
+                        let forward =
+                            unit_vector(tip.0 - start.0, tip.1 - start.1, (ux, uy));
+                        (
+                            path,
+                            start,
+                            tip,
+                            forward,
+                            (-forward.0, -forward.1),
+                            Vec::new(),
+                            vec![(start, tip, 0)],
+                        )
                     } else {
-                        f32::INFINITY
-                    };
-                    let along_y = if uy.abs() > 1e-3 {
-                        (size.1 / 2.0) / uy.abs()
+                        let source_center = (
+                            source_x + source_size.0 / 2.0,
+                            source_y + source_size.1 / 2.0,
+                        );
+                        let target_center = (
+                            target_x + target_size.0 / 2.0,
+                            target_y + target_size.1 / 2.0,
+                        );
+                        let first = stored_points[0];
+                        let last = *stored_points.last().unwrap_or(&first);
+                        let start = border_point_toward(
+                            source_center,
+                            source_size,
+                            first,
+                            start_gap.max(3.0),
+                        );
+                        let tip = border_point_toward(
+                            target_center,
+                            target_size,
+                            last,
+                            tip_gap.max(3.0),
+                        );
+                        let (path, forward, back) =
+                            polyline_edge(start, tip, &stored_points);
+                        let segments =
+                            linear_route_segments(start, tip, &stored_points);
+                        (
+                            path,
+                            start,
+                            tip,
+                            forward,
+                            back,
+                            stored_points,
+                            segments,
+                        )
+                    }
+                } else {
+                    if stored_points.is_empty() {
+                        let source_center = (
+                            source_x + source_size.0 / 2.0,
+                            source_y + source_size.1 / 2.0,
+                        );
+                        let target_center = (
+                            target_x + target_size.0 / 2.0,
+                            target_y + target_size.1 / 2.0,
+                        );
+                        let start = border_point_toward(
+                            source_center,
+                            source_size,
+                            target_center,
+                            start_gap.max(3.0),
+                        );
+                        let tip = border_point_toward(
+                            target_center,
+                            target_size,
+                            source_center,
+                            tip_gap.max(3.0),
+                        );
+                        let path = format!(
+                            "M {:.1} {:.1} L {:.1} {:.1}",
+                            start.0, start.1, tip.0, tip.1
+                        );
+                        let forward =
+                            unit_vector(tip.0 - start.0, tip.1 - start.1, (1.0, 0.0));
+                        (path, start, tip, forward, (-forward.0, -forward.1), Vec::new(), vec![(start, tip, 0)])
                     } else {
-                        f32::INFINITY
-                    };
-                    along_x.min(along_y) + distance
-                };
-                let start = (
-                    sx + ux * reach(source_size, start_gap.max(3.0)),
-                    sy + uy * reach(source_size, start_gap.max(3.0)),
-                );
-                let tip = (
-                    tx - ux * reach(target_size, tip_gap.max(3.0)),
-                    ty - uy * reach(target_size, tip_gap.max(3.0)),
-                );
-                let path = format!(
-                    "M {:.1} {:.1} L {:.1} {:.1}",
-                    start.0, start.1, tip.0, tip.1
-                );
-                (path, start, tip, (ux, uy))
+                        let source_center = (
+                            source_x + source_size.0 / 2.0,
+                            source_y + source_size.1 / 2.0,
+                        );
+                        let target_center = (
+                            target_x + target_size.0 / 2.0,
+                            target_y + target_size.1 / 2.0,
+                        );
+                        let first = stored_points[0];
+                        let last = *stored_points.last().unwrap_or(&first);
+                        let start = border_point_toward(
+                            source_center,
+                            source_size,
+                            first,
+                            start_gap.max(3.0),
+                        );
+                        let tip = border_point_toward(
+                            target_center,
+                            target_size,
+                            last,
+                            tip_gap.max(3.0),
+                        );
+                        let (path, forward, back) =
+                            polyline_edge(start, tip, &stored_points);
+                        let segments =
+                            linear_route_segments(start, tip, &stored_points);
+                        (path, start, tip, forward, back, stored_points, segments)
+                    }
+                }
             }
-            GraphMode::Horizontal | GraphMode::Vertical | GraphMode::Tree => {
-                let (source_side, target_side) = dynamic_edge_sides(
-                    (source_x, source_y),
-                    (target_x, target_y),
-                    mode,
-                    source_size,
-                    target_size,
-                );
-                curved_edge(
-                    (source_x, source_y),
-                    (target_x, target_y),
-                    source_side,
-                    target_side,
-                    start_gap,
-                    tip_gap,
-                    source_size,
-                    target_size,
-                )
+            EdgeLineShape::Curved => {
+                if stored_points.is_empty() {
+                    let source_center = (
+                        source_x + source_size.0 / 2.0,
+                        source_y + source_size.1 / 2.0,
+                    );
+                    let target_center = (
+                        target_x + target_size.0 / 2.0,
+                        target_y + target_size.1 / 2.0,
+                    );
+                    let start = border_point_toward(
+                        source_center,
+                        source_size,
+                        target_center,
+                        start_gap.max(3.0),
+                    );
+                    let tip = border_point_toward(
+                        target_center,
+                        target_size,
+                        source_center,
+                        tip_gap.max(3.0),
+                    );
+                    let source_normal = border_normal(source_center, source_size, start);
+                    let target_normal = border_normal(target_center, target_size, tip);
+                    let (path, forward) = curved_edge(start, tip, source_normal, target_normal);
+                    (path, start, tip, forward, target_normal, Vec::new(), vec![(start, tip, 0)])
+                } else {
+                    let source_center = (
+                        source_x + source_size.0 / 2.0,
+                        source_y + source_size.1 / 2.0,
+                    );
+                    let target_center = (
+                        target_x + target_size.0 / 2.0,
+                        target_y + target_size.1 / 2.0,
+                    );
+                    let first = stored_points[0];
+                    let last = *stored_points.last().unwrap_or(&first);
+                    let start = border_point_toward(
+                        source_center,
+                        source_size,
+                        first,
+                        start_gap.max(3.0),
+                    );
+                    let tip = border_point_toward(
+                        target_center,
+                        target_size,
+                        last,
+                        tip_gap.max(3.0),
+                    );
+                    let (path, forward, back) =
+                        curved_spline_edge(start, tip, &stored_points);
+                    let segments =
+                        linear_route_segments(start, tip, &stored_points);
+                    (path, start, tip, forward, back, stored_points, segments)
+                }
             }
         };
 
         let (arrow_tip, arrow_back) = if reverse {
             // `a <- b` means a is b's prerequisite: the arrow points back at
-            // the prerequisite. `start` already sits 3px off its border, and
-            // the curve begins there, mirroring the forward arrowhead exactly.
-            (start, forward)
+            // the prerequisite. `start` already sits 3px off its border.
+            (start, start_forward)
         } else {
-            (tip, (-forward.0, -forward.1))
+            (tip, end_back)
         };
         let arrow_path = arrowhead(arrow_tip, arrow_back);
 
@@ -2593,6 +3194,9 @@ fn GraphCanvasView(
             arrow_class: format!(
                 "graph-arrow {base_class} {relation_class}{critical_class}{project_class}{risk_class}{selected_class}"
             ),
+            shape,
+            bend_points,
+            route_segments,
             related: edge_is_related,
             done: edge.done,
             risk: edge.risk,
@@ -2608,6 +3212,12 @@ fn GraphCanvasView(
     }
     let focus_edges: Vec<GraphEdgeView> =
         edges.iter().filter(|edge| edge.related).cloned().collect();
+    let selected_bend_edge = selected_edge_key.as_deref().and_then(|key| {
+        edges
+            .iter()
+            .find(|edge| edge.key == key)
+            .cloned()
+    });
 
     // Dependencies represented by the selected edge. A cross-project edge
     // aggregates every prerequisite the waiting task has in that project.
@@ -2635,6 +3245,9 @@ fn GraphCanvasView(
     let selected_edge_removals = Rc::new(selected_edge_removals);
     let mut delete_edge_now =
         move |live: &Rc<RefCell<HashMap<i64, (f32, f32)>>>, removed: Vec<(i64, i64)>| {
+            if let Some(key) = selected_edge() {
+                remove_edge_route(edge_routes, project_id, &key);
+            }
             selected_edge.set(None);
             edge_menu.set(None);
             freeze_graph_positions(manual_positions, live, project_id);
@@ -2786,6 +3399,9 @@ fn GraphCanvasView(
                 ((point.1 - rect.top() + element.scroll_top() as f64) / zoom_value as f64) as f32
                     + origin_y,
             );
+            if drag.down_canvas.is_none() {
+                drag.down_canvas = Some(canvas);
+            }
             let mut target_rect: Option<(i64, (f32, f32))> = None;
             for node in hit_nodes.iter().rev() {
                 let size = size_of(node.id);
@@ -3311,6 +3927,7 @@ fn GraphCanvasView(
         drag_before_positions.set(None);
         drag_bounds.set((0.0, 0.0, 0.0, 0.0));
         store_graph_positions(project_id, &HashMap::new());
+        clear_all_edge_route_bends(edge_routes, project_id);
         match next {
             GraphMode::Horizontal | GraphMode::Star => center_canvas.set(true),
             GraphMode::Vertical | GraphMode::Tree => scroll_home.set(true),
@@ -3416,6 +4033,7 @@ fn GraphCanvasView(
                             drag_before_positions.set(None);
                             drag_bounds.set((0.0, 0.0, 0.0, 0.0));
                             store_graph_positions(project_id, &HashMap::new());
+                            clear_all_edge_route_bends(edge_routes, project_id);
                             center_canvas.set(true);
                             if !before_positions.is_empty() {
                                 on_history.call(GraphHistoryChange {
@@ -3656,6 +4274,22 @@ fn GraphCanvasView(
                     }
                 },
                 onpointermove: move |event| {
+                    if let Some(drag) = bend_drag() {
+                        let point = event.client_coordinates();
+                        let scale = zoom() as f64;
+                        let next = (
+                            drag.point.0 + ((point.x - drag.pointer.0) / scale) as f32,
+                            drag.point.1 + ((point.y - drag.pointer.1) / scale) as f32,
+                        );
+                        let mut routes = edge_routes();
+                        if let Some(route) = routes.get_mut(&drag.edge_key) {
+                            if drag.index < route.points.len() {
+                                route.points[drag.index] = next;
+                            }
+                        }
+                        edge_routes.set(routes);
+                        return;
+                    }
                     if link_drag().is_some() {
                         let point = event.client_coordinates();
                         update_link_drag.borrow_mut()((point.x, point.y));
@@ -3702,6 +4336,11 @@ fn GraphCanvasView(
                     }
                 },
                 onpointerup: move |event| {
+                    if bend_drag().is_some() {
+                        bend_drag.set(None);
+                        store_graph_edge_routes(project_id, &edge_routes());
+                        return;
+                    }
                     if resize_state().is_some() {
                         resize_state.set(None);
                         store_graph_node_sizes(project_id, &node_sizes());
@@ -3711,9 +4350,57 @@ fn GraphCanvasView(
                         let was_drag = drag.moved;
                         link_drag.set(None);
                         if !was_drag {
-                            focused.set(None);
+                            if let (Some(edge_key), Some(clicked)) =
+                                (drag.edge_key.clone(), drag.down_canvas)
+                            {
+                                let now = js_sys::Date::now();
+                                let second_tap = edge_tap_target()
+                                    .as_ref()
+                                    .is_some_and(|(key, point)| {
+                                        key == &edge_key
+                                            && now - edge_tap_at() < 450.0
+                                            && {
+                                                let dx = point.0 - clicked.0;
+                                                let dy = point.1 - clicked.1;
+                                                dx * dx + dy * dy < 144.0
+                                            }
+                                    });
+                                if second_tap {
+                                    let mut points = drag.edge_bends.clone();
+                                    let insert_at = nearest_route_insert_index(
+                                        &drag.edge_segments,
+                                        clicked,
+                                    )
+                                    .unwrap_or(points.len())
+                                    .min(points.len());
+                                    points.insert(insert_at, clicked);
+                                    let mut routes = edge_routes();
+                                    routes.insert(
+                                        edge_key.clone(),
+                                        EdgeRoute {
+                                            mode: Some(
+                                                drag.edge_shape.as_str().to_string()
+                                            ),
+                                            points,
+                                        },
+                                    );
+                                    edge_routes.set(routes);
+                                    store_graph_edge_routes(project_id, &edge_routes());
+                                    edge_tap_target.set(None);
+                                    edge_tap_at.set(0.0);
+                                } else {
+                                    edge_tap_target
+                                        .set(Some((edge_key.clone(), clicked)));
+                                    edge_tap_at.set(now);
+                                }
+                                selected_edge.set(Some(edge_key));
+                            } else {
+                                edge_tap_target.set(None);
+                                focused.set(None);
+                            }
                             return;
                         }
+                        edge_tap_target.set(None);
                         selected_edge.set(None);
                         let reverse = arrow_direction == GraphArrowDirection::Reverse;
                         let removed: Vec<(i64, i64)> = drag.previous_removals.clone();
@@ -3741,6 +4428,9 @@ fn GraphCanvasView(
                                 })
                                 .collect();
                             if !new_edges.is_empty() {
+                                if let Some(key) = drag.edge_key.as_deref() {
+                                    remove_edge_route(edge_routes, project_id, key);
+                                }
                                 freeze_graph_positions(
                                     manual_positions,
                                     &live_positions_for_pointerup,
@@ -3751,10 +4441,13 @@ fn GraphCanvasView(
                                     added: new_edges,
                                 });
                             }
-                        } else if drag.moved && !drag.over_node {
-                            // Dropped on empty canvas: remove the dependency
-                            // this arrow stood for.
+                        } else if drag.moved && !drag.over_node && drag.from_endpoint {
+                            // Dragged from the endpoint grip onto empty canvas:
+                            // remove the dependency this arrow stood for.
                             if !removed.is_empty() {
+                                if let Some(key) = drag.edge_key.as_deref() {
+                                    remove_edge_route(edge_routes, project_id, key);
+                                }
                                 freeze_graph_positions(
                                     manual_positions,
                                     &live_positions_for_pointerup,
@@ -3801,6 +4494,11 @@ fn GraphCanvasView(
                     }
                 },
                 onpointercancel: move |_| {
+                    if bend_drag().is_some() {
+                        bend_drag.set(None);
+                        store_graph_edge_routes(project_id, &edge_routes());
+                        return;
+                    }
                     if resize_state().is_some() {
                         resize_state.set(None);
                         store_graph_node_sizes(project_id, &node_sizes());
@@ -3833,6 +4531,11 @@ fn GraphCanvasView(
                     drag_origin.set(None);
                 },
                 onpointerleave: move |_| {
+                    if bend_drag().is_some() {
+                        bend_drag.set(None);
+                        store_graph_edge_routes(project_id, &edge_routes());
+                        return;
+                    }
                     if link_drag().is_some() {
                         link_drag.set(None);
                         return;
@@ -3957,14 +4660,20 @@ fn GraphCanvasView(
                                 let tip = edge.tip;
                                 let path = edge.path.clone();
                                 let edge_key = edge.key.clone();
+                                let start_edge_key = edge_key.clone();
                                 let select_key = edge_key.clone();
                                 let menu_key = edge_key.clone();
+                                let edge_shape = edge.shape;
+                                let edge_bends = edge.bend_points.clone();
+                                let edge_segments = edge.route_segments.clone();
                                 let menu_prerequisite_id = edge.prerequisite_id;
                                 let menu_dependent_id = edge.dependent_id;
                                 let selected_hit =
                                     selected_edge_key.as_deref() == Some(edge.key.as_str());
                                 let move_update = update_link_drag.clone();
                                 let mut start_link = move |event: Event<dioxus::html::events::PointerData>| {
+                                    let from_endpoint = endpoint_drag_pending();
+                                    endpoint_drag_pending.set(false);
                                     event.stop_propagation();
                                     if event.trigger_button() != Some(MouseButton::Primary) {
                                         return;
@@ -3976,6 +4685,12 @@ fn GraphCanvasView(
                                     selected_edge.set(Some(select_key.clone()));
                                     let point = event.client_coordinates();
                                     link_drag.set(Some(LinkDrag {
+                                        edge_key: Some(start_edge_key.clone()),
+                                        from_endpoint,
+                                        edge_shape,
+                                        edge_bends: edge_bends.clone(),
+                                        edge_segments: edge_segments.clone(),
+                                        down_canvas: None,
                                         anchor_id,
                                         previous_partner_id,
                                         previous_removals: previous_removals.clone(),
@@ -4006,6 +4721,7 @@ fn GraphCanvasView(
                                             selected_edge.set(Some(menu_key.clone()));
                                             let point = event.client_coordinates();
                                             edge_menu.set(Some(EdgeMenuState {
+                                                edge_key: menu_key.clone(),
                                                 prerequisite_id: menu_prerequisite_id,
                                                 dependent_id: menu_dependent_id,
                                                 x: point.x,
@@ -4018,6 +4734,7 @@ fn GraphCanvasView(
                                             cx: "{tip.0}",
                                             cy: "{tip.1}",
                                             r: "5",
+                                            onpointerdown: move |_| endpoint_drag_pending.set(true),
                                         }
                                     }
                                 }
@@ -4025,7 +4742,115 @@ fn GraphCanvasView(
                         }
                     }
 
-                    if let Some(drag) = link_drag().filter(|drag| drag.moved) {
+                    if let Some(bend_edge) = selected_bend_edge.clone() {
+                        svg {
+                            class: "graph-edges graph-edge-bends",
+                            width: "{canvas_w}",
+                            height: "{canvas_h}",
+                            view_box: "0 0 {canvas_w} {canvas_h}",
+                            for (bend_index, bend_point) in bend_edge.bend_points.iter().copied().enumerate() {
+                                {
+                                    let handle_key = bend_edge.key.clone();
+                                    let drag_key = bend_edge.key.clone();
+                                    let double_key = bend_edge.key.clone();
+                                    let menu_key = bend_edge.key.clone();
+                                    let double_bends = bend_edge.bend_points.clone();
+                                    let materialized = bend_edge.bend_points.clone();
+                                    let edge_prerequisite_id = bend_edge.prerequisite_id;
+                                    let edge_dependent_id = bend_edge.dependent_id;
+                                    rsx! {
+                                        g {
+                                            key: "bend-{handle_key}-{bend_index}",
+                                            class: "graph-edge-bend",
+                                            onpointerdown: move |event| {
+                                                event.stop_propagation();
+                                                if event.trigger_button() != Some(MouseButton::Primary) {
+                                                    return;
+                                                }
+                                                event.prevent_default();
+                                                blur_canvas_input();
+                                                selected.set(None);
+                                                focused.set(None);
+                                                selected_edge.set(Some(drag_key.clone()));
+                                                edge_menu.set(None);
+                                                canvas_menu.set(None);
+                                                task_menu.set(None);
+                                                let mut routes = edge_routes();
+                                                let route = routes.entry(drag_key.clone()).or_default();
+                                                if route.points.is_empty() {
+                                                    route.points = materialized.clone();
+                                                }
+                                                let start_point = route
+                                                    .points
+                                                    .get(bend_index)
+                                                    .copied()
+                                                    .unwrap_or(bend_point);
+                                                edge_routes.set(routes);
+                                                let point = event.client_coordinates();
+                                                bend_drag.set(Some(BendDrag {
+                                                    edge_key: drag_key.clone(),
+                                                    index: bend_index,
+                                                    pointer: (point.x, point.y),
+                                                    point: start_point,
+                                                }));
+                                            },
+                                            ondoubleclick: move |event| {
+                                                event.stop_propagation();
+                                                event.prevent_default();
+                                                let mut routes = edge_routes();
+                                                if let Some(route) = routes.get_mut(&double_key) {
+                                                    if route.points.is_empty() {
+                                                        route.points = double_bends.clone();
+                                                    }
+                                                    if bend_index < route.points.len() {
+                                                        route.points.remove(bend_index);
+                                                    }
+                                                }
+                                                edge_routes.set(routes);
+                                                store_graph_edge_routes(project_id, &edge_routes());
+                                            },
+                                            oncontextmenu: move |event| {
+                                                event.stop_propagation();
+                                                event.prevent_default();
+                                                blur_canvas_input();
+                                                canvas_menu.set(None);
+                                                task_menu.set(None);
+                                                selected.set(None);
+                                                focused.set(None);
+                                                selected_edge.set(Some(menu_key.clone()));
+                                                let point = event.client_coordinates();
+                                                edge_menu.set(Some(EdgeMenuState {
+                                                    edge_key: menu_key.clone(),
+                                                    prerequisite_id: edge_prerequisite_id,
+                                                    dependent_id: edge_dependent_id,
+                                                    x: point.x,
+                                                    y: point.y,
+                                                }));
+                                            },
+                                            circle {
+                                                class: "graph-edge-bend-hit",
+                                                cx: "{bend_point.0}",
+                                                cy: "{bend_point.1}",
+                                                r: "13",
+                                            }
+                                            circle {
+                                                class: "graph-edge-bend-dot",
+                                                cx: "{bend_point.0}",
+                                                cy: "{bend_point.1}",
+                                                r: "5",
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Only endpoint drags show the floating preview line:
+                    // an existing line's grip or a new link from a node handle.
+                    if let Some(drag) = link_drag().filter(|drag| {
+                        drag.moved && (drag.from_endpoint || drag.edge_key.is_none())
+                    }) {
                         {
                             let (sx, sy) = drag.origin;
                             let (tx, ty) = drag.canvas;
@@ -4381,6 +5206,16 @@ fn GraphCanvasView(
                                             selected_edge.set(None);
                                             let point = event.client_coordinates();
                                             link_drag.set(Some(LinkDrag {
+                                                edge_key: None,
+                                                from_endpoint: false,
+                                                edge_shape: if mode == GraphMode::Star {
+                                                    EdgeLineShape::Straight
+                                                } else {
+                                                    EdgeLineShape::Curved
+                                                },
+                                                edge_bends: Vec::new(),
+                                                edge_segments: Vec::new(),
+                                                down_canvas: None,
                                                 anchor_id: node_id,
                                                 previous_partner_id: None,
                                                 previous_removals: Vec::new(),
@@ -4588,12 +5423,29 @@ fn GraphCanvasView(
                 }
             }
             if let Some(menu) = edge_menu().filter(|menu| {
-                edges.iter().any(|edge| {
-                    edge.prerequisite_id == menu.prerequisite_id
-                        && edge.dependent_id == menu.dependent_id
-                })
+                edges.iter().any(|edge| edge.key == menu.edge_key)
             }) {
                 {
+                    let menu_edge = edges.iter().find(|edge| edge.key == menu.edge_key);
+                    let current_shape = menu_edge.map(|edge| edge.shape);
+                    let has_custom_bends = edge_routes()
+                        .get(&menu.edge_key)
+                        .is_some_and(|route| !route.points.is_empty());
+                    let straight_key = menu.edge_key.clone();
+                    let curved_key = menu.edge_key.clone();
+                    let clear_key = menu.edge_key.clone();
+                    let (straight_label, straight_title) = EdgeLineShape::Straight.label();
+                    let (curved_label, curved_title) = EdgeLineShape::Curved.label();
+                    let straight_active = if current_shape == Some(EdgeLineShape::Straight) {
+                        " active"
+                    } else {
+                        ""
+                    };
+                    let curved_active = if current_shape == Some(EdgeLineShape::Curved) {
+                        " active"
+                    } else {
+                        ""
+                    };
                     rsx! {
                 div {
                     class: "graph-edge-menu-layer",
@@ -4604,20 +5456,74 @@ fn GraphCanvasView(
                         edge_menu.set(None);
                     },
                     div {
-                        class: "graph-edge-menu",
+                        class: "graph-edge-menu graph-context-menu",
                         role: "menu",
                         aria_label: tr("依赖操作", "Dependency actions"),
                         style: format!(
-                            "left: min({:.1}px, calc(100vw - 188px)); top: min({:.1}px, calc(100vh - 54px));",
+                            "left: min({:.1}px, calc(100vw - 204px)); top: min({:.1}px, calc(100vh - 236px));",
                             menu.x, menu.y
                         ),
                         onpointerdown: move |event| event.stop_propagation(),
                         button {
-                            id: "graph-edge-menu-delete",
-                            class: "graph-edge-menu-item",
+                            id: "graph-edge-menu-straight",
+                            class: "graph-edge-menu-item graph-context-menu-item{straight_active}",
                             r#type: "button",
                             role: "menuitem",
-                            onmounted: move |_| crate::focus_selector("#graph-edge-menu-delete"),
+                            title: "{straight_title}",
+                            onmounted: move |_| crate::focus_selector("#graph-edge-menu-straight"),
+                            onclick: move |_| {
+                                set_edge_route_shape(
+                                    edge_routes,
+                                    project_id,
+                                    straight_key.clone(),
+                                    EdgeLineShape::Straight,
+                                );
+                                edge_menu.set(None);
+                            },
+                            Icon { name: "edge-straight", size: 14 }
+                            span { "{straight_label}" }
+                        }
+                        button {
+                            id: "graph-edge-menu-curved",
+                            class: "graph-edge-menu-item graph-context-menu-item{curved_active}",
+                            r#type: "button",
+                            role: "menuitem",
+                            title: "{curved_title}",
+                            onclick: move |_| {
+                                set_edge_route_shape(
+                                    edge_routes,
+                                    project_id,
+                                    curved_key.clone(),
+                                    EdgeLineShape::Curved,
+                                );
+                                edge_menu.set(None);
+                            },
+                            Icon { name: "edge-curved", size: 14 }
+                            span { "{curved_label}" }
+                        }
+                        if has_custom_bends {
+                            button {
+                                id: "graph-edge-menu-clear-bends",
+                                class: "graph-edge-menu-item graph-context-menu-item",
+                                r#type: "button",
+                                role: "menuitem",
+                                onclick: move |_| {
+                                    clear_edge_route_bends(
+                                        edge_routes,
+                                        project_id,
+                                        clear_key.clone(),
+                                    );
+                                    edge_menu.set(None);
+                                },
+                                Icon { name: "minus", size: 14 }
+                                span { {tr("清除折点", "Clear bend points")} }
+                            }
+                        }
+                        button {
+                            id: "graph-edge-menu-delete",
+                            class: "graph-edge-menu-item graph-context-menu-item danger",
+                            r#type: "button",
+                            role: "menuitem",
                             onclick: move |_| {
                                 if let Some(removed) = menu_edge_removals.as_ref().clone() {
                                     delete_edge_now(&live_positions_for_delete_menu, removed);

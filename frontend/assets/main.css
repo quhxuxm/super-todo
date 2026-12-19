@@ -4369,8 +4369,30 @@ button:focus-visible {
     box-shadow: 0 0 0 4px rgba(232, 102, 61, 0.18), 0 12px 24px rgba(232, 102, 61, 0.14);
 }
 
+.graph-edge-bends {
+    z-index: 6;
+    pointer-events: none;
+}
+
+.graph-edge-bend {
+    pointer-events: all;
+    cursor: move;
+}
+
+.graph-edge-bend-hit {
+    fill: transparent;
+    pointer-events: all;
+}
+
+.graph-edge-bend-dot {
+    fill: var(--coral);
+    stroke: #fffdf9;
+    stroke-width: 1.8;
+    pointer-events: all;
+}
+
 .graph-edges-preview {
-    z-index: 5;
+    z-index: 7;
 }
 
 .graph-edge-preview {
@@ -4535,6 +4557,20 @@ button:focus-visible {
 .graph-edge-menu-item:focus-visible {
     outline: 1px solid var(--coral);
     outline-offset: -1px;
+}
+
+.graph-edge-menu-item.active {
+    background: var(--t-accent-soft, #f4e9e1);
+    color: var(--t-accent, #c65f38);
+}
+
+.graph-edge-menu-item.danger {
+    color: var(--t-danger, #b03a26);
+}
+
+.graph-edge-menu-item.danger:hover,
+.graph-edge-menu-item.danger:focus-visible {
+    background: var(--t-danger-soft, #fbeae4);
 }
 
 .graph-context-menu-item {
@@ -8690,6 +8726,7 @@ button:focus-visible {
 }
 
 :root[data-theme]:not([data-theme="paper"]) .graph-edge-grip,
+:root[data-theme]:not([data-theme="paper"]) .graph-edge-bend-dot,
 :root[data-theme]:not([data-theme="paper"]) .graph-link-cursor {
     stroke: var(--t-surface);
 }

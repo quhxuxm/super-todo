@@ -119,7 +119,7 @@
   // mirrors it to SQLite so it can be restored on another machine.
   let graphStateCache = null;
   function emptyGraphState() {
-    return { positions: {}, sizes: {}, viewports: {}, layoutMode: "horizontal" };
+    return { positions: {}, sizes: {}, viewports: {}, edgeRoutes: {}, layoutMode: "horizontal" };
   }
   function normalizeGraphState(value) {
     const state = emptyGraphState();
@@ -127,6 +127,7 @@
     if (value.positions && typeof value.positions === "object") state.positions = value.positions;
     if (value.sizes && typeof value.sizes === "object") state.sizes = value.sizes;
     if (value.viewports && typeof value.viewports === "object") state.viewports = value.viewports;
+    if (value.edgeRoutes && typeof value.edgeRoutes === "object") state.edgeRoutes = value.edgeRoutes;
     if (typeof value.layoutMode === "string" && value.layoutMode) state.layoutMode = value.layoutMode;
     if (typeof value.layout_mode === "string" && value.layout_mode) state.layoutMode = value.layout_mode;
     return state;
@@ -203,6 +204,21 @@
       state.sizes[String(projectId)] = JSON.parse(sizesJson);
     } else {
       delete state.sizes[String(projectId)];
+    }
+    writeGraphState();
+  };
+
+  window.__superTodoGraphEdgeRoutes = function (projectId) {
+    const routes = readGraphState().edgeRoutes[String(projectId)];
+    return JSON.stringify(routes || {});
+  };
+
+  window.__superTodoSetGraphEdgeRoutes = function (projectId, routesJson) {
+    const state = readGraphState();
+    if (routesJson && routesJson !== "{}") {
+      state.edgeRoutes[String(projectId)] = JSON.parse(routesJson);
+    } else {
+      delete state.edgeRoutes[String(projectId)];
     }
     writeGraphState();
   };

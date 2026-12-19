@@ -150,6 +150,19 @@ impl GraphArrowDirection {
     }
 }
 
+/// One dependency edge's saved line style and custom bend points.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphEdgeRoute {
+    /// `straight` or `curved`; legacy `polyline` is read as `straight`.
+    /// Omitted uses the layout default.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Custom bend points in canvas coordinates, in path order.
+    #[serde(default)]
+    pub points: Vec<(f32, f32)>,
+}
+
 /// Everything needed to restore a dependency graph exactly as the user left
 /// it. Stored as JSON in a single `app_settings` row so it is included in
 /// database backups and travels to other machines with them.
@@ -165,6 +178,12 @@ pub struct GraphState {
     /// project id -> [zoom, scrollLeft, scrollTop]
     #[serde(default)]
     pub viewports: std::collections::HashMap<i64, (f32, f32, f32)>,
+    /// project id -> edge key -> connector style and bend points
+    #[serde(default)]
+    pub edge_routes: std::collections::HashMap<
+        i64,
+        std::collections::HashMap<String, GraphEdgeRoute>,
+    >,
     #[serde(default)]
     pub layout_mode: Option<String>,
 }

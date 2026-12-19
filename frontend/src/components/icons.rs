@@ -159,6 +159,16 @@ pub fn Icon(name: &'static str, size: u32) -> Element {
                     path { d: "M11 6h10M11 12h10M11 18h10M3 6h5M3 18h5" }
                     path { d: "M6.5 9.5L3 12l3.5 2.5" }
                 },
+                "edge-straight" => rsx! {
+                    path { d: "M6 18L18 6" }
+                    circle { cx: "5", cy: "19", r: "1.8" }
+                    circle { cx: "19", cy: "5", r: "1.8" }
+                },
+                "edge-curved" => rsx! {
+                    path { d: "M5.5 18.5C8 8 16 16 18.5 5.5" }
+                    circle { cx: "5", cy: "19", r: "1.8" }
+                    circle { cx: "19", cy: "5", r: "1.8" }
+                },
                 _ => rsx! { circle { cx: "12", cy: "12", r: "4" } },
             }}
         }
