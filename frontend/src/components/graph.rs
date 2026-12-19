@@ -497,7 +497,7 @@ struct GraphNodeView {
     title: String,
     class: String,
     style: String,
-    /// Plain-text notes preview, shown only on enlarged cards.
+    /// Sanitized rich-text notes preview, shown only on enlarged cards.
     notes_preview: Option<String>,
     x: f32,
     y: f32,
@@ -2675,15 +2675,12 @@ fn GraphCanvasView(
             class.push_str(" dragging");
         }
         let (node_w, node_h) = size_of(todo.id);
-        // Enlarged cards make room for a compact notes preview.
-        let notes_preview = if node_h >= NODE_HEIGHT * 1.5 && node_w >= NODE_WIDTH {
-            let text = crate::richtext::plain_text(&todo.notes);
-            let text = text.trim();
-            if text.is_empty() {
-                None
-            } else {
-                Some(crate::shorten(text, 160))
-            }
+        // Enlarged cards make room for a rich-text notes preview.
+        let notes_preview = if node_h >= NODE_HEIGHT * 1.5
+            && node_w >= NODE_WIDTH
+            && !crate::richtext::plain_text(&todo.notes).trim().is_empty()
+        {
+            Some(crate::richtext::sanitize(&todo.notes))
         } else {
             None
         };
@@ -4287,7 +4284,12 @@ fn GraphCanvasView(
                                         }
                                     }
                                     if let Some(preview) = &node.notes_preview {
-                                        div { class: "node-notes-preview", "{preview}" }
+                                        div {
+                                            class: "node-notes-preview notes-rich",
+                                            dangerous_inner_html: "{preview}",
+                                            onpointerdown: move |event| event.stop_propagation(),
+                                            onwheel: move |event| event.stop_propagation(),
+                                        }
                                     }
                                     span {
                                         class: "node-resize-handle",

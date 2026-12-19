@@ -9697,21 +9697,90 @@ button:focus-visible {
 
 .node-notes-preview {
     flex: 1 1 auto;
+    min-width: 0;
     min-height: 0;
-    overflow: hidden;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 8px 9px;
     border-radius: 9px;
     border: 1px solid var(--t-border, #e3d8ca);
     background: var(--t-surface-2, rgba(255, 253, 249, 0.86));
     color: var(--t-text, #413a31);
     font-size: 13px;
-    font-weight: 500;
+    font-weight: 400;
     line-height: 1.5;
-    white-space: pre-wrap;
+    white-space: normal;
     overflow-wrap: anywhere;
-    display: -webkit-box;
-    -webkit-line-clamp: 8;
-    -webkit-box-orient: vertical;
+    word-break: break-word;
+    cursor: default;
+    touch-action: pan-y;
+    scrollbar-width: thin;
+    scrollbar-color: var(--t-border-strong, #c9bbab) transparent;
+}
+
+.node-notes-preview::-webkit-scrollbar {
+    width: 7px;
+}
+
+.node-notes-preview::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.node-notes-preview::-webkit-scrollbar-thumb {
+    border-radius: 999px;
+    background: var(--t-border-strong, #c9bbab);
+}
+
+/* Compact rich-text formatting inside enlarged task cards. */
+.node-notes-preview.notes-rich > :first-child {
+    margin-top: 0;
+}
+
+.node-notes-preview.notes-rich > :last-child {
+    margin-bottom: 0;
+}
+
+.node-notes-preview.notes-rich p,
+.node-notes-preview.notes-rich div {
+    margin: 0 0 6px;
+}
+
+.node-notes-preview.notes-rich h1,
+.node-notes-preview.notes-rich h2,
+.node-notes-preview.notes-rich h3 {
+    margin: 6px 0 4px;
+    font-size: 15px;
+    line-height: 1.35;
+}
+
+.node-notes-preview.notes-rich ul,
+.node-notes-preview.notes-rich ol {
+    margin: 4px 0;
+    padding-left: 18px;
+}
+
+.node-notes-preview.notes-rich li {
+    margin: 1px 0;
+}
+
+.node-notes-preview.notes-rich blockquote {
+    margin: 4px 0;
+    padding-left: 8px;
+    border-left-width: 2px;
+}
+
+.node-notes-preview.notes-rich pre {
+    overflow: hidden;
+    margin: 6px 0;
+    padding: 6px 8px;
+    font-size: 12px;
+}
+
+.node-notes-preview.notes-rich img {
+    max-height: 96px;
+    width: auto;
+    margin: 4px 0;
 }
 
 /* Zen mode: the graph owns the whole window. Set on <html> by GraphView. */
