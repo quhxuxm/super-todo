@@ -339,6 +339,9 @@
   // outside its bounds, while clicks and double-clicks target the task.
   document.addEventListener("pointerdown", (event) => {
     if (!event.isPrimary || event.button !== 0) return;
+    // Let controls, text selection and scrolling inside the enlarged detail
+    // preview keep their normal pointer/click targets.
+    if (event.target?.closest?.(".node-detail-preview")) return;
     const node = event.target?.closest?.(".graph-node");
     try {
       node?.setPointerCapture(event.pointerId);

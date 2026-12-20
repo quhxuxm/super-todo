@@ -10825,3 +10825,712 @@ html.graph-zen .graph-board:focus {
     background: var(--t-surface-3, #f1ece4);
     color: var(--muted);
 }
+
+/* Enlarged graph card: latest AI action summary + notes preview. */
+.node-detail-preview {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    gap: 7px;
+    min-width: 0;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    cursor: default;
+    touch-action: pan-y;
+    scrollbar-width: thin;
+    scrollbar-color: var(--t-border-strong, #c9bbab) transparent;
+}
+.node-detail-preview::-webkit-scrollbar {
+    width: 7px;
+}
+.node-detail-preview::-webkit-scrollbar-thumb {
+    border-radius: 999px;
+    background: var(--t-border-strong, #c9bbab);
+}
+.node-detail-preview .node-notes-preview {
+    flex: 0 0 auto;
+    min-height: auto;
+    overflow: visible;
+}
+.node-ai-preview {
+    flex: 0 0 auto;
+    padding: 8px 9px;
+    border: 1px solid color-mix(in srgb, var(--coral) 32%, var(--t-border, var(--line)));
+    border-radius: 9px;
+    background: color-mix(in srgb, var(--coral-soft, #fbe8df) 36%, var(--t-surface, #fff));
+}
+.node-ai-preview.ai-done {
+    border-color: color-mix(in srgb, var(--t-success, #2e8f6b) 30%, var(--line));
+    background: color-mix(in srgb, var(--t-success-soft, #e6f4ee) 55%, var(--t-surface, #fff));
+}
+.node-ai-preview.ai-failed {
+    border-color: color-mix(in srgb, var(--t-danger, #c04a35) 32%, var(--line));
+    background: color-mix(in srgb, var(--t-danger-soft, #fdecec) 55%, var(--t-surface, #fff));
+}
+.node-ai-preview.ai-off {
+    border-color: var(--t-border, var(--line));
+    background: var(--t-surface-2, #fbf8f3);
+}
+.node-ai-preview-head {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--coral-deep, #c8552f);
+    font-size: 11px;
+    font-weight: 750;
+    line-height: 1.3;
+}
+.node-ai-preview.ai-done .node-ai-preview-head {
+    color: var(--t-success, #2e8f6b);
+}
+.node-ai-preview.ai-failed .node-ai-preview-head {
+    color: var(--t-danger, #c04a35);
+}
+.node-ai-preview-meta {
+    margin-top: 3px;
+    color: var(--muted);
+    font-size: 10px;
+    line-height: 1.4;
+}
+.node-ai-preview-text {
+    margin-top: 5px;
+    color: var(--ink-soft);
+    font-size: 11.5px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+/* Enlarged card AI results: notes first, then collapsible risk/due summaries. */
+.node-detail-preview {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+}
+.node-notes-preview {
+    order: 0;
+}
+.node-ai-results {
+    display: flex;
+    flex: 0 0 auto;
+    flex-direction: column;
+    gap: 6px;
+    order: 1;
+}
+.node-ai-result {
+    flex: 0 0 auto;
+    overflow: hidden;
+    border: 1px solid color-mix(in srgb, var(--coral) 28%, var(--t-border, var(--line)));
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--coral-soft, #fbe8df) 28%, var(--t-surface, #fff));
+}
+.node-ai-result.ai-done {
+    border-color: color-mix(in srgb, var(--t-success, #2e8f6b) 28%, var(--line));
+    background: color-mix(in srgb, var(--t-success-soft, #e6f4ee) 42%, var(--t-surface, #fff));
+}
+.node-ai-result.ai-failed {
+    border-color: color-mix(in srgb, var(--t-danger, #c04a35) 30%, var(--line));
+    background: color-mix(in srgb, var(--t-danger-soft, #fdecec) 42%, var(--t-surface, #fff));
+}
+.node-ai-result.ai-off {
+    border-color: var(--t-border, var(--line));
+    background: var(--t-surface-2, #fbf8f3);
+}
+.node-ai-result-head {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    width: 100%;
+    padding: 6px 8px;
+    border: 0;
+    background: transparent;
+    color: var(--ink);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+.node-ai-result-head:hover {
+    background: color-mix(in srgb, var(--coral-soft, #fbe8df) 24%, transparent);
+}
+.node-ai-result-trigger-icon {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 6px;
+}
+.node-ai-result-trigger-icon.risk {
+    background: var(--t-warning-soft, #fbf0da);
+    color: var(--t-warning, #b47614);
+}
+.node-ai-result-trigger-icon.due {
+    background: var(--coral-soft, #fbe8df);
+    color: var(--coral-deep, #c8552f);
+}
+.node-ai-result-trigger {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    font-weight: 700;
+}
+.node-ai-result-status {
+    flex: none;
+    margin-left: auto;
+    color: var(--muted);
+    font-size: 9.5px;
+    font-weight: 650;
+    white-space: nowrap;
+}
+.node-ai-result.ai-done .node-ai-result-status {
+    color: var(--t-success, #2e8f6b);
+}
+.node-ai-result.ai-failed .node-ai-result-status {
+    color: var(--t-danger, #c04a35);
+}
+.node-ai-result.ai-pending .node-ai-result-status,
+.node-ai-result.ai-configured .node-ai-result-status {
+    color: var(--coral-deep, #c8552f);
+}
+.node-ai-result-chevron {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    color: var(--muted);
+}
+.node-ai-result-excerpt {
+    overflow: hidden;
+    padding: 0 8px 6px 31px;
+    color: var(--ink-soft);
+    font-size: 10.5px;
+    line-height: 1.45;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    opacity: 0.85;
+}
+.node-ai-result-body {
+    padding: 0 8px 8px 31px;
+    border-top: 1px solid color-mix(in srgb, var(--t-border, var(--line)) 75%, transparent);
+    padding-top: 6px;
+}
+.node-ai-result-body .node-ai-preview-meta {
+    margin-top: 0;
+}
+.node-ai-result-body .node-ai-preview-text {
+    margin-top: 4px;
+    font-size: 11px;
+    line-height: 1.55;
+}
+
+/* Task cards are containers (role=button) so nested expand buttons work in WebKit. */
+.graph-node {
+    font: inherit;
+    color: inherit;
+}
+.graph-node:focus-visible {
+    outline: 2px solid var(--coral);
+    outline-offset: 2px;
+}
+
+/* Task list AI results: notes stay above, each trigger folds independently. */
+.task-title-row .task-title {
+    flex: 0 1 auto;
+}
+.task-ai-results {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 8px;
+}
+.task-ai-result {
+    overflow: hidden;
+    border: 1px solid color-mix(in srgb, var(--coral) 28%, var(--t-border, var(--line)));
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--coral-soft, #fbe8df) 26%, var(--t-surface, #fff));
+    cursor: default;
+}
+.task-ai-result.ai-done {
+    border-color: color-mix(in srgb, var(--t-success, #2e8f6b) 28%, var(--line));
+    background: color-mix(in srgb, var(--t-success-soft, #e6f4ee) 42%, var(--t-surface, #fff));
+}
+.task-ai-result.ai-failed {
+    border-color: color-mix(in srgb, var(--t-danger, #c04a35) 30%, var(--line));
+    background: color-mix(in srgb, var(--t-danger-soft, #fdecec) 42%, var(--t-surface, #fff));
+}
+.task-ai-result.ai-off {
+    border-color: var(--t-border, var(--line));
+    background: var(--t-surface-2, #fbf8f3);
+}
+.task-ai-result-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 7px 10px 0;
+    border: 0;
+    background: transparent;
+    color: var(--ink);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+.task-ai-result-icon {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 19px;
+    height: 19px;
+    border-radius: 6px;
+}
+.task-ai-result-icon.risk {
+    background: var(--t-warning-soft, #fbf0da);
+    color: var(--t-warning, #b47614);
+}
+.task-ai-result-icon.due {
+    background: var(--coral-soft, #fbe8df);
+    color: var(--coral-deep, #c8552f);
+}
+.task-ai-result-trigger {
+    font-size: 11.5px;
+    font-weight: 700;
+}
+.task-ai-result-status {
+    margin-left: auto;
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 650;
+    white-space: nowrap;
+}
+.task-ai-result.ai-done .task-ai-result-status {
+    color: var(--t-success, #2e8f6b);
+}
+.task-ai-result.ai-failed .task-ai-result-status {
+    color: var(--t-danger, #c04a35);
+}
+.task-ai-result.ai-pending .task-ai-result-status,
+.task-ai-result.ai-configured .task-ai-result-status {
+    color: var(--coral-deep, #c8552f);
+}
+.task-ai-result-chevron {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    color: var(--muted);
+}
+.task-ai-result-excerpt {
+    overflow: hidden;
+    padding: 2px 10px 7px 35px;
+    color: var(--ink-soft);
+    font-size: 11px;
+    line-height: 1.45;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    opacity: 0.86;
+}
+.task-ai-result-body {
+    max-height: 190px;
+    margin: 6px 10px 8px 35px;
+    padding-top: 6px;
+    border-top: 1px solid color-mix(in srgb, var(--t-border, var(--line)) 75%, transparent);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--t-border-strong, #c9bbab) transparent;
+}
+.task-ai-result-meta {
+    color: var(--muted);
+    font-size: 10px;
+    line-height: 1.4;
+}
+.task-ai-result-text {
+    margin-top: 4px;
+    color: var(--ink-soft);
+    font-size: 11.5px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.graph-node {
+    user-select: none;
+    -webkit-user-select: none;
+}
+.node-detail-preview {
+    user-select: text;
+    -webkit-user-select: text;
+}
+
+/* Enlarged card: notes fill the remaining top space, AI results stay at the
+   bottom and grow upward; scrollbars only appear when content overflows. */
+.node-detail-preview {
+    flex: 1 1 auto;
+    flex-direction: column;
+    justify-content: flex-end;
+    min-height: 0;
+    overflow: hidden;
+    order: 0;
+}
+.node-detail-preview .node-notes-preview {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    order: 0;
+}
+.node-detail-preview .node-notes-preview:empty {
+    display: none;
+}
+.node-ai-results {
+    flex: 0 0 auto;
+    max-height: 100%;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    order: 1;
+    scrollbar-width: thin;
+    scrollbar-color: var(--t-border-strong, #c9bbab) transparent;
+}
+.node-ai-results::-webkit-scrollbar {
+    width: 7px;
+}
+.node-ai-results::-webkit-scrollbar-thumb {
+    border-radius: 999px;
+    background: var(--t-border-strong, #c9bbab);
+}
+
+/* Task editor on desktop: keep the dialog inside the viewport and let the
+   prerequisite picker take the leftover height, so listing tasks from every
+   project never stretches the whole dialog into a scrolling page. */
+@media (min-width: 941px) {
+    .edit-modal {
+        display: flex;
+        flex-direction: column;
+        max-height: calc(100vh - 48px);
+        max-height: calc(100dvh - 48px);
+        padding-bottom: 0;
+        overflow: hidden;
+    }
+    .edit-modal .modal-head {
+        flex: 0 0 auto;
+    }
+    .edit-modal .modal-form {
+        flex: 1 1 auto;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        overflow-x: hidden;
+        overflow-y: auto;
+    }
+    .edit-modal .modal-form > * {
+        flex: 0 0 auto;
+    }
+    .edit-modal .deps-field {
+        flex: 1 1 auto;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+    }
+    .edit-modal .deps-field > * {
+        flex: 0 0 auto;
+    }
+    .edit-modal .dep-picker {
+        flex: 1 1 auto;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+    }
+    .edit-modal .dep-toolbar {
+        flex: 0 0 auto;
+    }
+    .edit-modal .dep-cand-list {
+        flex: 1 1 auto;
+        min-height: 96px;
+        max-height: none;
+    }
+    .edit-modal .modal-foot {
+        position: static;
+        flex: 0 0 auto;
+        margin: 8px -28px 0;
+        padding: 11px 28px 14px;
+    }
+    .edit-modal .ai-entry-card {
+        padding: 9px 12px;
+    }
+    .edit-modal .ai-entry-row {
+        margin-top: 6px;
+        padding-top: 6px;
+    }
+    .edit-modal .ai-entry-row > div:first-child {
+        display: flex;
+        align-items: baseline;
+        flex-wrap: wrap;
+        gap: 2px 8px;
+        min-width: 0;
+    }
+    .edit-modal .ai-entry-time {
+        margin-top: 0;
+    }
+}
+
+@media (min-width: 941px) and (max-height: 860px) {
+    .edit-modal .modal-head {
+        margin-bottom: 0;
+    }
+    .edit-modal .modal-form {
+        gap: 6px;
+    }
+    .edit-modal .dep-cand-list {
+        min-height: 72px;
+    }
+}
+
+/* Task editor tabs: keep the form focused on details while AI actions live
+   in their own tab, so the dialog stays compact. */
+.edit-tabs {
+    display: flex;
+    gap: 4px;
+    margin: 2px 0 12px;
+    padding: 4px;
+    border-radius: 12px;
+    border: 1px solid var(--t-border, #efe7dc);
+    background: var(--t-surface-2, #f7f1e8);
+}
+.edit-tab {
+    flex: 1 1 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 8px 12px;
+    border: 0;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--muted, #8a7d6e);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 650;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.edit-tab:hover {
+    color: var(--ink);
+}
+.edit-tab.active {
+    background: var(--t-surface, #fffdf9);
+    color: var(--coral-deep, #c8552f);
+    box-shadow: 0 1px 4px rgba(57, 45, 32, 0.12),
+        0 0 0 1px color-mix(in srgb, var(--coral) 22%, transparent);
+}
+.edit-tab:focus-visible {
+    outline: 2px solid var(--coral);
+    outline-offset: 1px;
+}
+.ai-tab-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding-top: 2px;
+}
+.ai-tab-hint {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: var(--ink-soft);
+}
+
+/* AI actions modal: switch between trigger moments instead of stacking both
+   cards, so the dialog fits without a page scrollbar. */
+.ai-actions-modal {
+    width: min(660px, 100%);
+}
+.ai-actions-modal .ai-intro {
+    margin: 4px 0 10px;
+}
+.ai-actions-modal .ai-task-context {
+    margin-bottom: 10px;
+}
+.ai-trigger-tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+.ai-trigger-tab {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+    padding: 9px 11px;
+    border: 1px solid var(--t-border, var(--line));
+    border-radius: 13px;
+    background: var(--t-surface-2, #fbf7f1);
+    color: var(--ink-soft);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+.ai-trigger-tab:hover {
+    border-color: color-mix(in srgb, var(--coral) 35%, var(--line));
+}
+.ai-trigger-tab.active {
+    border-color: color-mix(in srgb, var(--coral) 55%, var(--line));
+    background: var(--t-surface, #fffefa);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--coral) 10%, transparent);
+}
+.ai-trigger-tab:focus-visible {
+    outline: 2px solid var(--coral);
+    outline-offset: 1px;
+}
+.ai-trigger-tab .ai-kind-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 9px;
+}
+.ai-trigger-tab-copy {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-width: 0;
+}
+.ai-trigger-tab-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--ink);
+}
+.ai-trigger-tab.active .ai-trigger-tab-name {
+    color: var(--coral-deep);
+}
+.ai-trigger-tab-time {
+    margin-top: 2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 10.5px;
+    color: var(--muted);
+}
+.ai-trigger-tab-dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #d8cfc2;
+}
+.ai-trigger-tab-dot.on {
+    background: var(--coral);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--coral) 18%, transparent);
+}
+.ai-actions-modal .ai-action-card {
+    margin-top: 10px;
+}
+.ai-actions-modal .ai-prompt-input {
+    min-height: 76px;
+}
+.ai-actions-modal .ai-result-text,
+.ai-actions-modal .ai-result-error {
+    max-height: 150px;
+}
+.ai-actions-modal .ai-modal-actions {
+    margin-top: 12px;
+}
+
+@media (min-width: 941px) {
+    .edit-modal .edit-tabs {
+        flex: 0 0 auto;
+        margin-bottom: 8px;
+    }
+}
+
+@media (max-width: 520px) {
+    .ai-trigger-tab {
+        padding: 8px;
+        gap: 7px;
+    }
+    .ai-trigger-tab .ai-kind-icon {
+        width: 24px;
+        height: 24px;
+    }
+}
+
+.hidden-panel {
+    display: none !important;
+}
+.ai-panel {
+    display: flex;
+    flex-direction: column;
+}
+.ai-panel > .update-error {
+    margin: 0 0 8px;
+}
+
+.task-overview-tabs {
+    margin-top: 0;
+}
+
+.task-overview-deps-body {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    padding: 10px 12px;
+    border: 1px solid #ece3d7;
+    border-radius: 12px;
+    background: #fffdf9;
+}
+
+.task-overview-summary {
+    margin: 0 0 10px;
+}
+
+.task-overview-relations {
+    margin-top: 2px;
+}
+
+.task-overview-deps-body .inspector-risk {
+    margin: 0 0 10px;
+}
+
+.task-overview-deps-body .inspector-relations {
+    padding-top: 10px;
+}
+
+:root[data-theme]:not([data-theme="paper"]) .task-overview-deps-body {
+    border-color: rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.03);
+}
+
+@media (max-width: 520px) {
+    .task-overview-deps-body .inspector-relations {
+        flex-direction: column;
+    }
+    .task-overview-deps-body .relation-divider {
+        display: none;
+    }
+    .task-overview-deps-body .relation-col + .relation-col {
+        padding-top: 10px;
+        border-top: 1px dashed #ece3d7;
+        width: 100%;
+    }
+}
+
+button.relation-chip {
+    cursor: pointer;
+    font: inherit;
+    text-align: left;
+}
+
+button.relation-chip:focus-visible {
+    outline: 2px solid var(--blue, #3b6fd8);
+    outline-offset: 2px;
+}

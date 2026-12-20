@@ -14,16 +14,20 @@ use dioxus::web::WebEventExt;
 use super_todo_core::{
     critical_path, dependency_ancestors, dependency_descendants, direct_dependencies,
     direct_dependents, external_project_links, is_at_risk, layout_graph_positions_sized,
-    project_graph_scope, GraphArrowDirection, GraphMode, GraphPoint, TaskAiAction, TaskAiRun, Todo,
-    TodoDependency, TodoList, NODE_HEIGHT, NODE_WIDTH, ROW_GAP,
+    project_graph_scope, AiTrigger, GraphArrowDirection, GraphMode, GraphPoint, TaskAiAction,
+    TaskAiRun, Todo, TodoDependency, TodoList, NODE_HEIGHT, NODE_WIDTH, ROW_GAP,
 };
 
 use crate::api;
-use crate::components::ai_action_modal::{latest_run_for_task, status_class, status_label};
+use crate::components::ai_action_modal::{
+    excerpt, latest_ai_run, latest_run_for_task, run_meta_label, status_class, status_label,
+    trigger_label,
+};
 use crate::components::icons::Icon;
 use crate::i18n::{t, tf, tr};
 use crate::{date, shorten};
 use wasm_bindgen::closure::Closure;
+use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::wasm_bindgen;
 
 #[wasm_bindgen]
@@ -920,6 +924,20 @@ fn arrowhead(tip: (f32, f32), back: (f32, f32)) -> String {
 }
 
 #[derive(Clone)]
+struct NodeAiPreview {
+    key: String,
+    trigger_label: String,
+    icon: &'static str,
+    kind_class: &'static str,
+    status: String,
+    class: &'static str,
+    meta: String,
+    text: String,
+    summary: String,
+    expanded: bool,
+}
+
+#[derive(Clone)]
 struct GraphNodeView {
     id: i64,
     title: String,
@@ -927,6 +945,8 @@ struct GraphNodeView {
     style: String,
     /// Sanitized rich-text notes preview, shown only on enlarged cards.
     notes_preview: Option<String>,
+    /// Latest results for the risk and due triggers, shown on enlarged cards.
+    ai_previews: Vec<NodeAiPreview>,
     x: f32,
     y: f32,
     completed: bool,
@@ -1090,6 +1110,7 @@ pub fn GraphView(
     ai_runs: Vec<TaskAiRun>,
     project_id: i64,
     today: String,
+    focus_todo: Signal<Option<i64>>,
     arrow_direction: GraphArrowDirection,
     history_version: Signal<u64>,
     graph_state_version: Signal<u64>,
@@ -1120,6 +1141,7 @@ pub fn GraphView(
                 ai_runs: ai_runs,
                 project_id: project_id,
                 today: today,
+                focus_todo: focus_todo,
                 can_undo: can_undo,
                 can_redo: can_redo,
                 on_undo: on_undo,
@@ -1140,6 +1162,7 @@ pub fn GraphView(
             ai_runs: ai_runs,
             project_id: project_id,
             today: today,
+            focus_todo: focus_todo,
             arrow_direction: arrow_direction,
             history_version: history_version,
             graph_state_version: graph_state_version,
@@ -1172,6 +1195,7 @@ fn GraphListView(
     ai_runs: Vec<TaskAiRun>,
     project_id: i64,
     today: String,
+    focus_todo: Signal<Option<i64>>,
     can_undo: bool,
     can_redo: bool,
     on_undo: EventHandler<()>,
@@ -1185,6 +1209,14 @@ fn GraphListView(
     let mut focused_edge = use_signal(|| None::<(i64, i64)>);
     let mut tap_target = use_signal(|| None::<i64>);
     let mut tap_at = use_signal(|| 0.0_f64);
+    use_effect(move || {
+        if let Some(id) = focus_todo() {
+            selected.set(None);
+            focused.set(Some(id));
+            focused_edge.set(None);
+            tap_target.set(None);
+        }
+    });
     let (scoped_todos, scoped_dependencies) =
         project_graph_scope(&todos, &dependencies, project_id);
     if scoped_todos.is_empty() {
@@ -1937,6 +1969,7 @@ fn GraphListView(
                             format!("{pre_count} req · {dep_count} next"),
                         );
                         let todo_for_edit = todo.clone();
+                        let todo_for_activate = todo.clone();
                         rsx! {
                             article {
                                 key: "{todo_id}",
@@ -1946,8 +1979,8 @@ fn GraphListView(
                                     r#type: "button",
                                     title: "{title}",
                                     aria_label: tf(
-                                        format!("聚焦「{}」的依赖，双击查看详情", title),
-                                        format!("Focus dependencies for {}, double-tap for details", title),
+                                        format!("聚焦「{}」的依赖，再次点击或双击编辑任务", title),
+                                        format!("Focus dependencies for {}, click again or double-tap to edit", title),
                                     ),
                                     onclick: move |event| {
                                         event.stop_propagation();
@@ -1962,7 +1995,8 @@ fn GraphListView(
                                             tap_target.set(None);
                                             focused_edge.set(None);
                                             focused.set(Some(todo_id));
-                                            selected.set(Some(todo_id));
+                                            selected.set(None);
+                                            on_edit.call(todo_for_activate.clone());
                                         } else {
                                             tap_target.set(Some(todo_id));
                                             tap_at.set(now);
@@ -2078,6 +2112,7 @@ fn GraphCanvasView(
     ai_runs: Vec<TaskAiRun>,
     project_id: i64,
     today: String,
+    focus_todo: Signal<Option<i64>>,
     arrow_direction: GraphArrowDirection,
     history_version: Signal<u64>,
     graph_state_version: Signal<u64>,
@@ -2122,6 +2157,8 @@ fn GraphCanvasView(
     let mut manual_positions = use_signal(|| HashMap::<i64, (f32, f32)>::new());
     // Per-task card sizes. Cards grow on demand to show a notes preview.
     let mut node_sizes = use_signal(|| load_stored_node_sizes(project_id));
+    // Which AI result sections on enlarged cards are expanded.
+    let mut expanded_ai = use_signal(|| HashSet::<String>::new());
     let size_of = move |id: i64| -> (f32, f32) {
         node_sizes()
             .get(&id)
@@ -2154,6 +2191,14 @@ fn GraphCanvasView(
     let mut endpoint_drag_pending = use_signal(|| false);
     let mut tap_target = use_signal(|| None::<i64>);
     let mut tap_at = use_signal(|| 0.0_f64);
+    use_effect(move || {
+        if let Some(id) = focus_todo() {
+            selected.set(None);
+            selected_edge.set(None);
+            focused.set(Some(id));
+            tap_target.set(None);
+        }
+    });
     // Last plain click on a dependency line, used to detect a double click
     // that materializes a bend point without moving the line.
     let mut edge_tap_target = use_signal(|| None::<(String, (f32, f32))>);
@@ -3402,9 +3447,13 @@ fn GraphCanvasView(
             class.push_str(" dragging");
         }
         let (node_w, node_h) = size_of(todo.id);
-        // Enlarged cards make room for a rich-text notes preview.
-        let notes_preview = if node_h >= NODE_HEIGHT * 1.5
-            && node_w >= NODE_WIDTH
+        // Notes and AI results only belong on enlarged cards; shrinking the
+        // card in either direction hides them again.
+        let enlarged =
+            node_h >= NODE_HEIGHT * 1.5 && node_w >= NODE_WIDTH * 1.1;
+        // Enlarged cards make room for the notes preview and the latest AI
+        // action result summary.
+        let notes_preview = if enlarged
             && !crate::richtext::plain_text(&todo.notes).trim().is_empty()
         {
             Some(crate::richtext::sanitize(&todo.notes))
@@ -3415,6 +3464,41 @@ fn GraphCanvasView(
             .iter()
             .any(|action| action.todo_id == todo.id && action.enabled);
         let ai_latest = latest_run_for_task(&ai_runs, todo.id);
+        let ai_previews: Vec<NodeAiPreview> = if enlarged {
+            AiTrigger::ALL
+                .into_iter()
+                .filter_map(|trigger| {
+                    let run = latest_ai_run(&ai_runs, todo.id, trigger)?;
+                    let key = format!("{}:{}", todo.id, trigger.as_str());
+                    let text = if !run.result.trim().is_empty() {
+                        run.result.clone()
+                    } else if !run.error.trim().is_empty() {
+                        run.error.clone()
+                    } else {
+                        status_label(run.status).to_string()
+                    };
+                    let summary = excerpt(&text, 56);
+                    let (icon, kind_class) = match trigger {
+                        AiTrigger::Risk => ("alert", "risk"),
+                        AiTrigger::Due => ("calendar", "due"),
+                    };
+                    Some(NodeAiPreview {
+                        expanded: expanded_ai().contains(&key),
+                        key,
+                        trigger_label: trigger_label(trigger).to_string(),
+                        icon,
+                        kind_class,
+                        status: status_label(run.status).to_string(),
+                        class: status_class(run.status),
+                        meta: run_meta_label(run),
+                        text,
+                        summary,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let (ai_badge, ai_class, ai_icon, ai_label) = if let Some(run) = ai_latest {
             let icon = match run.status {
                 super_todo_core::AiRunStatus::Succeeded => "check",
@@ -3457,6 +3541,7 @@ fn GraphCanvasView(
                 "left: {x:.1}px; top: {y:.1}px; width: {node_w:.1}px; height: {node_h:.1}px;"
             ),
             notes_preview,
+            ai_previews,
             x,
             y,
             completed: todo.completed,
@@ -5044,6 +5129,25 @@ fn GraphCanvasView(
                                         event.prevent_default();
                                     },
                                     onpointerdown: move |event| {
+                                        // Interactive content inside the enlarged
+                                        // preview (AI result toggles, scrolling text)
+                                        // must not start a card drag or lose its click
+                                        // to preventDefault.
+                                        if let Some(web_event) = event.data().try_as_web_event() {
+                                            if let Some(target) = web_event
+                                                .target()
+                                                .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                                            {
+                                                if target
+                                                    .closest(".node-detail-preview")
+                                                    .ok()
+                                                    .flatten()
+                                                    .is_some()
+                                                {
+                                                    return;
+                                                }
+                                            }
+                                        }
                                         event.stop_propagation();
                                         if event.trigger_button() != Some(MouseButton::Primary) {
                                             return;
@@ -5126,9 +5230,13 @@ fn GraphCanvasView(
                             let node_y = node.y;
                             let node_size = size_of(node_id);
                             let aria = tf(
-                                format!("查看依赖关系：{}", node.title),
-                                format!("View dependencies: {}", node.title),
+                                format!("编辑任务：{}", node.title),
+                                format!("Edit task: {}", node.title),
                             );
+                            let node_todo = by_id.get(&node_id).map(|todo| (**todo).clone());
+                            let node_todo_key = node_todo.clone();
+                            let node_todo_click = node_todo.clone();
+                            let node_todo_dbl = node_todo;
                             let start_autoscroll = start_autoscroll.clone();
                             let vertical = matches!(mode, GraphMode::Vertical | GraphMode::Tree);
                             let handle_class = if vertical {
@@ -5154,12 +5262,25 @@ fn GraphCanvasView(
                                 )
                             };
                             rsx! {
-                                button {
+                                div {
                                     key: "graph-node-{node_id}",
-                                    r#type: "button",
+                                    role: "button",
+                                    tabindex: "0",
                                     class: "{node.class}",
                                     style: "{node.style}",
                                     title: "{aria}",
+                                    onkeydown: move |event| {
+                                        if event.key() == Key::Enter {
+                                            event.stop_propagation();
+                                            tap_target.set(None);
+                                            focused.set(Some(node_id));
+                                            selected_edge.set(None);
+                                            selected.set(None);
+                                            if let Some(todo) = node_todo_key.clone() {
+                                                on_edit.call(todo);
+                                            }
+                                        }
+                                    },
                                     oncontextmenu: move |event| {
                                         event.stop_propagation();
                                         event.prevent_default();
@@ -5181,7 +5302,11 @@ fn GraphCanvasView(
                                         if event.trigger_button() != Some(MouseButton::Primary) {
                                             return;
                                         }
-                                        event.prevent_default();
+                                        // Do not preventDefault() here: WebKit then
+                                        // suppresses the subsequent click, which would
+                                        // break the AI result expand buttons inside
+                                        // the enlarged card. Text selection is disabled
+                                        // with CSS instead.
                                         blur_canvas_input();
                                         drag_moved.set(false);
                                         tap_target.set(None);
@@ -5217,7 +5342,10 @@ fn GraphCanvasView(
                                             tap_target.set(None);
                                             focused.set(Some(node_id));
                                             selected_edge.set(None);
-                                            selected.set(Some(node_id));
+                                            selected.set(None);
+                                            if let Some(todo) = node_todo_click.clone() {
+                                                on_edit.call(todo);
+                                            }
                                         } else {
                                             tap_target.set(Some(node_id));
                                             tap_at.set(now);
@@ -5232,7 +5360,10 @@ fn GraphCanvasView(
                                             tap_target.set(None);
                                             focused.set(Some(node_id));
                                             selected_edge.set(None);
-                                            selected.set(Some(node_id));
+                                            selected.set(None);
+                                            if let Some(todo) = node_todo_dbl.clone() {
+                                                on_edit.call(todo);
+                                            }
                                         }
                                     },
                                     if node.at_risk {
@@ -5285,12 +5416,73 @@ fn GraphCanvasView(
                                             span { class: "node-status", "{node.status}" }
                                         }
                                     }
-                                    if let Some(preview) = &node.notes_preview {
+                                    if node.notes_preview.is_some() || !node.ai_previews.is_empty() {
                                         div {
-                                            class: "node-notes-preview notes-rich",
-                                            dangerous_inner_html: "{preview}",
+                                            class: "node-detail-preview",
                                             onpointerdown: move |event| event.stop_propagation(),
                                             onwheel: move |event| event.stop_propagation(),
+                                            if let Some(preview) = &node.notes_preview {
+                                                div {
+                                                    class: "node-notes-preview notes-rich",
+                                                    dangerous_inner_html: "{preview}",
+                                                }
+                                            }
+                                            if !node.ai_previews.is_empty() {
+                                                div { class: "node-ai-results",
+                                                    for ai in &node.ai_previews {
+                                                        {
+                                                            let key = ai.key.clone();
+                                                            let expanded = ai.expanded;
+                                                            let toggle_key = key.clone();
+                                                            let head_title = if expanded {
+                                                                t("ai.hide_history")
+                                                            } else {
+                                                                t("ai.row.view_result")
+                                                            };
+                                                            let chevron_icon = if expanded {
+                                                                "chevron-up"
+                                                            } else {
+                                                                "chevron-down"
+                                                            };
+                                                            rsx! {
+                                                                div { key: "ai-result-{ai.key}", class: "node-ai-result {ai.class}",
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        class: "node-ai-result-head",
+                                                                        aria_expanded: if expanded { "true" } else { "false" },
+                                                                        title: head_title,
+                                                                        onkeydown: move |event| event.stop_propagation(),
+                                                                        onclick: move |event| {
+                                                                            event.stop_propagation();
+                                                                            if expanded {
+                                                                                expanded_ai.write().remove(&toggle_key);
+                                                                            } else {
+                                                                                expanded_ai.write().insert(toggle_key.clone());
+                                                                            }
+                                                                        },
+                                                                        span { class: "node-ai-result-trigger-icon {ai.kind_class}",
+                                                                            Icon { name: ai.icon, size: 11 }
+                                                                        }
+                                                                        span { class: "node-ai-result-trigger", {ai.trigger_label.clone()} }
+                                                                        span { class: "node-ai-result-status", {ai.status.clone()} }
+                                                                        span { class: "node-ai-result-chevron",
+                                                                            Icon { name: chevron_icon, size: 11 }
+                                                                        }
+                                                                    }
+                                                                    if expanded {
+                                                                        div { class: "node-ai-result-body",
+                                                                            div { class: "node-ai-preview-meta", {ai.meta.clone()} }
+                                                                            div { class: "node-ai-preview-text", {ai.text.clone()} }
+                                                                        }
+                                                                    } else {
+                                                                        div { class: "node-ai-result-excerpt", {ai.summary.clone()} }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     span {

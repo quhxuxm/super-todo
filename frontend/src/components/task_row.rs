@@ -1,9 +1,9 @@
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
-use super_todo_core::{is_at_risk, AiRunStatus, Priority, TaskAiRun, Todo, TodoList};
+use super_todo_core::{is_at_risk, AiRunStatus, AiTrigger, Priority, TaskAiRun, Todo, TodoList};
 
 use crate::components::ai_action_modal::{
-    excerpt, status_class, status_label,
+    excerpt, run_meta_label, status_class, status_label, trigger_label,
 };
 use crate::components::icons::Icon;
 use crate::date;
@@ -19,6 +19,8 @@ pub fn TaskRow(
     prerequisite_count: usize,
     dependent_count: usize,
     ai_latest: Option<TaskAiRun>,
+    ai_risk: Option<TaskAiRun>,
+    ai_due: Option<TaskAiRun>,
     ai_configured: bool,
     on_toggle: EventHandler<i64>,
     on_edit: EventHandler<Todo>,
@@ -32,6 +34,7 @@ pub fn TaskRow(
     let priority = todo.priority;
     let has_notes = !crate::richtext::plain_text(&todo.notes).trim().is_empty();
     let mut click_token = use_signal(|| 0u64);
+    let mut expanded_ai = use_signal(|| std::collections::HashSet::<String>::new());
     let at_risk = is_at_risk(&todo, &today);
     let risk_date = todo.risk_date.clone();
     let risk_label = risk_date
@@ -92,18 +95,13 @@ pub fn TaskRow(
         .map(|run| status_label(run.status))
         .unwrap_or_else(|| t("ai.row.configured"));
     let ai_badge_title = format!("{} · {}", t("ai.title"), ai_badge_label);
-    let ai_excerpt = ai_latest.as_ref().and_then(|run| {
-        let text = if run.status == AiRunStatus::Failed && !run.error.trim().is_empty() {
-            &run.error
-        } else if !run.result.trim().is_empty() {
-            &run.result
-        } else if !run.error.trim().is_empty() {
-            &run.error
-        } else {
-            return None;
-        };
-        Some(excerpt(text, 120))
-    });
+    let ai_sections: Vec<(AiTrigger, TaskAiRun)> = [
+        (AiTrigger::Risk, ai_risk),
+        (AiTrigger::Due, ai_due),
+    ]
+    .into_iter()
+    .filter_map(|(trigger, run)| run.map(|run| (trigger, run)))
+    .collect();
     let show_meta = (show_list && list.is_some())
         || todo.external
         || due_label.is_some()
@@ -288,11 +286,71 @@ pub fn TaskRow(
                         }
                     }
                 }
-                if let Some(text) = ai_excerpt {
-                    div { class: "task-ai-summary",
-                        Icon { name: "sparkle", size: 12 }
-                        span { class: "task-ai-summary-text", "{text}" }
-                        span { class: "task-ai-summary-more", {t("ai.row.view_result")} }
+                if !ai_sections.is_empty() {
+                    div { class: "task-ai-results",
+                        for (trigger, run) in ai_sections.iter() {
+                            {
+                                let key = trigger.as_str().to_string();
+                                let expanded = expanded_ai().contains(&key);
+                                let text = if !run.result.trim().is_empty() {
+                                    run.result.clone()
+                                } else if !run.error.trim().is_empty() {
+                                    run.error.clone()
+                                } else {
+                                    status_label(run.status).to_string()
+                                };
+                                let summary = excerpt(&text, 90);
+                                let status = status_label(run.status);
+                                let class = status_class(run.status);
+                                let meta = run_meta_label(run);
+                                let (icon, kind_class) = match trigger {
+                                    AiTrigger::Risk => ("alert", "risk"),
+                                    AiTrigger::Due => ("calendar", "due"),
+                                };
+                                let toggle_key = key.clone();
+                                let chevron_icon = if expanded { "chevron-up" } else { "chevron-down" };
+                                let head_title = if expanded {
+                                    t("ai.hide_history")
+                                } else {
+                                    t("ai.row.view_result")
+                                };
+                                rsx! {
+                                    div { key: "task-ai-{key}", class: "task-ai-result {class}",
+                                        button {
+                                            r#type: "button",
+                                            class: "task-ai-result-head",
+                                            aria_expanded: if expanded { "true" } else { "false" },
+                                            title: head_title,
+                                            onclick: move |event| {
+                                                event.stop_propagation();
+                                                if expanded {
+                                                    expanded_ai.write().remove(&toggle_key);
+                                                } else {
+                                                    expanded_ai.write().insert(toggle_key.clone());
+                                                }
+                                            },
+                                            onkeydown: move |event| event.stop_propagation(),
+                                            span { class: "task-ai-result-icon {kind_class}",
+                                                Icon { name: icon, size: 11 }
+                                            }
+                                            span { class: "task-ai-result-trigger", {trigger_label(*trigger)} }
+                                            span { class: "task-ai-result-status", "{status}" }
+                                            span { class: "task-ai-result-chevron",
+                                                Icon { name: chevron_icon, size: 11 }
+                                            }
+                                        }
+                                        if expanded {
+                                            div { class: "task-ai-result-body",
+                                                div { class: "task-ai-result-meta", "{meta}" }
+                                                div { class: "task-ai-result-text", "{text}" }
+                                            }
+                                        } else {
+                                            div { class: "task-ai-result-excerpt", "{summary}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

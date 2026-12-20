@@ -17,9 +17,7 @@ use super_todo_core::{
     TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, View, ViewCounts, INBOX_LIST_ID,
 };
 
-use components::ai_action_modal::{
-    find_ai_action, latest_run_for_task, AiActionsModal,
-};
+use components::ai_action_modal::{latest_ai_run, latest_run_for_task};
 use components::composer::Composer;
 use components::graph::{
     store_graph_node_position, DependencyChange, GraphHistoryChange, GraphView,
@@ -218,6 +216,7 @@ fn App() -> Element {
     let mut submitting = use_signal(|| false);
 
     let mut modal = use_signal(|| None::<ModalState>);
+    let mut graph_selected_todo = use_signal(|| None::<i64>);
     let mut modal_busy = use_signal(|| false);
     // Errors returned by the backend while saving the edit modal are shown
     // inline inside that modal instead of as a toast.
@@ -239,8 +238,7 @@ fn App() -> Element {
     });
     let mut mcp_results = use_signal(Vec::<api::McpConfigResult>::new);
     let mut mcp_busy = use_signal(|| false);
-    // Task AI action dialog and optional CLI execution settings.
-    let mut ai_modal_task_id = use_signal(|| None::<i64>);
+    // Task AI action editor state and optional CLI execution settings.
     let mut ai_modal_busy = use_signal(|| false);
     let mut ai_modal_error = use_signal(|| None::<String>);
     let mut ai_agent_settings = use_signal(api::AiAgentSettings::default);
@@ -881,7 +879,7 @@ fn App() -> Element {
         apply_redo_action(action, toast, graph_history_version);
     };
 
-    let mut save_todo = move |input: UpdateTodoInput| {
+    let mut save_todo = move |(input, ai_input): (UpdateTodoInput, Option<SaveTaskAiActionsInput>)| {
         if modal_busy() {
             return;
         }
@@ -895,7 +893,19 @@ fn App() -> Element {
         });
         modal_busy.set(true);
         spawn(async move {
-            let result = api::update_todo(input).await;
+            let result = match api::update_todo(input).await {
+                Ok(data) => match ai_input {
+                    Some(ai) => match api::save_task_ai_actions(ai).await {
+                        Ok(data) => Ok(data),
+                        Err(message) => {
+                            snapshot.set(Some(data));
+                            Err(message)
+                        }
+                    },
+                    None => Ok(data),
+                },
+                Err(message) => Err(message),
+            };
             modal_busy.set(false);
             match result {
                 Ok(data) => {
@@ -923,32 +933,7 @@ fn App() -> Element {
         });
     };
 
-    let open_ai_actions = move |todo_id: i64| {
-        ai_modal_error.set(None);
-        ai_modal_task_id.set(Some(todo_id));
-    };
-
-    let save_ai_actions = move |input: SaveTaskAiActionsInput| {
-        if ai_modal_busy() {
-            return;
-        }
-        ai_modal_busy.set(true);
-        ai_modal_error.set(None);
-        spawn(async move {
-            match api::save_task_ai_actions(input).await {
-                Ok(data) => {
-                    snapshot.set(Some(data));
-                    ai_modal_task_id.set(None);
-                    toast_now(toast, t("ai.toast.saved"), ToastTone::Success);
-                    auto_sync();
-                }
-                Err(message) => ai_modal_error.set(Some(message)),
-            }
-            ai_modal_busy.set(false);
-        });
-    };
-
-    let mut run_ai_action = move |(todo_id, trigger): (i64, AiTrigger)| {
+    let run_ai_action = move |(todo_id, trigger): (i64, AiTrigger)| {
         if ai_modal_busy() {
             return;
         }
@@ -1223,15 +1208,6 @@ fn App() -> Element {
         .as_ref()
         .map(|data| data.ai_runs.clone())
         .unwrap_or_default();
-    let ai_modal_task = ai_modal_task_id().and_then(|task_id| {
-        todos.iter().find(|todo| todo.id == task_id).cloned()
-    });
-    let ai_modal_risk = ai_modal_task
-        .as_ref()
-        .and_then(|task| find_ai_action(&ai_actions, task.id, AiTrigger::Risk).cloned());
-    let ai_modal_due = ai_modal_task
-        .as_ref()
-        .and_then(|task| find_ai_action(&ai_actions, task.id, AiTrigger::Due).cloned());
     let arrow_direction = snapshot_value
         .as_ref()
         .map(|data| data.arrow_direction)
@@ -1295,7 +1271,7 @@ fn App() -> Element {
     let show_composer = !matches!(normalized_view, View::Completed | View::Graph);
     let edit_modal_open = matches!(
         &modal_value,
-        Some(ModalState::EditTodo(_) | ModalState::CreateTodo { .. })
+        Some(ModalState::EditTodo { .. } | ModalState::CreateTodo { .. })
     );
     let hide_toast = edit_modal_open
         || sync_modal_open_value
@@ -1303,8 +1279,7 @@ fn App() -> Element {
         || language_modal_open_value
         || mcp_modal_open_value
         || update_modal_open_value
-        || storage_modal_open_value
-        || ai_modal_task.is_some();
+        || storage_modal_open_value;
     let show_list_in_rows = !matches!(normalized_view, View::List(_));
     let placeholder = match &normalized_view {
         View::Today => tr("为今天添加一件小事…", "Add something for today…"),
@@ -1566,6 +1541,7 @@ fn App() -> Element {
                                         ai_runs: ai_runs.clone(),
                                         project_id: graph_project_value,
                                         today: today.clone(),
+                                        focus_todo: graph_selected_todo,
                                         arrow_direction,
                                         history_version: graph_history_version,
                                         graph_state_version: graph_state_version,
@@ -1589,7 +1565,7 @@ fn App() -> Element {
                                         on_redo: move |_| redo_graph_last(()),
                                         on_toggle_arrow: move |_| toggle_arrow_direction(()),
                                         on_edit: move |todo| {
-                                            open_modal(ModalState::EditTodo(todo));
+                                            open_modal(ModalState::EditTodo { todo, ai_tab: false });
                                             graph_edit_pending.set(true);
                                         },
                                         on_toggle: move |id| {
@@ -1631,7 +1607,8 @@ fn App() -> Element {
                                             });
                                         },
                                         on_delete_task: move |id| delete_todo(id),
-                                        on_view_notes: move |todo| {
+                                        on_view_notes: move |todo: Todo| {
+                                            graph_selected_todo.set(Some(todo.id));
                                             open_modal(ModalState::TaskOverview(todo));
                                         },
                                     }
@@ -1733,9 +1710,11 @@ fn App() -> Element {
                                                                         prerequisite_count: prerequisite_count,
                                                                         dependent_count: dependent_count,
                                                                         ai_latest: latest_run_for_task(&ai_runs, todo.id).cloned(),
+                                                                        ai_risk: latest_ai_run(&ai_runs, todo.id, AiTrigger::Risk).cloned(),
+                                                                        ai_due: latest_ai_run(&ai_runs, todo.id, AiTrigger::Due).cloned(),
                                                                         ai_configured: ai_actions.iter().any(|action| action.todo_id == todo.id && action.enabled),
                                                                         on_toggle: move |id| toggle_todo(id),
-                                                                        on_edit: move |todo| open_modal(ModalState::EditTodo(todo)),
+                                                                        on_edit: move |todo| open_modal(ModalState::EditTodo { todo, ai_tab: false }),
                                                                         on_view_notes: move |todo| open_modal(ModalState::ViewNotes(todo)),
                                                                         on_delete: move |id| delete_todo(id),
                                                                     }
@@ -1766,11 +1745,16 @@ fn App() -> Element {
                             if !modal_busy() {
                                 modal.set(None);
                                 modal_error.set(None);
+                                graph_selected_todo.set(None);
                                 graph_edit_pending.set(false);
                                 graph_create_position.set(None);
                             }
                         },
-                        on_edit_todo: move |todo| open_modal(ModalState::EditTodo(todo)),
+                        on_edit_todo: move |todo| open_modal(ModalState::EditTodo { todo, ai_tab: false }),
+                        on_open_todo: move |todo: Todo| {
+                            graph_selected_todo.set(Some(todo.id));
+                            open_modal(ModalState::TaskOverview(todo));
+                        },
                         on_save_todo: move |input| save_todo(input),
                         on_delete_todo: move |id| delete_todo(id),
                         on_save_list: move |values| save_list(values),
@@ -1783,7 +1767,8 @@ fn App() -> Element {
                         },
                         ai_actions: ai_actions.clone(),
                         ai_runs: ai_runs.clone(),
-                        on_open_ai_actions: open_ai_actions,
+                        ai_busy: ai_modal_busy(),
+                        ai_error: ai_modal_error(),
                         on_run_ai_action: run_ai_action,
                         on_created_todo: move |new_id| {
                             modal.set(None);
@@ -1934,29 +1919,6 @@ fn App() -> Element {
                                 storage_modal_open.set(false);
                                 storage_error.set(None);
                             },
-                        }
-                    }
-                }
-
-                if let Some(task) = ai_modal_task {
-                    {
-                        let task_id = task.id;
-                        rsx! {
-                            AiActionsModal {
-                                key: "ai-actions-{task_id}",
-                                todo: task,
-                                risk_action: ai_modal_risk,
-                                due_action: ai_modal_due,
-                                runs: ai_runs.clone(),
-                                busy: ai_modal_busy(),
-                                error: ai_modal_error(),
-                                on_save: save_ai_actions,
-                                on_run: move |trigger| run_ai_action((task_id, trigger)),
-                                on_close: move |_| {
-                                    ai_modal_task_id.set(None);
-                                    ai_modal_error.set(None);
-                                },
-                            }
                         }
                     }
                 }

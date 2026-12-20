@@ -2,16 +2,17 @@ use dioxus::prelude::*;
 use std::collections::HashMap;
 
 use super_todo_core::{
-    clean_color, clean_list_name, clean_todo_fields, direct_dependents, would_create_cycle,
-    AiTrigger, AppSnapshot, CreateTodoInput, GraphArrowDirection, Priority, RestoreTodoInput,
-    TaskAiAction, TaskAiRun, Todo, TodoCompletionState, TodoDependency, TodoList, UpdateTodoInput,
-    LIST_NAME_MAX_CHARS, NOTES_MAX_CHARS, TITLE_MAX_CHARS,
+    clean_color, clean_list_name, clean_todo_fields, direct_dependencies, direct_dependents,
+    is_at_risk, would_create_cycle, AiTrigger, AppSnapshot, CreateTodoInput, GraphArrowDirection,
+    Priority, RestoreTodoInput, SaveTaskAiActionsInput, TaskAiAction, TaskAiRun, Todo,
+    TodoCompletionState, TodoDependency, TodoList, UpdateTodoInput, LIST_NAME_MAX_CHARS,
+    NOTES_MAX_CHARS, TITLE_MAX_CHARS,
 };
 
 use crate::api;
 use crate::components::ai_action_modal::{
-    find_ai_action, latest_ai_run, run_meta_label, status_class, status_label,
-    trigger_date_label, trigger_label,
+    find_ai_action, latest_ai_run, run_meta_label, status_class, status_label, trigger_date_label,
+    trigger_label, AiActionsDraft, AiActionsPanel,
 };
 use crate::components::date_field::DateField;
 use crate::components::graph::DependencyChange;
@@ -26,7 +27,7 @@ const PALETTE: [&str; 7] = [
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModalState {
-    EditTodo(Todo),
+    EditTodo { todo: Todo, ai_tab: bool },
     CreateTodo { list_id: i64 },
     ViewNotes(Todo),
     /// Graph-only dialog showing a task's title, notes and both dates.
@@ -130,7 +131,8 @@ pub fn ModalHost(
     server_error: Option<String>,
     on_close: EventHandler<()>,
     on_edit_todo: EventHandler<Todo>,
-    on_save_todo: EventHandler<UpdateTodoInput>,
+    on_open_todo: EventHandler<Todo>,
+    on_save_todo: EventHandler<(UpdateTodoInput, Option<SaveTaskAiActionsInput>)>,
     on_delete_todo: EventHandler<i64>,
     on_save_list: EventHandler<ListFormValues>,
     on_confirm_delete_list: EventHandler<TodoList>,
@@ -140,11 +142,12 @@ pub fn ModalHost(
     on_created_todo: EventHandler<i64>,
     ai_actions: Vec<TaskAiAction>,
     ai_runs: Vec<TaskAiRun>,
-    on_open_ai_actions: EventHandler<i64>,
+    ai_busy: bool,
+    ai_error: Option<String>,
     on_run_ai_action: EventHandler<(i64, AiTrigger)>,
 ) -> Element {
     match modal {
-        ModalState::EditTodo(todo) => {
+        ModalState::EditTodo { todo, ai_tab } => {
             let key = format!("edit-todo-{}", todo.id);
             rsx! {
                 EditTodoModal {
@@ -157,12 +160,15 @@ pub fn ModalHost(
                     ai_runs: ai_runs,
                     today: today,
                     busy: busy,
+                    ai_busy: ai_busy,
+                    ai_error: ai_error,
+                    initial_ai_tab: ai_tab,
                     server_error: server_error,
                     on_close: on_close,
                     on_save: on_save_todo,
                     on_delete: on_delete_todo,
                     on_snapshot: on_snapshot,
-                    on_open_ai_actions: on_open_ai_actions,
+                    on_run_ai_action: on_run_ai_action,
                 }
             }
         }
@@ -196,19 +202,21 @@ pub fn ModalHost(
             }
         }
         ModalState::TaskOverview(todo) => {
-            let key = format!("task-overview-{}", todo.id);
+            let key = "task-overview";
             let todo_for_edit = todo.clone();
             rsx! {
                 TaskOverviewModal {
                     key: "{key}",
                     todo: todo.clone(),
+                    lists: lists.clone(),
+                    todos: todos.clone(),
+                    dependencies: dependencies.clone(),
                     today: today.clone(),
                     ai_actions: ai_actions.clone(),
                     ai_runs: ai_runs.clone(),
                     on_close: on_close,
                     on_edit: move |_| on_edit_todo.call(todo_for_edit.clone()),
-                    on_open_ai_actions: on_open_ai_actions,
-                    on_run_ai_action: on_run_ai_action,
+                    on_open_todo: on_open_todo,
                 }
             }
         }
@@ -634,17 +642,91 @@ fn NotesViewerModal(
 #[component]
 fn TaskOverviewModal(
     todo: Todo,
+    lists: Vec<TodoList>,
+    todos: Vec<Todo>,
+    dependencies: Vec<TodoDependency>,
     today: String,
     ai_actions: Vec<TaskAiAction>,
     ai_runs: Vec<TaskAiRun>,
     on_close: EventHandler<()>,
     on_edit: EventHandler<()>,
-    on_open_ai_actions: EventHandler<i64>,
-    on_run_ai_action: EventHandler<(i64, AiTrigger)>,
+    on_open_todo: EventHandler<Todo>,
 ) -> Element {
     let todo_id = todo.id;
     let clean = crate::richtext::sanitize(&todo.notes);
     let has_notes = !clean.trim().is_empty();
+    let mut active_tab = use_signal(|| 0u8);
+
+    let prerequisites: Vec<Todo> = direct_dependencies(todo_id, &dependencies)
+        .into_iter()
+        .filter_map(|id| todos.iter().find(|item| item.id == id).cloned())
+        .collect();
+    let dependents: Vec<Todo> = direct_dependents(todo_id, &dependencies)
+        .into_iter()
+        .filter_map(|id| todos.iter().find(|item| item.id == id).cloned())
+        .collect();
+    let blocked_names: Vec<String> = prerequisites
+        .iter()
+        .filter(|item| !item.completed)
+        .map(|item| item.title.clone())
+        .collect();
+    let blocked_count = blocked_names.len();
+    let status_sentence = if todo.completed {
+        let done_at = todo
+            .completed_at
+            .map(date::format_completed)
+            .unwrap_or_else(|| tr("已完成", "Done").to_string());
+        if dependents.is_empty() {
+            format!("{done_at}.")
+        } else {
+            tf(
+                format!("{done_at}，已解锁 {} 个后续任务。", dependents.len()),
+                format!(
+                    "{done_at}, unlocking {} following task{}.",
+                    dependents.len(),
+                    if dependents.len() == 1 { "" } else { "s" }
+                ),
+            )
+        }
+    } else if blocked_count > 0 {
+        tf(
+            format!(
+                "还在等待 {blocked_count} 项前置任务：{}。",
+                blocked_names.join("、")
+            ),
+            format!(
+                "Still waiting on {blocked_count} prerequisite{}: {}.",
+                if blocked_count == 1 { "" } else { "s" },
+                blocked_names.join(", ")
+            ),
+        )
+    } else if todo.external {
+        tr(
+            "外部任务：依赖其他人或外部条件，需要等待对方推进。",
+            "External task: waits on other people or outside conditions.",
+        )
+        .to_string()
+    } else if !prerequisites.is_empty() {
+        tr(
+            "所有前置任务都已完成，可以开始处理。",
+            "All prerequisites are done; this task can start.",
+        )
+        .to_string()
+    } else {
+        tr(
+            "没有前置依赖，可以随时开始。",
+            "No prerequisites; it can start anytime.",
+        )
+        .to_string()
+    };
+    let at_risk = is_at_risk(&todo, &today);
+    let project_name = |list_id: i64| {
+        lists
+            .iter()
+            .find(|list| list.id == list_id)
+            .map(|list| list.name.clone())
+            .unwrap_or_else(|| tr("未分组", "Ungrouped").to_string())
+    };
     let date_label = |value: &Option<String>| {
         value
             .as_deref()
@@ -676,6 +758,37 @@ fn TaskOverviewModal(
                     }
                 }
 
+                div { class: "edit-tabs task-overview-tabs", role: "tablist", aria_label: tr("任务概况分区", "Task overview sections"),
+                    button {
+                        r#type: "button",
+                        role: "tab",
+                        class: if active_tab() == 0 { "edit-tab active" } else { "edit-tab" },
+                        aria_selected: if active_tab() == 0 { "true" } else { "false" },
+                        onclick: move |_| active_tab.set(0),
+                        Icon { name: "edit", size: 14 }
+                        span { {tr("任务信息", "Details")} }
+                    }
+                    button {
+                        r#type: "button",
+                        role: "tab",
+                        class: if active_tab() == 1 { "edit-tab active" } else { "edit-tab" },
+                        aria_selected: if active_tab() == 1 { "true" } else { "false" },
+                        onclick: move |_| active_tab.set(1),
+                        Icon { name: "git-branch", size: 14 }
+                        span { {tr("状态与依赖", "Status & dependencies")} }
+                    }
+                    button {
+                        r#type: "button",
+                        role: "tab",
+                        class: if active_tab() == 2 { "edit-tab active" } else { "edit-tab" },
+                        aria_selected: if active_tab() == 2 { "true" } else { "false" },
+                        onclick: move |_| active_tab.set(2),
+                        Icon { name: "sparkle", size: 14 }
+                        span { {t("ai.title")} }
+                    }
+                }
+
+                if active_tab() == 0 {
                 div { class: "task-overview-fields",
                     div { class: "task-overview-field",
                         span { class: "task-overview-label", {tr("任务标题", "Title")} }
@@ -699,7 +812,130 @@ fn TaskOverviewModal(
                         }
                     }
                 }
+                }
 
+                if active_tab() == 1 {
+                div { class: "task-overview-fields task-overview-deps-fields",
+                        div { class: "task-overview-deps-body task-overview-deps-panel",
+                            p { class: "inspector-summary task-overview-summary", "{status_sentence}" }
+                            if let Some(risk) = todo.risk_date.as_deref().filter(|value| !value.trim().is_empty()) {
+                                div { class: if at_risk { "inspector-risk at-risk" } else { "inspector-risk" },
+                                    Icon { name: "alert", size: 13 }
+                                    span { {tf(format!("风险阈值：{risk}"), format!("Risk threshold: {risk}"))} }
+                                    if at_risk {
+                                        span { class: "inspector-risk-tag", "{date::risk_pill(risk, &today)}" }
+                                    } else {
+                                        span { class: "inspector-risk-note", {tr("尚未超期", "Not overdue yet")} }
+                                    }
+                                }
+                            }
+                            div { class: "inspector-relations task-overview-relations",
+                                div { class: "relation-col",
+                                    div { class: "relation-label",
+                                        {tf(format!("前置任务 · {}", prerequisites.len()), format!("Prerequisites · {}", prerequisites.len()))}
+                                    }
+                                    if prerequisites.is_empty() {
+                                        span { class: "relation-empty", {tr("无，可直接开始", "None, ready to start")} }
+                                    }
+                                    for pre in prerequisites {
+                                        {
+                                            let done = pre.completed;
+                                            let other = pre.list_id != todo.list_id;
+                                            let project = project_name(pre.list_id);
+                                            let class = match (other, done) {
+                                                (false, true) => "relation-chip done",
+                                                (false, false) => "relation-chip blocked",
+                                                (true, true) => "relation-chip external done",
+                                                (true, false) => "relation-chip external blocked",
+                                            };
+                                            let key = format!("overview-pre-{}", pre.id);
+                                            let title_attr = if other {
+                                                tf(
+                                                    format!("{} · 属于「{}」", pre.title, project),
+                                                    format!("{} · belongs to \"{}\"", pre.title, project),
+                                                )
+                                            } else {
+                                                pre.title.clone()
+                                            };
+                                            let short = shorten(&pre.title, 18);
+                                            let open_todo = pre.clone();
+                                            rsx! {
+                                                button {
+                                                    key: "{key}",
+                                                    r#type: "button",
+                                                    class: "{class}",
+                                                    title: "{title_attr}",
+                                                    onclick: move |_| on_open_todo.call(open_todo.clone()),
+                                                    if done {
+                                                        Icon { name: "check", size: 11 }
+                                                    } else {
+                                                        Icon { name: "lock", size: 11 }
+                                                    }
+                                                    span { class: "relation-chip-title", "{short}" }
+                                                    if other {
+                                                        span { class: "relation-chip-project", "{project}" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                div { class: "relation-divider", Icon { name: "arrow-right", size: 16 } }
+                                div { class: "relation-col",
+                                    div { class: "relation-label",
+                                        {tf(format!("后续任务 · {}", dependents.len()), format!("Dependents · {}", dependents.len()))}
+                                    }
+                                    if dependents.is_empty() {
+                                        span { class: "relation-empty", {tr("暂无任务依赖它", "Nothing depends on it yet")} }
+                                    }
+                                    for dep in dependents {
+                                        {
+                                            let done = dep.completed;
+                                            let other = dep.list_id != todo.list_id;
+                                            let project = project_name(dep.list_id);
+                                            let class = match (other, done) {
+                                                (false, true) => "relation-chip done",
+                                                (false, false) => "relation-chip",
+                                                (true, true) => "relation-chip external done",
+                                                (true, false) => "relation-chip external",
+                                            };
+                                            let key = format!("overview-dep-{}", dep.id);
+                                            let title_attr = if other {
+                                                tf(
+                                                    format!("{} · 属于「{}」", dep.title, project),
+                                                    format!("{} · belongs to \"{}\"", dep.title, project),
+                                                )
+                                            } else {
+                                                dep.title.clone()
+                                            };
+                                            let short = shorten(&dep.title, 18);
+                                            let open_todo = dep.clone();
+                                            rsx! {
+                                                button {
+                                                    key: "{key}",
+                                                    r#type: "button",
+                                                    class: "{class}",
+                                                    title: "{title_attr}",
+                                                    onclick: move |_| on_open_todo.call(open_todo.clone()),
+                                                    if done {
+                                                        Icon { name: "check", size: 11 }
+                                                    } else {
+                                                        Icon { name: "arrow-right", size: 11 }
+                                                    }
+                                                    span { class: "relation-chip-title", "{short}" }
+                                                    if other {
+                                                        span { class: "relation-chip-project", "{project}" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                }
+                }
+                if active_tab() == 2 {
                 div { class: "task-detail-ai",
                     div { class: "task-detail-ai-head",
                         div {
@@ -708,12 +944,6 @@ fn TaskOverviewModal(
                                 span { {t("ai.title")} }
                                 small { {t("ai.section.subtitle")} }
                             }
-                        }
-                        button {
-                            r#type: "button",
-                            class: "ai-link-btn",
-                            onclick: move |_| on_open_ai_actions.call(todo_id),
-                            {t("ai.configure_arrow")}
                         }
                     }
                     for trigger in [AiTrigger::Risk, AiTrigger::Due] {
@@ -770,27 +1000,6 @@ fn TaskOverviewModal(
                                             if !run.error.trim().is_empty() {
                                                 pre { class: "task-detail-ai-error", "{run.error}" }
                                             }
-                                            div { class: "task-detail-ai-links",
-                                                if enabled {
-                                                    {
-                                                        let run_id = todo_id;
-                                                        rsx! {
-                                                            button {
-                                                                r#type: "button",
-                                                                class: "ai-link-btn",
-                                                                disabled: run.status.is_active(),
-                                                                onclick: move |_| on_run_ai_action.call((run_id, trigger)),
-                                                                if run.status.is_active() {
-                                                                    {t("ai.running_now")}
-                                                                } else {
-                                                                    {t("ai.run_now")}
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                span { class: "ai-result-recorded", {t("ai.result.recorded")} }
-                                            }
                                         }
                                     } else if enabled {
                                         div { class: "task-detail-ai-pending",
@@ -800,12 +1009,6 @@ fn TaskOverviewModal(
                                     } else {
                                         div { class: "task-detail-ai-off",
                                             span {{ t_args("ai.result.disabled_hint", &[trigger_label(trigger).to_string()]) }}
-                                            button {
-                                                r#type: "button",
-                                                class: "ai-link-btn",
-                                                onclick: move |_| on_open_ai_actions.call(todo_id),
-                                                {t("ai.go_configure")}
-                                            }
                                         }
                                     }
                                 }
@@ -813,14 +1016,13 @@ fn TaskOverviewModal(
                         }
                     }
                 }
+                }
 
                 div { class: "rich-footer",
                     span { class: "rich-count-wrap", {tr("只读预览", "Read-only preview")} }
                     div { class: "rich-footer-actions",
                         button { r#type: "button", class: "btn-secondary", onclick: close,
                             {tr("关闭", "Close")} }
-                        button { r#type: "button", class: "btn-secondary", onclick: move |_| on_open_ai_actions.call(todo_id),
-                            {t("ai.configure")} }
                         button { r#type: "button", class: "btn-primary", onclick: move |_| on_edit.call(()),
                             {tr("编辑任务", "Edit task")} }
                     }
@@ -840,12 +1042,15 @@ fn EditTodoModal(
     ai_runs: Vec<TaskAiRun>,
     today: String,
     busy: bool,
+    ai_busy: bool,
+    ai_error: Option<String>,
+    initial_ai_tab: bool,
     server_error: Option<String>,
     on_close: EventHandler<()>,
-    on_save: EventHandler<UpdateTodoInput>,
+    on_save: EventHandler<(UpdateTodoInput, Option<SaveTaskAiActionsInput>)>,
     on_delete: EventHandler<i64>,
     on_snapshot: EventHandler<AppSnapshot>,
-    on_open_ai_actions: EventHandler<i64>,
+    on_run_ai_action: EventHandler<(i64, AiTrigger)>,
 ) -> Element {
     let todo_id = todo.id;
     let todo_completed = todo.completed;
@@ -878,6 +1083,7 @@ fn EditTodoModal(
     let mut creating_task = use_signal(|| false);
     let mut form_error = use_signal(|| None::<String>);
     let mut confirming_delete = use_signal(|| false);
+    let mut edit_tab = use_signal(|| if initial_ai_tab { 1u8 } else { 0u8 });
 
     use_effect(move || focus_selector_if_desktop("#edit-title"));
 
@@ -990,16 +1196,30 @@ fn EditTodoModal(
         "dep-candidate dep-create dep-create-prompt"
     };
     let lists_for_child = lists.clone();
-    let ai_risk_enabled = find_ai_action(&ai_actions, todo_id, AiTrigger::Risk)
-        .is_some_and(|action| action.enabled);
-    let ai_due_enabled = find_ai_action(&ai_actions, todo_id, AiTrigger::Due)
-        .is_some_and(|action| action.enabled);
-    let ai_risk_status = latest_ai_run(&ai_runs, todo_id, AiTrigger::Risk)
-        .map(|run| (status_label(run.status), status_class(run.status)));
-    let ai_due_status = latest_ai_run(&ai_runs, todo_id, AiTrigger::Due)
-        .map(|run| (status_label(run.status), status_class(run.status)));
-    let ai_risk_when = trigger_date_label(todo.risk_date.as_deref(), AiTrigger::Risk);
-    let ai_due_when = trigger_date_label(todo.due_date.as_deref(), AiTrigger::Due);
+    let ai_saved = AiActionsDraft::from_actions(
+        find_ai_action(&ai_actions, todo_id, AiTrigger::Risk),
+        find_ai_action(&ai_actions, todo_id, AiTrigger::Due),
+    );
+    let ai_draft = use_signal({
+        let initial = ai_saved.clone();
+        move || initial
+    });
+    let ai_risk_date = {
+        let value = risk_date();
+        if value.trim().is_empty() {
+            None
+        } else {
+            Some(value)
+        }
+    };
+    let ai_due_date = {
+        let value = due_date();
+        if value.trim().is_empty() {
+            None
+        } else {
+            Some(value)
+        }
+    };
     rsx! {
         div {
             class: "modal-overlay",
@@ -1020,6 +1240,27 @@ fn EditTodoModal(
                     }
                 }
 
+                div { class: "edit-tabs", role: "tablist", aria_label: tr("编辑任务分区", "Edit task sections"),
+                    button {
+                        r#type: "button",
+                        role: "tab",
+                        class: if edit_tab() == 0 { "edit-tab active" } else { "edit-tab" },
+                        aria_selected: if edit_tab() == 0 { "true" } else { "false" },
+                        onclick: move |_| edit_tab.set(0),
+                        Icon { name: "edit", size: 14 }
+                        span { {tr("任务信息", "Details")} }
+                    }
+                    button {
+                        r#type: "button",
+                        role: "tab",
+                        class: if edit_tab() == 1 { "edit-tab active" } else { "edit-tab" },
+                        aria_selected: if edit_tab() == 1 { "true" } else { "false" },
+                        onclick: move |_| edit_tab.set(1),
+                        Icon { name: "sparkle", size: 14 }
+                        span { {t("ai.title")} }
+                    }
+                }
+
                 form {
                     class: "modal-form",
                     onsubmit: move |event| {
@@ -1031,22 +1272,32 @@ fn EditTodoModal(
                         match clean_todo_fields(&title(), &notes(), due_opt, risk_opt) {
                             Ok(clean) => {
                                 form_error.set(None);
-                                on_save.call(UpdateTodoInput {
-                                    id: todo_id,
-                                    title: clean.title,
-                                    notes: clean.notes,
-                                    priority: priority(),
-                                    due_date: clean.due_date,
-                                    risk_date: clean.risk_date,
-                                    external: external(),
-                                    list_id: list_id(),
-                                    depends_on_ids: Some(depends_on()),
-                                });
+                                let current_ai = ai_draft();
+                                let ai_input = if current_ai != ai_saved {
+                                    Some(current_ai.to_input(todo_id))
+                                } else {
+                                    None
+                                };
+                                on_save.call((
+                                    UpdateTodoInput {
+                                        id: todo_id,
+                                        title: clean.title,
+                                        notes: clean.notes,
+                                        priority: priority(),
+                                        due_date: clean.due_date,
+                                        risk_date: clean.risk_date,
+                                        external: external(),
+                                        list_id: list_id(),
+                                        depends_on_ids: Some(depends_on()),
+                                    },
+                                    ai_input,
+                                ));
                             }
                             Err(message) => form_error.set(Some(message)),
                         }
                     },
 
+                    if edit_tab() == 0 {
                     div { class: "field",
                         label { class: "field-label", r#for: "edit-title", {tr("任务标题", "Title")} }
                         div { class: "title-input-wrap",
@@ -1200,47 +1451,6 @@ fn EditTodoModal(
                                         format!("{} priority", priority_label(level)),
                                     )} }
                                 }
-                            }
-                        }
-                    }
-
-                    div { class: "ai-entry-card",
-                        div { class: "ai-entry-head",
-                            div { class: "ai-entry-title",
-                                Icon { name: "sparkle", size: 15 }
-                                span { {t("ai.title")} }
-                            }
-                            button {
-                                r#type: "button",
-                                class: "ai-link-btn",
-                                onclick: move |_| on_open_ai_actions.call(todo_id),
-                                {t("ai.configure_arrow")}
-                            }
-                        }
-                        div { class: "ai-entry-row",
-                            div {
-                                div { class: "ai-entry-name", {trigger_label(AiTrigger::Risk)} }
-                                div { class: "ai-entry-time", "{ai_risk_when}" }
-                            }
-                            if let Some((label, class)) = ai_risk_status {
-                                span { class: "pill ai-pill {class}", "{label}" }
-                            } else if ai_risk_enabled {
-                                span { class: "pill ai-pill ai-pending", {t("ai.result.enabled_waiting")} }
-                            } else {
-                                span { class: "pill ai-pill ai-off", {t("ai.result.disabled")} }
-                            }
-                        }
-                        div { class: "ai-entry-row",
-                            div {
-                                div { class: "ai-entry-name", {trigger_label(AiTrigger::Due)} }
-                                div { class: "ai-entry-time", "{ai_due_when}" }
-                            }
-                            if let Some((label, class)) = ai_due_status {
-                                span { class: "pill ai-pill {class}", "{label}" }
-                            } else if ai_due_enabled {
-                                span { class: "pill ai-pill ai-pending", {t("ai.result.enabled_waiting")} }
-                            } else {
-                                span { class: "pill ai-pill ai-off", {t("ai.result.disabled")} }
                             }
                         }
                     }
@@ -1409,6 +1619,23 @@ fn EditTodoModal(
                                     ),
                                 )} }
                             }
+                        }
+                    }
+                    }
+                    div {
+                        class: if edit_tab() == 1 { "ai-tab-panel" } else { "ai-tab-panel hidden-panel" },
+                        p { class: "ai-tab-hint", {t("ai.intro")} }
+                        AiActionsPanel {
+                            todo_id,
+                            risk_date: ai_risk_date,
+                            due_date: ai_due_date,
+                            draft: ai_draft,
+                            runs: ai_runs.clone(),
+                            busy: ai_busy,
+                            error: ai_error,
+                            on_save: move |_| {},
+                            on_run: move |trigger| on_run_ai_action.call((todo_id, trigger)),
+                            on_cancel: move |_| {},
                         }
                     }
 

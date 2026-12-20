@@ -122,6 +122,41 @@ pub fn run_meta_label(run: &TaskAiRun) -> String {
     t_args("ai.run_meta", &[when, agent])
 }
 
+/// Editable AI action values for a task, kept in the parent so the task dialog
+/// can save them together with the rest of the task.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AiActionsDraft {
+    pub risk_enabled: bool,
+    pub risk_prompt: String,
+    pub due_enabled: bool,
+    pub due_prompt: String,
+}
+
+impl AiActionsDraft {
+    pub fn from_actions(risk: Option<&TaskAiAction>, due: Option<&TaskAiAction>) -> Self {
+        Self {
+            risk_enabled: risk.is_some_and(|action| action.enabled),
+            risk_prompt: risk.map(|action| action.prompt.clone()).unwrap_or_default(),
+            due_enabled: due.is_some_and(|action| action.enabled),
+            due_prompt: due.map(|action| action.prompt.clone()).unwrap_or_default(),
+        }
+    }
+
+    pub fn to_input(&self, todo_id: i64) -> SaveTaskAiActionsInput {
+        SaveTaskAiActionsInput {
+            todo_id,
+            risk: super_todo_core::TaskAiActionInput {
+                enabled: self.risk_enabled,
+                prompt: self.risk_prompt.clone(),
+            },
+            due: super_todo_core::TaskAiActionInput {
+                enabled: self.due_enabled,
+                prompt: self.due_prompt.clone(),
+            },
+        }
+    }
+}
+
 #[component]
 pub fn AiActionsModal(
     todo: Todo,
@@ -134,49 +169,25 @@ pub fn AiActionsModal(
     on_run: EventHandler<AiTrigger>,
     on_close: EventHandler<()>,
 ) -> Element {
-    let todo_id = todo.id;
-    let risk_enabled = use_signal(|| risk_action.as_ref().is_some_and(|action| action.enabled));
-    let risk_prompt = use_signal(|| {
-        risk_action
-            .as_ref()
-            .map(|action| action.prompt.clone())
-            .unwrap_or_default()
-    });
-    let due_enabled = use_signal(|| due_action.as_ref().is_some_and(|action| action.enabled));
-    let due_prompt = use_signal(|| {
-        due_action
-            .as_ref()
-            .map(|action| action.prompt.clone())
-            .unwrap_or_default()
-    });
-    let mut risk_history = use_signal(|| false);
-    let mut due_history = use_signal(|| false);
-
-    let risk_runs: Vec<TaskAiRun> = runs_for(&runs, todo_id, AiTrigger::Risk)
-        .into_iter()
-        .cloned()
-        .collect();
-    let due_runs: Vec<TaskAiRun> = runs_for(&runs, todo_id, AiTrigger::Due)
-        .into_iter()
-        .cloned()
-        .collect();
-
-    let risk_time = trigger_date_label(todo.risk_date.as_deref(), AiTrigger::Risk);
-    let due_time = trigger_date_label(todo.due_date.as_deref(), AiTrigger::Due);
     let task_title = todo.title.clone();
-    let mut risk_signal = risk_enabled;
-    let mut due_signal = due_enabled;
-    let mut risk_prompt_signal = risk_prompt;
-    let mut due_prompt_signal = due_prompt;
-    let close_click = move |_| {
-        if !busy {
-            on_close.call(());
-        }
-    };
+    let saved = AiActionsDraft::from_actions(risk_action.as_ref(), due_action.as_ref());
+    let has_saved = risk_action.is_some() || due_action.is_some();
+    let draft = use_signal({
+        let initial = saved.clone();
+        move || initial
+    });
+    let dirty = draft() != saved;
 
     rsx! {
         div { class: "modal-overlay ai-actions-overlay", role: "presentation",
-            div { class: "modal-backdrop", onclick: close_click }
+            div {
+                class: "modal-backdrop",
+                onclick: move |_| {
+                    if !busy {
+                        on_close.call(());
+                    }
+                },
+            }
             div {
                 class: "modal-card ai-actions-modal",
                 role: "dialog",
@@ -199,10 +210,6 @@ pub fn AiActionsModal(
 
                 p { class: "ai-intro", {t("ai.intro")} }
 
-                if let Some(message) = error.as_ref() {
-                    p { class: "update-error", role: "alert", "{message}" }
-                }
-
                 div { class: "ai-task-context",
                     div { class: "ai-task-context-icon", Icon { name: "sparkle", size: 16 } }
                     div { class: "ai-task-context-copy",
@@ -215,76 +222,171 @@ pub fn AiActionsModal(
                     }
                 }
 
+                AiActionsPanel {
+                    todo_id: todo.id,
+                    risk_date: todo.risk_date.clone(),
+                    due_date: todo.due_date.clone(),
+                    draft,
+                    runs,
+                    busy,
+                    error,
+                    show_footer: true,
+                    show_cancel: true,
+                    dirty,
+                    has_saved,
+                    on_save,
+                    on_run,
+                    on_cancel: move |_| on_close.call(()),
+                }
+            }
+        }
+    }
+}
+
+/// Shared AI action editor: used inside the full AI actions dialog and as a
+/// tab in the task editor so both places configure actions the same way.
+#[component]
+pub fn AiActionsPanel(
+    todo_id: i64,
+    #[props(default)] risk_date: Option<String>,
+    #[props(default)] due_date: Option<String>,
+    draft: Signal<AiActionsDraft>,
+    runs: Vec<TaskAiRun>,
+    busy: bool,
+    error: Option<String>,
+    #[props(default)] show_footer: bool,
+    #[props(default)] show_cancel: bool,
+    #[props(default)] dirty: bool,
+    #[props(default)] has_saved: bool,
+    on_save: EventHandler<SaveTaskAiActionsInput>,
+    on_run: EventHandler<AiTrigger>,
+    on_cancel: EventHandler<()>,
+) -> Element {
+    let mut draft = draft;
+    let mut risk_history = use_signal(|| false);
+    let mut due_history = use_signal(|| false);
+    let mut active_tab = use_signal(|| 0u8);
+
+    let risk_runs: Vec<TaskAiRun> = runs_for(&runs, todo_id, AiTrigger::Risk)
+        .into_iter()
+        .cloned()
+        .collect();
+    let due_runs: Vec<TaskAiRun> = runs_for(&runs, todo_id, AiTrigger::Due)
+        .into_iter()
+        .cloned()
+        .collect();
+
+    let risk_time = trigger_date_label(risk_date.as_deref(), AiTrigger::Risk);
+    let due_time = trigger_date_label(due_date.as_deref(), AiTrigger::Due);
+
+    rsx! {
+        div { class: "ai-panel",
+            if let Some(message) = error.as_ref() {
+                p { class: "update-error", role: "alert", "{message}" }
+            }
+
+            div { class: "ai-trigger-tabs", role: "tablist", aria_label: t("ai.title"),
+                button {
+                    r#type: "button",
+                    role: "tab",
+                    class: if active_tab() == 0 { "ai-trigger-tab active" } else { "ai-trigger-tab" },
+                    aria_selected: if active_tab() == 0 { "true" } else { "false" },
+                    onclick: move |_| active_tab.set(0),
+                    span { class: "ai-kind-icon risk", Icon { name: "alert", size: 15 } }
+                    span { class: "ai-trigger-tab-copy",
+                        span { class: "ai-trigger-tab-name", {trigger_label(AiTrigger::Risk)} }
+                        span { class: "ai-trigger-tab-time", "{risk_time}" }
+                    }
+                    span { class: if draft().risk_enabled { "ai-trigger-tab-dot on" } else { "ai-trigger-tab-dot" } }
+                }
+                button {
+                    r#type: "button",
+                    role: "tab",
+                    class: if active_tab() == 1 { "ai-trigger-tab active" } else { "ai-trigger-tab" },
+                    aria_selected: if active_tab() == 1 { "true" } else { "false" },
+                    onclick: move |_| active_tab.set(1),
+                    span { class: "ai-kind-icon due", Icon { name: "calendar", size: 15 } }
+                    span { class: "ai-trigger-tab-copy",
+                        span { class: "ai-trigger-tab-name", {trigger_label(AiTrigger::Due)} }
+                        span { class: "ai-trigger-tab-time", "{due_time}" }
+                    }
+                    span { class: if draft().due_enabled { "ai-trigger-tab-dot on" } else { "ai-trigger-tab-dot" } }
+                }
+            }
+
+            if active_tab() == 0 {
                 AiActionCard {
                     trigger: AiTrigger::Risk,
                     time_label: risk_time,
-                    enabled: risk_signal(),
-                    prompt: risk_prompt_signal(),
+                    enabled: draft().risk_enabled,
+                    prompt: draft().risk_prompt,
                     runs: risk_runs,
                     busy: busy,
                     history_open: risk_history(),
-                    on_toggle: move |_| risk_signal.toggle(),
-                    on_prompt: move |value: String| risk_prompt_signal.set(value),
+                    on_toggle: move |_| {
+                        let next = !draft().risk_enabled;
+                        draft.write().risk_enabled = next;
+                    },
+                    on_prompt: move |value: String| draft.write().risk_prompt = value,
                     on_run: move |trigger| on_run.call(trigger),
                     on_toggle_history: move |_| risk_history.toggle(),
                 }
-
+            } else {
                 AiActionCard {
                     trigger: AiTrigger::Due,
                     time_label: due_time,
-                    enabled: due_signal(),
-                    prompt: due_prompt_signal(),
+                    enabled: draft().due_enabled,
+                    prompt: draft().due_prompt,
                     runs: due_runs,
                     busy: busy,
                     history_open: due_history(),
-                    on_toggle: move |_| due_signal.toggle(),
-                    on_prompt: move |value: String| due_prompt_signal.set(value),
+                    on_toggle: move |_| {
+                        let next = !draft().due_enabled;
+                        draft.write().due_enabled = next;
+                    },
+                    on_prompt: move |value: String| draft.write().due_prompt = value,
                     on_run: move |trigger| on_run.call(trigger),
                     on_toggle_history: move |_| due_history.toggle(),
                 }
+            }
 
-                div { class: "ai-modal-actions",
-                    div { class: "ai-modal-footnote",
-                        {t("ai.config_hint")}
-                        br {}
-                        {t("ai.delete_hint")}
-                    }
-                    div { class: "ai-modal-buttons",
+            if show_footer {
+            div { class: "ai-modal-actions",
+                div { class: "ai-modal-footnote",
+                    {t("ai.config_hint")}
+                    br {}
+                    {t("ai.delete_hint")}
+                }
+                div { class: "ai-modal-buttons",
+                    if show_cancel {
                         button {
                             r#type: "button",
                             class: "btn-secondary",
                             disabled: busy,
-                            onclick: move |_| on_close.call(()),
+                            onclick: move |_| on_cancel.call(()),
                             {t("ai.cancel")}
                         }
-                        button {
-                            r#type: "button",
-                            class: "btn-primary",
-                            disabled: busy,
-                            onclick: move |_| {
-                                if busy {
-                                    return;
-                                }
-                                on_save.call(SaveTaskAiActionsInput {
-                                    todo_id,
-                                    risk: super_todo_core::TaskAiActionInput {
-                                        enabled: risk_signal(),
-                                        prompt: risk_prompt_signal(),
-                                    },
-                                    due: super_todo_core::TaskAiActionInput {
-                                        enabled: due_signal(),
-                                        prompt: due_prompt_signal(),
-                                    },
-                                });
-                            },
-                            if busy {
-                                {t("ai.saving")}
-                            } else {
-                                {t("ai.save")}
+                    }
+                    button {
+                        r#type: "button",
+                        class: "btn-primary",
+                        disabled: busy || !dirty,
+                        onclick: move |_| {
+                            if busy || !dirty {
+                                return;
                             }
+                            on_save.call(draft().to_input(todo_id));
+                        },
+                        if busy {
+                            {t("ai.saving")}
+                        } else if !dirty && has_saved {
+                            {t("ai.saved")}
+                        } else {
+                            {t("ai.save")}
                         }
                     }
                 }
+            }
             }
         }
     }
