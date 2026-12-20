@@ -1,3 +1,4 @@
+pub mod ai_action_modal;
 pub mod composer;
 pub mod date_field;
 pub mod graph;

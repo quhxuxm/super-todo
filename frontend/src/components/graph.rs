@@ -14,13 +14,14 @@ use dioxus::web::WebEventExt;
 use super_todo_core::{
     critical_path, dependency_ancestors, dependency_descendants, direct_dependencies,
     direct_dependents, external_project_links, is_at_risk, layout_graph_positions_sized,
-    project_graph_scope, GraphArrowDirection, GraphMode, GraphPoint, Todo, TodoDependency,
-    TodoList, NODE_HEIGHT, NODE_WIDTH, ROW_GAP,
+    project_graph_scope, GraphArrowDirection, GraphMode, GraphPoint, TaskAiAction, TaskAiRun, Todo,
+    TodoDependency, TodoList, NODE_HEIGHT, NODE_WIDTH, ROW_GAP,
 };
 
 use crate::api;
+use crate::components::ai_action_modal::{latest_run_for_task, status_class, status_label};
 use crate::components::icons::Icon;
-use crate::i18n::{tf, tr};
+use crate::i18n::{t, tf, tr};
 use crate::{date, shorten};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -939,6 +940,10 @@ struct GraphNodeView {
     external: bool,
     critical: bool,
     critical_dimmed: bool,
+    ai_badge: Option<String>,
+    ai_class: String,
+    ai_title: String,
+    ai_icon: &'static str,
 }
 
 struct ProjectNodeView {
@@ -1081,6 +1086,8 @@ pub fn GraphView(
     all_todos: Vec<Todo>,
     lists: Vec<TodoList>,
     dependencies: Vec<TodoDependency>,
+    ai_actions: Vec<TaskAiAction>,
+    ai_runs: Vec<TaskAiRun>,
     project_id: i64,
     today: String,
     arrow_direction: GraphArrowDirection,
@@ -1109,6 +1116,8 @@ pub fn GraphView(
                 all_todos: all_todos,
                 lists: lists,
                 dependencies: dependencies,
+                ai_actions: ai_actions,
+                ai_runs: ai_runs,
                 project_id: project_id,
                 today: today,
                 can_undo: can_undo,
@@ -1127,6 +1136,8 @@ pub fn GraphView(
             all_todos: all_todos,
             lists: lists,
             dependencies: dependencies,
+            ai_actions: ai_actions,
+            ai_runs: ai_runs,
             project_id: project_id,
             today: today,
             arrow_direction: arrow_direction,
@@ -1157,6 +1168,8 @@ fn GraphListView(
     all_todos: Vec<Todo>,
     lists: Vec<TodoList>,
     dependencies: Vec<TodoDependency>,
+    ai_actions: Vec<TaskAiAction>,
+    ai_runs: Vec<TaskAiRun>,
     project_id: i64,
     today: String,
     can_undo: bool,
@@ -1811,6 +1824,20 @@ fn GraphListView(
                             .collect();
                         let blocked_count = blocked_names.len();
                         let at_risk = is_at_risk(&todo, &today);
+                        let ai_configured = ai_actions
+                            .iter()
+                            .any(|action| action.todo_id == todo_id && action.enabled);
+                        let ai_latest = latest_run_for_task(&ai_runs, todo_id);
+                        let ai_badge = if let Some(run) = ai_latest {
+                            Some((
+                                status_label(run.status).to_string(),
+                                status_class(run.status).to_string(),
+                            ))
+                        } else if ai_configured {
+                            Some((t("ai.row.configured").to_string(), "ai-configured".to_string()))
+                        } else {
+                            None
+                        };
                         let mut row_class = String::from("graph-list-row");
                         if completed {
                             row_class.push_str(" state-completed");
@@ -1957,6 +1984,13 @@ fn GraphListView(
                                             }
                                         }
                                         span { class: "graph-list-title", "{title}" }
+                                        if let Some((label, class)) = ai_badge.as_ref() {
+                                            span { class: "graph-list-ai {class}",
+                                                title: format!("{} · {}", t("ai.title"), label),
+                                                aria_label: format!("{} · {}", t("ai.title"), label),
+                                                Icon { name: "sparkle", size: 11 }
+                                            }
+                                        }
                                         if !cross_projects.is_empty() {
                                             span {
                                                 class: "graph-list-cross",
@@ -2040,6 +2074,8 @@ fn GraphCanvasView(
     all_todos: Vec<Todo>,
     lists: Vec<TodoList>,
     dependencies: Vec<TodoDependency>,
+    ai_actions: Vec<TaskAiAction>,
+    ai_runs: Vec<TaskAiRun>,
     project_id: i64,
     today: String,
     arrow_direction: GraphArrowDirection,
@@ -3375,6 +3411,44 @@ fn GraphCanvasView(
         } else {
             None
         };
+        let ai_configured = ai_actions
+            .iter()
+            .any(|action| action.todo_id == todo.id && action.enabled);
+        let ai_latest = latest_run_for_task(&ai_runs, todo.id);
+        let (ai_badge, ai_class, ai_icon, ai_label) = if let Some(run) = ai_latest {
+            let icon = match run.status {
+                super_todo_core::AiRunStatus::Succeeded => "check",
+                super_todo_core::AiRunStatus::Failed => "alert",
+                _ => "sparkle",
+            };
+            (
+                Some("AI".to_string()),
+                status_class(run.status).to_string(),
+                icon,
+                status_label(run.status).to_string(),
+            )
+        } else if ai_configured {
+            (
+                Some("AI".to_string()),
+                "ai-configured".to_string(),
+                "sparkle",
+                t("ai.row.configured").to_string(),
+            )
+        } else {
+            (None, String::new(), "sparkle", String::new())
+        };
+        let ai_class = if ai_badge.is_some() && at_risk {
+            format!("{ai_class} shifted")
+        } else {
+            ai_class
+        };
+        let ai_title = ai_badge
+            .as_ref()
+            .map(|_| format!("{} · {}", t("ai.title"), ai_label))
+            .unwrap_or_default();
+        if ai_badge.is_some() {
+            class.push_str(" has-ai");
+        }
         node_views.push(GraphNodeView {
             id: todo.id,
             title: todo.title.clone(),
@@ -3396,6 +3470,10 @@ fn GraphCanvasView(
             external: todo.external,
             critical: on_critical,
             critical_dimmed: show_critical && !on_critical,
+            ai_badge,
+            ai_class,
+            ai_title,
+            ai_icon,
         });
     }
 
@@ -5163,6 +5241,15 @@ fn GraphCanvasView(
                                             title: tr("已超过风险阈值", "Past the risk threshold"),
                                             aria_label: tr("风险任务", "At-risk task"),
                                             Icon { name: "alert", size: 12 }
+                                        }
+                                    }
+                                    if let Some(label) = node.ai_badge.as_ref() {
+                                        span {
+                                            class: "node-ai-flag {node.ai_class}",
+                                            title: "{node.ai_title}",
+                                            aria_label: "{node.ai_title}",
+                                            Icon { name: node.ai_icon, size: 10 }
+                                            span { class: "node-ai-flag-text", "{label}" }
                                         }
                                     }
                                     div { class: "node-head",

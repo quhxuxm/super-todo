@@ -4,10 +4,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use super_todo_core::{
-    clean_color, clean_list_name, clean_todo_fields, normalize_datetime, sort_todos, t, t_args,
-    validate_dependency_ids, would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput,
-    GraphArrowDirection, Priority, RestoreCompletionInput, RestoreTodoInput, Todo, TodoDependency,
-    TodoList, ToggleTodoResult, UpdateListInput, UpdateTodoInput, INBOX_LIST_ID,
+    clean_ai_prompt, clean_color, clean_list_name, clean_todo_fields, normalize_datetime,
+    sort_todos, t, t_args, validate_dependency_ids, would_create_cycle, AiRunSource, AiRunStatus,
+    AiTrigger, AppSnapshot, CreateListInput, CreateTodoInput, GraphArrowDirection, Priority,
+    RestoreCompletionInput, RestoreTodoInput, SaveTaskAiActionsInput, TaskAiAction,
+    TaskAiActionInput, TaskAiRun, Todo, TodoDependency, TodoList, ToggleTodoResult,
+    UpdateListInput, UpdateTodoInput, INBOX_LIST_ID,
 };
 
 const DEFAULT_LISTS: [(i64, &str, &str, i64); 3] = [
@@ -61,9 +63,41 @@ CREATE TABLE IF NOT EXISTS app_settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS task_ai_actions (
+    todo_id      INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+    trigger_kind TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due')),
+    enabled      INTEGER NOT NULL DEFAULT 0,
+    prompt       TEXT    NOT NULL DEFAULT '',
+    updated_at   INTEGER NOT NULL,
+    PRIMARY KEY (todo_id, trigger_kind)
+);
+
+CREATE TABLE IF NOT EXISTS task_ai_runs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    todo_id       INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+    trigger_kind  TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due')),
+    source        TEXT    NOT NULL DEFAULT 'trigger' CHECK (source IN ('trigger', 'manual')),
+    scheduled_for TEXT,
+    status        TEXT    NOT NULL DEFAULT 'pending'
+                  CHECK (status IN ('pending', 'running', 'succeeded', 'failed', 'cancelled')),
+    prompt        TEXT    NOT NULL DEFAULT '',
+    result        TEXT    NOT NULL DEFAULT '',
+    error         TEXT    NOT NULL DEFAULT '',
+    agent         TEXT    NOT NULL DEFAULT '',
+    created_at    INTEGER NOT NULL,
+    started_at    INTEGER,
+    finished_at   INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_ai_runs_todo ON task_ai_runs(todo_id);
+CREATE INDEX IF NOT EXISTS idx_task_ai_runs_status ON task_ai_runs(status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_ai_runs_trigger_unique
+    ON task_ai_runs(todo_id, trigger_kind, scheduled_for)
+    WHERE source = 'trigger' AND scheduled_for IS NOT NULL;
 "#;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 const TODO_COLUMNS: &str =
     "id, title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date, external";
@@ -233,6 +267,8 @@ impl Database {
         sort_todos(&mut todos);
 
         let dependencies = self.load_dependencies()?;
+        let ai_actions = self.load_ai_actions()?;
+        let ai_runs = self.load_ai_runs()?;
         let arrow_direction = self
             .setting("arrowDirection")?
             .as_deref()
@@ -245,7 +281,278 @@ impl Database {
             dependencies,
             arrow_direction,
             graph_state: self.setting("graphState")?.unwrap_or_default(),
+            ai_actions,
+            ai_runs,
         })
+    }
+
+    // ----------------------------------------------------------- AI actions
+
+    pub fn save_task_ai_actions(
+        &mut self,
+        input: SaveTaskAiActionsInput,
+    ) -> Result<AppSnapshot, String> {
+        let risk_prompt = clean_ai_prompt(input.risk.enabled, &input.risk.prompt)?;
+        let due_prompt = clean_ai_prompt(input.due.enabled, &input.due.prompt)?;
+        self.ensure_task_exists(input.todo_id)?;
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let mut changed = false;
+        changed |= upsert_ai_action_tx(
+            &tx,
+            input.todo_id,
+            AiTrigger::Risk,
+            input.risk.enabled,
+            risk_prompt,
+            now,
+        )?;
+        changed |= upsert_ai_action_tx(
+            &tx,
+            input.todo_id,
+            AiTrigger::Due,
+            input.due.enabled,
+            due_prompt,
+            now,
+        )?;
+        if !input.risk.enabled {
+            changed |= cancel_pending_ai_runs_tx(&tx, input.todo_id, Some(AiTrigger::Risk), now)?;
+        }
+        if !input.due.enabled {
+            changed |= cancel_pending_ai_runs_tx(&tx, input.todo_id, Some(AiTrigger::Due), now)?;
+        }
+        Self::commit_change(tx, changed)?;
+        self.snapshot()
+    }
+
+    pub fn save_task_ai_action(
+        &mut self,
+        todo_id: i64,
+        trigger: AiTrigger,
+        input: TaskAiActionInput,
+    ) -> Result<AppSnapshot, String> {
+        let prompt = clean_ai_prompt(input.enabled, &input.prompt)?;
+        self.ensure_task_exists(todo_id)?;
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let mut changed =
+            upsert_ai_action_tx(&tx, todo_id, trigger, input.enabled, prompt, now)?;
+        if !input.enabled {
+            changed |= cancel_pending_ai_runs_tx(&tx, todo_id, Some(trigger), now)?;
+        }
+        Self::commit_change(tx, changed)?;
+        self.snapshot()
+    }
+
+    pub fn clear_task_ai_action(
+        &mut self,
+        todo_id: i64,
+        trigger: AiTrigger,
+    ) -> Result<AppSnapshot, String> {
+        self.ensure_task_exists(todo_id)?;
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM task_ai_actions WHERE todo_id = ?1 AND trigger_kind = ?2",
+                params![todo_id, trigger.as_str()],
+            )
+            .map_err(db_error)?;
+        let cancelled = cancel_pending_ai_runs_tx(&tx, todo_id, Some(trigger), now)?;
+        Self::commit_change(tx, deleted > 0 || cancelled)?;
+        self.snapshot()
+    }
+
+    /// Creates a new pending AI run. Trigger runs are deduplicated by task,
+    /// trigger and scheduled time; manual runs are always allowed.
+    pub fn create_ai_run(
+        &mut self,
+        todo_id: i64,
+        trigger: AiTrigger,
+        source: AiRunSource,
+        scheduled_for: Option<&str>,
+        prompt: String,
+    ) -> Result<Option<TaskAiRun>, String> {
+        let completed: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT completed FROM todos WHERE id = ?1",
+                [todo_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some(completed) = completed else {
+            return Err(t("db.task.missing").to_string());
+        };
+        if source == AiRunSource::Trigger {
+            if completed != 0 {
+                return Ok(None);
+            }
+            let enabled: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT enabled FROM task_ai_actions
+                     WHERE todo_id = ?1 AND trigger_kind = ?2",
+                    params![todo_id, trigger.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if enabled.unwrap_or(0) == 0 {
+                return Ok(None);
+            }
+        }
+        let prompt = prompt.trim().to_string();
+        if prompt.is_empty() {
+            return Err(t("error.ai.prompt_empty").to_string());
+        }
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO task_ai_runs
+                    (todo_id, trigger_kind, source, scheduled_for, status, prompt,
+                     result, error, agent, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'pending', ?5, '', '', '', ?6)",
+                params![
+                    todo_id,
+                    trigger.as_str(),
+                    source.as_str(),
+                    scheduled_for,
+                    prompt,
+                    now
+                ],
+            )
+            .map_err(db_error)?;
+        if inserted == 0 {
+            return Ok(None);
+        }
+        let run_id: i64 = tx
+            .query_row("SELECT last_insert_rowid()", [], |row| row.get(0))
+            .map_err(db_error)?;
+        Self::commit_change(tx, true)?;
+        Ok(Some(self.load_ai_run(run_id)?))
+    }
+
+    /// Atomically moves a pending run to running and returns its updated row.
+    pub fn claim_ai_run(&mut self, run_id: i64, agent: &str) -> Result<TaskAiRun, String> {
+        let current: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM task_ai_runs WHERE id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some(current) = current else {
+            return Err(t("error.ai.run_missing").to_string());
+        };
+        if current != "pending" {
+            return Err(t("error.ai.run_not_pending").to_string());
+        }
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let updated = tx
+            .execute(
+                "UPDATE task_ai_runs
+                 SET status = 'running', agent = ?1, started_at = ?2
+                 WHERE id = ?3 AND status = 'pending'",
+                params![agent.trim(), now, run_id],
+            )
+            .map_err(db_error)?;
+        if updated == 0 {
+            return Err(t("error.ai.run_not_pending").to_string());
+        }
+        Self::commit_change(tx, true)?;
+        self.load_ai_run(run_id)
+    }
+
+    /// Records the result or failure of a running AI action request.
+    pub fn finish_ai_run(
+        &mut self,
+        run_id: i64,
+        status: AiRunStatus,
+        result: String,
+        error: String,
+        agent: Option<&str>,
+    ) -> Result<TaskAiRun, String> {
+        if !matches!(status, AiRunStatus::Succeeded | AiRunStatus::Failed) {
+            return Err(t("error.ai.invalid_status").to_string());
+        }
+        let current: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM task_ai_runs WHERE id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some(current) = current else {
+            return Err(t("error.ai.run_missing").to_string());
+        };
+        if current != "running" {
+            return Err(t("error.ai.run_not_running").to_string());
+        }
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let updated = tx
+            .execute(
+                "UPDATE task_ai_runs
+                 SET status = ?1, result = ?2, error = ?3,
+                     agent = CASE WHEN ?4 IS NULL OR ?4 = '' THEN agent ELSE ?4 END,
+                     finished_at = ?5
+                 WHERE id = ?6 AND status = 'running'",
+                params![
+                    status.as_str(),
+                    result.trim(),
+                    error.trim(),
+                    agent.map(str::trim).unwrap_or(""),
+                    now,
+                    run_id
+                ],
+            )
+            .map_err(db_error)?;
+        if updated == 0 {
+            return Err(t("error.ai.run_not_running").to_string());
+        }
+        Self::commit_change(tx, true)?;
+        self.load_ai_run(run_id)
+    }
+
+    /// Cancels a pending request. Running requests finish through the executor.
+    pub fn cancel_ai_run(&mut self, run_id: i64) -> Result<TaskAiRun, String> {
+        let current: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM task_ai_runs WHERE id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some(current) = current else {
+            return Err(t("error.ai.run_missing").to_string());
+        };
+        if current != "pending" {
+            return Err(t("error.ai.run_not_pending").to_string());
+        }
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let updated = tx
+            .execute(
+                "UPDATE task_ai_runs
+                 SET status = 'cancelled', finished_at = ?1
+                 WHERE id = ?2 AND status = 'pending'",
+                params![now, run_id],
+            )
+            .map_err(db_error)?;
+        if updated == 0 {
+            return Err(t("error.ai.run_not_pending").to_string());
+        }
+        Self::commit_change(tx, true)?;
+        self.load_ai_run(run_id)
     }
 
     /// Replaces the whole persisted graph canvas state. The JSON is validated
@@ -988,6 +1295,70 @@ impl Database {
             .map_err(db_error)
     }
 
+    fn ensure_task_exists(&self, todo_id: i64) -> Result<(), String> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row("SELECT id FROM todos WHERE id = ?1", [todo_id], |row| row.get(0))
+            .optional()
+            .map_err(db_error)?;
+        if exists.is_some() {
+            Ok(())
+        } else {
+            Err(t("db.task.missing").to_string())
+        }
+    }
+
+    fn load_ai_actions(&self) -> Result<Vec<TaskAiAction>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT todo_id, trigger_kind, enabled, prompt, updated_at
+                 FROM task_ai_actions ORDER BY todo_id ASC, trigger_kind ASC",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let trigger: String = row.get(1)?;
+                Ok(TaskAiAction {
+                    todo_id: row.get(0)?,
+                    trigger: AiTrigger::from_str(&trigger).unwrap_or(AiTrigger::Risk),
+                    enabled: row.get::<_, i64>(2)? != 0,
+                    prompt: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            })
+            .map_err(db_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+    }
+
+    fn load_ai_runs(&self) -> Result<Vec<TaskAiRun>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, todo_id, trigger_kind, source, scheduled_for, status, prompt,
+                        result, error, agent, created_at, started_at, finished_at
+                 FROM task_ai_runs ORDER BY id ASC",
+            )
+            .map_err(db_error)?;
+        let rows = stmt.query_map([], row_to_ai_run).map_err(db_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+    }
+
+    fn load_ai_run(&self, run_id: i64) -> Result<TaskAiRun, String> {
+        self.conn
+            .query_row(
+                "SELECT id, todo_id, trigger_kind, source, scheduled_for, status, prompt,
+                        result, error, agent, created_at, started_at, finished_at
+                 FROM task_ai_runs WHERE id = ?1",
+                [run_id],
+                row_to_ai_run,
+            )
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => t("error.ai.run_missing").to_string(),
+                other => db_error(other),
+            })
+    }
+
     fn load_dependencies(&self) -> Result<Vec<TodoDependency>, String> {
         let mut stmt = self
             .conn
@@ -1129,6 +1500,92 @@ fn row_to_todo(row: &Row<'_>) -> rusqlite::Result<Todo> {
         risk_date: normalize(risk_date),
         external: row.get::<_, i64>(11)? != 0,
     })
+}
+
+fn row_to_ai_run(row: &Row<'_>) -> rusqlite::Result<TaskAiRun> {
+    let trigger: String = row.get(2)?;
+    let source: String = row.get(3)?;
+    let status: String = row.get(5)?;
+    Ok(TaskAiRun {
+        id: row.get(0)?,
+        todo_id: row.get(1)?,
+        trigger: AiTrigger::from_str(&trigger).unwrap_or(AiTrigger::Risk),
+        source: AiRunSource::from_str(&source).unwrap_or(AiRunSource::Trigger),
+        scheduled_for: row.get(4)?,
+        status: AiRunStatus::from_str(&status).unwrap_or(AiRunStatus::Pending),
+        prompt: row.get(6)?,
+        result: row.get(7)?,
+        error: row.get(8)?,
+        agent: row.get(9)?,
+        created_at: row.get(10)?,
+        started_at: row.get(11)?,
+        finished_at: row.get(12)?,
+    })
+}
+
+fn upsert_ai_action_tx(
+    tx: &Transaction<'_>,
+    todo_id: i64,
+    trigger: AiTrigger,
+    enabled: bool,
+    prompt: String,
+    now: i64,
+) -> Result<bool, String> {
+    let existing: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT enabled, prompt FROM task_ai_actions
+             WHERE todo_id = ?1 AND trigger_kind = ?2",
+            params![todo_id, trigger.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let unchanged = existing
+        .as_ref()
+        .is_some_and(|(stored_enabled, stored_prompt)| {
+            *stored_enabled != 0 && enabled && stored_prompt == &prompt
+                || *stored_enabled == 0 && !enabled && stored_prompt == &prompt
+        });
+    if unchanged {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO task_ai_actions
+            (todo_id, trigger_kind, enabled, prompt, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(todo_id, trigger_kind) DO UPDATE SET
+            enabled = excluded.enabled,
+            prompt = excluded.prompt,
+            updated_at = excluded.updated_at",
+        params![todo_id, trigger.as_str(), i64::from(enabled), prompt, now],
+    )
+    .map_err(db_error)?;
+    Ok(true)
+}
+
+fn cancel_pending_ai_runs_tx(
+    tx: &Transaction<'_>,
+    todo_id: i64,
+    trigger: Option<AiTrigger>,
+    now: i64,
+) -> Result<bool, String> {
+    let updated = match trigger {
+        Some(trigger) => tx
+            .execute(
+                "UPDATE task_ai_runs SET status = 'cancelled', finished_at = ?1
+                 WHERE todo_id = ?2 AND trigger_kind = ?3 AND status = 'pending'",
+                params![now, todo_id, trigger.as_str()],
+            )
+            .map_err(db_error)?,
+        None => tx
+            .execute(
+                "UPDATE task_ai_runs SET status = 'cancelled', finished_at = ?1
+                 WHERE todo_id = ?2 AND status = 'pending'",
+                params![now, todo_id],
+            )
+            .map_err(db_error)?,
+    };
+    Ok(updated > 0)
 }
 
 fn now_ms() -> i64 {
@@ -2222,5 +2679,135 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[test]
+    fn ai_actions_save_validate_and_cancel_pending_runs() {
+        let mut db = Database::open_in_memory().unwrap();
+        let task_id = create_task(&mut db, "AI 动作任务");
+        let snapshot = db
+            .save_task_ai_actions(SaveTaskAiActionsInput {
+                todo_id: task_id,
+                risk: TaskAiActionInput {
+                    enabled: true,
+                    prompt: " 分析风险 ".into(),
+                },
+                due: TaskAiActionInput {
+                    enabled: false,
+                    prompt: "".into(),
+                },
+            })
+            .unwrap();
+        assert_eq!(snapshot.ai_actions.len(), 2);
+        let risk = snapshot
+            .ai_actions
+            .iter()
+            .find(|action| action.todo_id == task_id && action.trigger == AiTrigger::Risk)
+            .unwrap();
+        assert!(risk.enabled);
+        assert_eq!(risk.prompt, "分析风险");
+
+        let run = db
+            .create_ai_run(
+                task_id,
+                AiTrigger::Risk,
+                AiRunSource::Trigger,
+                Some("2026-12-18T18:00"),
+                "分析风险".into(),
+            )
+            .unwrap()
+            .expect("first trigger creates run");
+        assert_eq!(run.status, AiRunStatus::Pending);
+        assert!(db
+            .create_ai_run(
+                task_id,
+                AiTrigger::Risk,
+                AiRunSource::Trigger,
+                Some("2026-12-18T18:00"),
+                "分析风险".into(),
+            )
+            .unwrap()
+            .is_none());
+
+        db.save_task_ai_actions(SaveTaskAiActionsInput {
+            todo_id: task_id,
+            risk: TaskAiActionInput {
+                enabled: false,
+                prompt: "分析风险".into(),
+            },
+            due: TaskAiActionInput::default(),
+        })
+        .unwrap();
+        let snapshot = db.snapshot().unwrap();
+        assert_eq!(snapshot.ai_runs[0].status, AiRunStatus::Cancelled);
+
+        let invalid = db.save_task_ai_action(
+            task_id,
+            AiTrigger::Due,
+            TaskAiActionInput {
+                enabled: true,
+                prompt: "   ".into(),
+            },
+        );
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn ai_runs_claim_finish_and_cascade_with_task() {
+        let mut db = Database::open_in_memory().unwrap();
+        let task_id = create_task(&mut db, "执行任务");
+        db.save_task_ai_action(
+            task_id,
+            AiTrigger::Due,
+            TaskAiActionInput {
+                enabled: true,
+                prompt: "总结任务".into(),
+            },
+        )
+        .unwrap();
+        let run = db
+            .create_ai_run(
+                task_id,
+                AiTrigger::Due,
+                AiRunSource::Trigger,
+                Some("2026-12-20T09:00"),
+                "总结任务".into(),
+            )
+            .unwrap()
+            .unwrap();
+        let claimed = db.claim_ai_run(run.id, "codex").unwrap();
+        assert_eq!(claimed.status, AiRunStatus::Running);
+        assert_eq!(claimed.agent, "codex");
+        assert!(db.claim_ai_run(run.id, "other").is_err());
+
+        let finished = db
+            .finish_ai_run(
+                run.id,
+                AiRunStatus::Succeeded,
+                "已完成总结".into(),
+                String::new(),
+                Some("codex"),
+            )
+            .unwrap();
+        assert_eq!(finished.status, AiRunStatus::Succeeded);
+        assert_eq!(finished.result, "已完成总结");
+        assert!(finished.finished_at.is_some());
+        let snapshot = db.snapshot().unwrap();
+        assert_eq!(snapshot.ai_runs[0].result, "已完成总结");
+
+        // Manual runs bypass trigger deduplication and can be created freely.
+        let manual1 = db
+            .create_ai_run(task_id, AiTrigger::Due, AiRunSource::Manual, None, "总结任务".into())
+            .unwrap();
+        let manual2 = db
+            .create_ai_run(task_id, AiTrigger::Due, AiRunSource::Manual, None, "总结任务".into())
+            .unwrap();
+        assert!(manual1.is_some() && manual2.is_some());
+        assert!(db.cancel_ai_run(manual1.unwrap().id).is_ok());
+
+        db.delete_todo(task_id).unwrap();
+        let snapshot = db.snapshot().unwrap();
+        assert!(snapshot.ai_actions.is_empty());
+        assert!(snapshot.ai_runs.is_empty());
     }
 }

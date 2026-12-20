@@ -3,17 +3,21 @@ use std::collections::HashMap;
 
 use super_todo_core::{
     clean_color, clean_list_name, clean_todo_fields, direct_dependents, would_create_cycle,
-    AppSnapshot, CreateTodoInput, GraphArrowDirection, Priority, RestoreTodoInput, Todo,
-    TodoCompletionState, TodoDependency, TodoList, UpdateTodoInput, LIST_NAME_MAX_CHARS,
-    NOTES_MAX_CHARS, TITLE_MAX_CHARS,
+    AiTrigger, AppSnapshot, CreateTodoInput, GraphArrowDirection, Priority, RestoreTodoInput,
+    TaskAiAction, TaskAiRun, Todo, TodoCompletionState, TodoDependency, TodoList, UpdateTodoInput,
+    LIST_NAME_MAX_CHARS, NOTES_MAX_CHARS, TITLE_MAX_CHARS,
 };
 
 use crate::api;
+use crate::components::ai_action_modal::{
+    find_ai_action, latest_ai_run, run_meta_label, status_class, status_label,
+    trigger_date_label, trigger_label,
+};
 use crate::components::date_field::DateField;
 use crate::components::graph::DependencyChange;
 use crate::components::icons::Icon;
 use crate::components::project_menu::{ProjectField, ProjectFilter};
-use crate::i18n::{priority_label, tf, tr};
+use crate::i18n::{priority_label, t, t_args, tf, tr};
 use crate::{date, focus_selector, focus_selector_if_desktop, shorten};
 
 const PALETTE: [&str; 7] = [
@@ -134,6 +138,10 @@ pub fn ModalHost(
     on_confirm_clear: EventHandler<()>,
     on_snapshot: EventHandler<AppSnapshot>,
     on_created_todo: EventHandler<i64>,
+    ai_actions: Vec<TaskAiAction>,
+    ai_runs: Vec<TaskAiRun>,
+    on_open_ai_actions: EventHandler<i64>,
+    on_run_ai_action: EventHandler<(i64, AiTrigger)>,
 ) -> Element {
     match modal {
         ModalState::EditTodo(todo) => {
@@ -145,6 +153,8 @@ pub fn ModalHost(
                     lists: lists,
                     todos: todos,
                     dependencies: dependencies,
+                    ai_actions: ai_actions,
+                    ai_runs: ai_runs,
                     today: today,
                     busy: busy,
                     server_error: server_error,
@@ -152,6 +162,7 @@ pub fn ModalHost(
                     on_save: on_save_todo,
                     on_delete: on_delete_todo,
                     on_snapshot: on_snapshot,
+                    on_open_ai_actions: on_open_ai_actions,
                 }
             }
         }
@@ -192,8 +203,12 @@ pub fn ModalHost(
                     key: "{key}",
                     todo: todo.clone(),
                     today: today.clone(),
+                    ai_actions: ai_actions.clone(),
+                    ai_runs: ai_runs.clone(),
                     on_close: on_close,
                     on_edit: move |_| on_edit_todo.call(todo_for_edit.clone()),
+                    on_open_ai_actions: on_open_ai_actions,
+                    on_run_ai_action: on_run_ai_action,
                 }
             }
         }
@@ -620,9 +635,14 @@ fn NotesViewerModal(
 fn TaskOverviewModal(
     todo: Todo,
     today: String,
+    ai_actions: Vec<TaskAiAction>,
+    ai_runs: Vec<TaskAiRun>,
     on_close: EventHandler<()>,
     on_edit: EventHandler<()>,
+    on_open_ai_actions: EventHandler<i64>,
+    on_run_ai_action: EventHandler<(i64, AiTrigger)>,
 ) -> Element {
+    let todo_id = todo.id;
     let clean = crate::richtext::sanitize(&todo.notes);
     let has_notes = !clean.trim().is_empty();
     let date_label = |value: &Option<String>| {
@@ -680,11 +700,127 @@ fn TaskOverviewModal(
                     }
                 }
 
+                div { class: "task-detail-ai",
+                    div { class: "task-detail-ai-head",
+                        div {
+                            div { class: "task-detail-ai-title",
+                                Icon { name: "sparkle", size: 16 }
+                                span { {t("ai.title")} }
+                                small { {t("ai.section.subtitle")} }
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "ai-link-btn",
+                            onclick: move |_| on_open_ai_actions.call(todo_id),
+                            {t("ai.configure_arrow")}
+                        }
+                    }
+                    for trigger in [AiTrigger::Risk, AiTrigger::Due] {
+                        {
+                            let action = find_ai_action(&ai_actions, todo_id, trigger);
+                            let enabled = action.is_some_and(|action| action.enabled);
+                            let latest = latest_ai_run(&ai_runs, todo_id, trigger).cloned();
+                            let when = trigger_date_label(
+                                match trigger {
+                                    AiTrigger::Risk => todo.risk_date.as_deref(),
+                                    AiTrigger::Due => todo.due_date.as_deref(),
+                                },
+                                trigger,
+                            );
+                            let trigger_key = trigger.as_str();
+                            let kind_class = match trigger {
+                                AiTrigger::Risk => "risk",
+                                AiTrigger::Due => "due",
+                            };
+                            let icon_name = match trigger {
+                                AiTrigger::Risk => "alert",
+                                AiTrigger::Due => "calendar",
+                            };
+                            rsx! {
+                                div { key: "detail-ai-{trigger_key}", class: if latest.as_ref().is_some_and(|run| run.status == super_todo_core::AiRunStatus::Succeeded) { "task-detail-ai-card done" } else { "task-detail-ai-card" },
+                                    div { class: "task-detail-ai-card-head",
+                                        div { class: "ai-kind-icon {kind_class}", Icon { name: icon_name, size: 14 } }
+                                        div { class: "task-detail-ai-card-copy",
+                                            div { class: "ai-action-name", {trigger_label(trigger)} }
+                                            div { class: "ai-action-when", "{when}" }
+                                        }
+                                        if let Some(run) = latest.as_ref() {
+                                            span { class: "pill ai-pill {status_class(run.status)}",
+                                                {status_label(run.status)}
+                                            }
+                                        } else if enabled {
+                                            span { class: "pill ai-pill ai-pending",
+                                                {t("ai.result.enabled_waiting")}
+                                            }
+                                        } else {
+                                            span { class: "pill ai-pill ai-off",
+                                                {t("ai.result.disabled")}
+                                            }
+                                        }
+                                    }
+                                    if let Some(run) = latest.as_ref() {
+                                        div { class: "task-detail-ai-result",
+                                            div { class: "task-detail-ai-meta",
+                                                span { {run_meta_label(run)} }
+                                            }
+                                            if !run.result.trim().is_empty() {
+                                                pre { class: "task-detail-ai-text", "{run.result}" }
+                                            }
+                                            if !run.error.trim().is_empty() {
+                                                pre { class: "task-detail-ai-error", "{run.error}" }
+                                            }
+                                            div { class: "task-detail-ai-links",
+                                                if enabled {
+                                                    {
+                                                        let run_id = todo_id;
+                                                        rsx! {
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "ai-link-btn",
+                                                                disabled: run.status.is_active(),
+                                                                onclick: move |_| on_run_ai_action.call((run_id, trigger)),
+                                                                if run.status.is_active() {
+                                                                    {t("ai.running_now")}
+                                                                } else {
+                                                                    {t("ai.run_now")}
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                span { class: "ai-result-recorded", {t("ai.result.recorded")} }
+                                            }
+                                        }
+                                    } else if enabled {
+                                        div { class: "task-detail-ai-pending",
+                                            Icon { name: "sparkle", size: 13 }
+                                            span { {t("ai.result.enabled_waiting")} }
+                                        }
+                                    } else {
+                                        div { class: "task-detail-ai-off",
+                                            span {{ t_args("ai.result.disabled_hint", &[trigger_label(trigger).to_string()]) }}
+                                            button {
+                                                r#type: "button",
+                                                class: "ai-link-btn",
+                                                onclick: move |_| on_open_ai_actions.call(todo_id),
+                                                {t("ai.go_configure")}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 div { class: "rich-footer",
                     span { class: "rich-count-wrap", {tr("只读预览", "Read-only preview")} }
                     div { class: "rich-footer-actions",
                         button { r#type: "button", class: "btn-secondary", onclick: close,
                             {tr("关闭", "Close")} }
+                        button { r#type: "button", class: "btn-secondary", onclick: move |_| on_open_ai_actions.call(todo_id),
+                            {t("ai.configure")} }
                         button { r#type: "button", class: "btn-primary", onclick: move |_| on_edit.call(()),
                             {tr("编辑任务", "Edit task")} }
                     }
@@ -700,6 +836,8 @@ fn EditTodoModal(
     lists: Vec<TodoList>,
     todos: Vec<Todo>,
     dependencies: Vec<TodoDependency>,
+    ai_actions: Vec<TaskAiAction>,
+    ai_runs: Vec<TaskAiRun>,
     today: String,
     busy: bool,
     server_error: Option<String>,
@@ -707,6 +845,7 @@ fn EditTodoModal(
     on_save: EventHandler<UpdateTodoInput>,
     on_delete: EventHandler<i64>,
     on_snapshot: EventHandler<AppSnapshot>,
+    on_open_ai_actions: EventHandler<i64>,
 ) -> Element {
     let todo_id = todo.id;
     let todo_completed = todo.completed;
@@ -851,6 +990,16 @@ fn EditTodoModal(
         "dep-candidate dep-create dep-create-prompt"
     };
     let lists_for_child = lists.clone();
+    let ai_risk_enabled = find_ai_action(&ai_actions, todo_id, AiTrigger::Risk)
+        .is_some_and(|action| action.enabled);
+    let ai_due_enabled = find_ai_action(&ai_actions, todo_id, AiTrigger::Due)
+        .is_some_and(|action| action.enabled);
+    let ai_risk_status = latest_ai_run(&ai_runs, todo_id, AiTrigger::Risk)
+        .map(|run| (status_label(run.status), status_class(run.status)));
+    let ai_due_status = latest_ai_run(&ai_runs, todo_id, AiTrigger::Due)
+        .map(|run| (status_label(run.status), status_class(run.status)));
+    let ai_risk_when = trigger_date_label(todo.risk_date.as_deref(), AiTrigger::Risk);
+    let ai_due_when = trigger_date_label(todo.due_date.as_deref(), AiTrigger::Due);
     rsx! {
         div {
             class: "modal-overlay",
@@ -1051,6 +1200,47 @@ fn EditTodoModal(
                                         format!("{} priority", priority_label(level)),
                                     )} }
                                 }
+                            }
+                        }
+                    }
+
+                    div { class: "ai-entry-card",
+                        div { class: "ai-entry-head",
+                            div { class: "ai-entry-title",
+                                Icon { name: "sparkle", size: 15 }
+                                span { {t("ai.title")} }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "ai-link-btn",
+                                onclick: move |_| on_open_ai_actions.call(todo_id),
+                                {t("ai.configure_arrow")}
+                            }
+                        }
+                        div { class: "ai-entry-row",
+                            div {
+                                div { class: "ai-entry-name", {trigger_label(AiTrigger::Risk)} }
+                                div { class: "ai-entry-time", "{ai_risk_when}" }
+                            }
+                            if let Some((label, class)) = ai_risk_status {
+                                span { class: "pill ai-pill {class}", "{label}" }
+                            } else if ai_risk_enabled {
+                                span { class: "pill ai-pill ai-pending", {t("ai.result.enabled_waiting")} }
+                            } else {
+                                span { class: "pill ai-pill ai-off", {t("ai.result.disabled")} }
+                            }
+                        }
+                        div { class: "ai-entry-row",
+                            div {
+                                div { class: "ai-entry-name", {trigger_label(AiTrigger::Due)} }
+                                div { class: "ai-entry-time", "{ai_due_when}" }
+                            }
+                            if let Some((label, class)) = ai_due_status {
+                                span { class: "pill ai-pill {class}", "{label}" }
+                            } else if ai_due_enabled {
+                                span { class: "pill ai-pill ai-pending", {t("ai.result.enabled_waiting")} }
+                            } else {
+                                span { class: "pill ai-pill ai-off", {t("ai.result.disabled")} }
                             }
                         }
                     }

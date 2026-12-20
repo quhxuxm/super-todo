@@ -11,12 +11,15 @@ use gloo_timers::future::TimeoutFuture;
 use super_todo_core::{
     clean_todo_fields, date_part, direct_dependencies, direct_dependents, external_project_links,
     filter_todos, graph_stats, list_open_count, project_graph_scope, view_anchor_date,
-    view_counts, would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput,
+    view_counts, would_create_cycle, AiTrigger, AppSnapshot, CreateListInput, CreateTodoInput,
     GithubSyncConfigView, GithubSyncSettingsInput, Priority, RestoreCompletionInput,
-    RestoreTodoInput, SyncDirection, Todo, TodoCompletionState, TodoDependency, TodoList,
-    UpdateListInput, UpdateTodoInput, View, ViewCounts, INBOX_LIST_ID,
+    RestoreTodoInput, SaveTaskAiActionsInput, SyncDirection, Todo, TodoCompletionState,
+    TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, View, ViewCounts, INBOX_LIST_ID,
 };
 
+use components::ai_action_modal::{
+    find_ai_action, latest_run_for_task, AiActionsModal,
+};
 use components::composer::Composer;
 use components::graph::{
     store_graph_node_position, DependencyChange, GraphHistoryChange, GraphView,
@@ -236,6 +239,15 @@ fn App() -> Element {
     });
     let mut mcp_results = use_signal(Vec::<api::McpConfigResult>::new);
     let mut mcp_busy = use_signal(|| false);
+    // Task AI action dialog and optional CLI execution settings.
+    let mut ai_modal_task_id = use_signal(|| None::<i64>);
+    let mut ai_modal_busy = use_signal(|| false);
+    let mut ai_modal_error = use_signal(|| None::<String>);
+    let mut ai_agent_settings = use_signal(api::AiAgentSettings::default);
+    let mut ai_agent_saving = use_signal(|| false);
+    let mut ai_agent_error = use_signal(|| None::<String>);
+    let mut ai_agents = use_signal(Vec::<api::AiAgentInfo>::new);
+    let ai_agents_detecting = use_signal(|| false);
     // Desktop auto-update state. The modal is opened on a successful startup
     // check when a newer release exists, and from the settings menu otherwise.
     let mut update_modal_open = use_signal(|| false);
@@ -306,6 +318,12 @@ fn App() -> Element {
             }
         }
         if !api::is_android() {
+            if let Ok(settings) = api::ai_get_agent_settings().await {
+                ai_agent_settings.set(settings);
+            }
+            if let Ok(agents) = api::ai_detect_agents().await {
+                ai_agents.set(agents);
+            }
             if let Ok(location) = api::sqlite_get_location().await {
                 storage_location.set(Some(location));
             }
@@ -905,6 +923,67 @@ fn App() -> Element {
         });
     };
 
+    let open_ai_actions = move |todo_id: i64| {
+        ai_modal_error.set(None);
+        ai_modal_task_id.set(Some(todo_id));
+    };
+
+    let save_ai_actions = move |input: SaveTaskAiActionsInput| {
+        if ai_modal_busy() {
+            return;
+        }
+        ai_modal_busy.set(true);
+        ai_modal_error.set(None);
+        spawn(async move {
+            match api::save_task_ai_actions(input).await {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    ai_modal_task_id.set(None);
+                    toast_now(toast, t("ai.toast.saved"), ToastTone::Success);
+                    auto_sync();
+                }
+                Err(message) => ai_modal_error.set(Some(message)),
+            }
+            ai_modal_busy.set(false);
+        });
+    };
+
+    let mut run_ai_action = move |(todo_id, trigger): (i64, AiTrigger)| {
+        if ai_modal_busy() {
+            return;
+        }
+        ai_modal_busy.set(true);
+        ai_modal_error.set(None);
+        spawn(async move {
+            match api::run_task_ai_action(todo_id, trigger.as_str()).await {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    auto_sync();
+                }
+                Err(message) => ai_modal_error.set(Some(message)),
+            }
+            ai_modal_busy.set(false);
+        });
+    };
+
+    let save_ai_agent_settings = move |input: api::AiAgentSettings| {
+        if ai_agent_saving() {
+            return;
+        }
+        ai_agent_saving.set(true);
+        ai_agent_error.set(None);
+        spawn(async move {
+            match api::ai_save_agent_settings(input).await {
+                Ok(saved) => {
+                    ai_agent_settings.set(saved);
+                    toast_now(toast, t("mcp.agent.saved"), ToastTone::Success);
+                }
+                Err(message) => ai_agent_error.set(Some(message)),
+            }
+            ai_agent_saving.set(false);
+        });
+    };
+
     let mut save_list = move |values: ListFormValues| {
         if modal_busy() {
             return;
@@ -1136,6 +1215,23 @@ fn App() -> Element {
         .as_ref()
         .map(|data| data.dependencies.clone())
         .unwrap_or_default();
+    let ai_actions = snapshot_value
+        .as_ref()
+        .map(|data| data.ai_actions.clone())
+        .unwrap_or_default();
+    let ai_runs = snapshot_value
+        .as_ref()
+        .map(|data| data.ai_runs.clone())
+        .unwrap_or_default();
+    let ai_modal_task = ai_modal_task_id().and_then(|task_id| {
+        todos.iter().find(|todo| todo.id == task_id).cloned()
+    });
+    let ai_modal_risk = ai_modal_task
+        .as_ref()
+        .and_then(|task| find_ai_action(&ai_actions, task.id, AiTrigger::Risk).cloned());
+    let ai_modal_due = ai_modal_task
+        .as_ref()
+        .and_then(|task| find_ai_action(&ai_actions, task.id, AiTrigger::Due).cloned());
     let arrow_direction = snapshot_value
         .as_ref()
         .map(|data| data.arrow_direction)
@@ -1207,7 +1303,8 @@ fn App() -> Element {
         || language_modal_open_value
         || mcp_modal_open_value
         || update_modal_open_value
-        || storage_modal_open_value;
+        || storage_modal_open_value
+        || ai_modal_task.is_some();
     let show_list_in_rows = !matches!(normalized_view, View::List(_));
     let placeholder = match &normalized_view {
         View::Today => tr("为今天添加一件小事…", "Add something for today…"),
@@ -1328,7 +1425,10 @@ fn App() -> Element {
                     },
                     on_open_theme: move |_| theme_modal_open.set(true),
                     on_open_language: move |_| language_modal_open.set(true),
-                    on_open_mcp: move |_| mcp_modal_open.set(true),
+                    on_open_mcp: move |_| {
+                        mcp_modal_open.set(true);
+                        refresh_ai_agents(ai_agents, ai_agents_detecting);
+                    },
                     on_open_storage: open_storage_modal,
                     on_open_update: open_update_modal,
                 }
@@ -1462,6 +1562,8 @@ fn App() -> Element {
                                         all_todos: todos.clone(),
                                         lists: lists.clone(),
                                         dependencies: dependencies.clone(),
+                                        ai_actions: ai_actions.clone(),
+                                        ai_runs: ai_runs.clone(),
                                         project_id: graph_project_value,
                                         today: today.clone(),
                                         arrow_direction,
@@ -1630,6 +1732,8 @@ fn App() -> Element {
                                                                         blocked_names: blocked_names,
                                                                         prerequisite_count: prerequisite_count,
                                                                         dependent_count: dependent_count,
+                                                                        ai_latest: latest_run_for_task(&ai_runs, todo.id).cloned(),
+                                                                        ai_configured: ai_actions.iter().any(|action| action.todo_id == todo.id && action.enabled),
                                                                         on_toggle: move |id| toggle_todo(id),
                                                                         on_edit: move |todo| open_modal(ModalState::EditTodo(todo)),
                                                                         on_view_notes: move |todo| open_modal(ModalState::ViewNotes(todo)),
@@ -1677,6 +1781,10 @@ fn App() -> Element {
                             snapshot.set(Some(data));
                             auto_sync();
                         },
+                        ai_actions: ai_actions.clone(),
+                        ai_runs: ai_runs.clone(),
+                        on_open_ai_actions: open_ai_actions,
+                        on_run_ai_action: run_ai_action,
                         on_created_todo: move |new_id| {
                             modal.set(None);
                             modal_error.set(None);
@@ -1785,8 +1893,15 @@ fn App() -> Element {
                         status: mcp_status(),
                         results: mcp_results(),
                         busy: mcp_busy(),
+                        agents: ai_agents(),
+                        agent_detecting: ai_agents_detecting(),
+                        agent_settings: ai_agent_settings(),
+                        agent_saving: ai_agent_saving(),
+                        agent_error: ai_agent_error(),
                         on_start: move |_| start_mcp(()),
                         on_stop: move |_| stop_mcp(()),
+                        on_detect_agents: move |_| refresh_ai_agents(ai_agents, ai_agents_detecting),
+                        on_save_agent: save_ai_agent_settings,
                         on_close: move |_| mcp_modal_open.set(false),
                     }
                 }
@@ -1819,6 +1934,29 @@ fn App() -> Element {
                                 storage_modal_open.set(false);
                                 storage_error.set(None);
                             },
+                        }
+                    }
+                }
+
+                if let Some(task) = ai_modal_task {
+                    {
+                        let task_id = task.id;
+                        rsx! {
+                            AiActionsModal {
+                                key: "ai-actions-{task_id}",
+                                todo: task,
+                                risk_action: ai_modal_risk,
+                                due_action: ai_modal_due,
+                                runs: ai_runs.clone(),
+                                busy: ai_modal_busy(),
+                                error: ai_modal_error(),
+                                on_save: save_ai_actions,
+                                on_run: move |trigger| run_ai_action((task_id, trigger)),
+                                on_close: move |_| {
+                                    ai_modal_task_id.set(None);
+                                    ai_modal_error.set(None);
+                                },
+                            }
                         }
                     }
                 }
@@ -1886,6 +2024,22 @@ fn focus_selector(selector: &str) {
 /// Focus helper used for automatic view switches and status dialogs: keeps
 /// keyboard-first desktop behaviour but avoids summoning the soft keyboard on
 /// narrow mobile screens until the user taps an input explicitly.
+fn refresh_ai_agents(
+    mut agents: Signal<Vec<api::AiAgentInfo>>,
+    mut detecting: Signal<bool>,
+) {
+    if detecting() {
+        return;
+    }
+    detecting.set(true);
+    spawn(async move {
+        if let Ok(list) = api::ai_detect_agents().await {
+            agents.set(list);
+        }
+        detecting.set(false);
+    });
+}
+
 fn focus_selector_if_desktop(selector: &str) {
     let selector = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
     spawn(async move {

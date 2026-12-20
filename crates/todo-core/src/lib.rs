@@ -5,9 +5,11 @@
 
 use serde::{Deserialize, Serialize};
 
+mod ai;
 mod graph;
 mod i18n;
 mod sync;
+pub use ai::*;
 pub use graph::*;
 pub use i18n::*;
 pub use sync::*;
@@ -205,6 +207,12 @@ pub struct AppSnapshot {
     /// and the canvas geometry stays independent of the domain model.
     #[serde(default)]
     pub graph_state: String,
+    /// Per-task AI action configuration for risk/due triggers.
+    #[serde(default)]
+    pub ai_actions: Vec<TaskAiAction>,
+    /// AI action execution requests and their recorded results.
+    #[serde(default)]
+    pub ai_runs: Vec<TaskAiRun>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

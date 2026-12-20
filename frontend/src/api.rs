@@ -23,8 +23,8 @@ pub struct McpConfigResult {
 }
 use super_todo_core::{
     AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncResult,
-    GithubSyncSettingsInput, RestoreCompletionInput, RestoreTodoInput, ToggleTodoResult,
-    UpdateListInput, UpdateTodoInput,
+    GithubSyncSettingsInput, RestoreCompletionInput, RestoreTodoInput, SaveTaskAiActionsInput,
+    ToggleTodoResult, UpdateListInput, UpdateTodoInput,
 };
 
 /// Update metadata announced by the desktop update endpoint.
@@ -269,6 +269,59 @@ pub async fn update_progress() -> Result<DownloadProgress, String> {
 /// Restarts the app to apply a macOS/Linux update.
 pub async fn relaunch_app() -> Result<(), String> {
     call("relaunch_app", json!({})).await
+}
+
+/// Settings for automatic execution of task AI actions with an installed agent.
+#[derive(serde::Deserialize, serde::Serialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiAgentSettings {
+    pub enabled: bool,
+    pub agent: String,
+}
+
+impl Default for AiAgentSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            agent: String::new(),
+        }
+    }
+}
+
+/// Agent detected on this machine.
+#[derive(serde::Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiAgentInfo {
+    pub id: String,
+    pub name: String,
+    pub available: bool,
+    pub path: Option<String>,
+}
+
+/// Saves the risk/due AI action configuration of one task.
+pub async fn save_task_ai_actions(input: SaveTaskAiActionsInput) -> Result<AppSnapshot, String> {
+    call("save_task_ai_actions", json!({ "input": input })).await
+}
+
+/// Creates a manual AI action run for a task and optionally starts the CLI agent.
+pub async fn run_task_ai_action(todo_id: i64, trigger: &str) -> Result<AppSnapshot, String> {
+    call(
+        "run_task_ai_action",
+        json!({ "todoId": todo_id, "trigger": trigger }),
+    )
+    .await
+}
+
+pub async fn ai_detect_agents() -> Result<Vec<AiAgentInfo>, String> {
+    call("ai_detect_agents", json!({})).await
+}
+
+pub async fn ai_get_agent_settings() -> Result<AiAgentSettings, String> {
+    call("ai_get_agent_settings", json!({})).await
+}
+
+pub async fn ai_save_agent_settings(input: AiAgentSettings) -> Result<AiAgentSettings, String> {
+    call("ai_save_agent_settings", json!({ "input": input })).await
 }
 
 /// Returns the current and configured SQLite storage folders.

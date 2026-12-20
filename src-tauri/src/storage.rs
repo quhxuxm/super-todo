@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use super_todo_core::t_args;
+use super_todo_core::{t, t_args};
 
 pub const DB_FILE_NAME: &str = "super-todo.db";
 const SETTINGS_FILE_NAME: &str = "app-settings.json";
@@ -18,6 +18,60 @@ const SETTINGS_FILE_NAME: &str = "app-settings.json";
 struct StoredSettings {
     #[serde(default)]
     sqlite_dir: Option<String>,
+    #[serde(default)]
+    ai_agent_enabled: Option<bool>,
+    #[serde(default)]
+    ai_agent: Option<String>,
+    /// Legacy command template from earlier builds; migrated into `ai_agent`.
+    #[serde(default)]
+    ai_agent_command: Option<String>,
+}
+
+/// Installed AI agent discovered on this machine.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInfo {
+    pub id: String,
+    pub name: String,
+    pub available: bool,
+    pub path: Option<String>,
+}
+
+/// Settings for automatic execution of task AI actions with an installed
+/// agent. An empty `agent` means "auto-select the first available agent".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiAgentSettings {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub agent: String,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+impl Default for AiAgentSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            agent: String::new(),
+        }
+    }
+}
+
+fn legacy_agent_from_command(command: &str) -> String {
+    let lower = command.to_ascii_lowercase();
+    if lower.contains("opencode") {
+        "opencode".into()
+    } else if lower.contains("workbuddy") || lower.contains("codebuddy") || lower.contains("cbc") {
+        "workbuddy".into()
+    } else if lower.contains("codex") {
+        "codex".into()
+    } else {
+        String::new()
+    }
 }
 
 /// Location returned to the settings dialog.
@@ -39,6 +93,8 @@ pub struct SqliteLocationView {
 pub struct AppSettings {
     path: PathBuf,
     sqlite_dir: Option<String>,
+    ai_agent_enabled: bool,
+    ai_agent: String,
 }
 
 impl AppSettings {
@@ -57,11 +113,50 @@ impl AppSettings {
             .sqlite_dir
             .map(|dir| dir.trim().to_string())
             .filter(|dir| !dir.is_empty());
-        Self { path, sqlite_dir }
+        let legacy_agent = stored
+            .ai_agent_command
+            .as_deref()
+            .map(legacy_agent_from_command)
+            .unwrap_or_default();
+        let ai_agent = stored
+            .ai_agent
+            .map(|agent| agent.trim().to_ascii_lowercase())
+            .filter(|agent| !agent.is_empty())
+            .unwrap_or(legacy_agent);
+        Self {
+            path,
+            sqlite_dir,
+            ai_agent_enabled: stored.ai_agent_enabled.unwrap_or(true),
+            ai_agent,
+        }
     }
 
     pub fn sqlite_dir(&self) -> Option<&str> {
         self.sqlite_dir.as_deref()
+    }
+
+    pub fn ai_agent_settings(&self) -> AiAgentSettings {
+        AiAgentSettings {
+            enabled: self.ai_agent_enabled,
+            agent: self.ai_agent.clone(),
+        }
+    }
+
+    pub fn set_ai_agent_settings(&mut self, settings: AiAgentSettings) -> Result<(), String> {
+        let agent = settings.agent.trim().to_ascii_lowercase();
+        if !matches!(agent.as_str(), "" | "codex" | "opencode" | "workbuddy") {
+            return Err(t("ai.error.invalid_agent").to_string());
+        }
+        let previous_enabled = self.ai_agent_enabled;
+        let previous_agent = self.ai_agent.clone();
+        self.ai_agent_enabled = settings.enabled;
+        self.ai_agent = agent;
+        if let Err(error) = self.persist() {
+            self.ai_agent_enabled = previous_enabled;
+            self.ai_agent = previous_agent;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn set_sqlite_dir(&mut self, dir: Option<String>) -> Result<(), String> {
@@ -82,6 +177,9 @@ impl AppSettings {
         }
         let payload = serde_json::to_vec_pretty(&StoredSettings {
             sqlite_dir: self.sqlite_dir.clone(),
+            ai_agent_enabled: Some(self.ai_agent_enabled),
+            ai_agent: Some(self.ai_agent.clone()),
+            ai_agent_command: None,
         })
         .map_err(|error| t_args("storage.error.settings_write_failed", &[error.to_string()]))?;
         let temp_path = self.path.with_extension("json.tmp");
@@ -199,5 +297,44 @@ mod tests {
         settings.set_sqlite_dir(None).unwrap();
         let reset = AppSettings::load(path);
         assert_eq!(reset.sqlite_dir(), None);
+    }
+
+    #[test]
+    fn persists_ai_agent_choice_and_migrates_legacy_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = AppSettings::config_path(dir.path());
+        let mut settings = AppSettings::load(path.clone());
+        assert_eq!(
+            settings.ai_agent_settings(),
+            AiAgentSettings {
+                enabled: true,
+                agent: String::new()
+            }
+        );
+
+        assert!(settings
+            .set_ai_agent_settings(AiAgentSettings {
+                enabled: true,
+                agent: "unknown".into(),
+            })
+            .is_err());
+        let saved = AiAgentSettings {
+            enabled: true,
+            agent: "opencode".into(),
+        };
+        settings.set_ai_agent_settings(saved.clone()).unwrap();
+        let reloaded = AppSettings::load(path);
+        assert_eq!(reloaded.ai_agent_settings(), saved);
+
+        // Old settings stored a shell command template instead of an agent id.
+        let legacy_path = dir.path().join("legacy.json");
+        std::fs::write(
+            &legacy_path,
+            r#"{"sqliteDir":null,"aiAgentEnabled":true,"aiAgentCommand":"codex exec {prompt}"}"#,
+        )
+        .unwrap();
+        let legacy = AppSettings::load(legacy_path);
+        assert_eq!(legacy.ai_agent_settings().agent, "codex");
+        assert!(legacy.ai_agent_settings().enabled);
     }
 }

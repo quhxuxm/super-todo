@@ -4,6 +4,7 @@
   const PREVIEW_DB_KEY = "__super_todo_preview_db_v1";
   const PREVIEW_SYNC_KEY = "__super_todo_preview_sync_v1";
   const PREVIEW_STORAGE_KEY = "__super_todo_preview_storage_v1";
+  const PREVIEW_AI_AGENT_KEY = "__super_todo_preview_ai_agent_v1";
   const THEME_KEY = "__super_todo_theme_v1";
   const LANG_KEY = "__super_todo_lang_v1";
   const SIDEBAR_KEY = "__super_todo_sidebar_collapsed";
@@ -604,6 +605,8 @@
         todos,
         dependencies,
         arrowDirection: db.arrowDirection === "reverse" ? "reverse" : "forward",
+        aiActions: db.aiActions || [],
+        aiRuns: db.aiRuns || [],
       };
     }
 
@@ -815,8 +818,40 @@
       if (cmd === "agent_mcp_start_and_configure") return [{ enabled: false, port: 0, url: "" }, []];
       if (cmd === "agent_mcp_stop") return { enabled: false, port: 0, url: "" };
 
+      if (cmd === "ai_detect_agents") {
+        return [
+          { id: "codex", name: "Codex", available: true, path: "/preview/bin/codex" },
+          { id: "opencode", name: "OpenCode", available: true, path: "/preview/bin/opencode" },
+          { id: "workbuddy", name: "WorkBuddy", available: false, path: null },
+        ];
+      }
+      if (cmd === "ai_get_agent_settings") {
+        try {
+          const raw = localStorage.getItem(PREVIEW_AI_AGENT_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            return { enabled: parsed.enabled !== false, agent: String(parsed.agent || "") };
+          }
+        } catch (_) {}
+        return { enabled: true, agent: "" };
+      }
+      if (cmd === "ai_save_agent_settings") {
+        const input = (args && args.input) || {};
+        const settings = {
+          enabled: input.enabled !== false,
+          agent: String(input.agent || "").trim().toLowerCase(),
+        };
+        try {
+          localStorage.setItem(PREVIEW_AI_AGENT_KEY, JSON.stringify(settings));
+        } catch (_) {}
+        return settings;
+      }
+
       const db = load();
       if (!Array.isArray(db.dependencies)) db.dependencies = [];
+      if (!Array.isArray(db.aiActions)) db.aiActions = [];
+      if (!Array.isArray(db.aiRuns)) db.aiRuns = [];
+      if (!Number.isInteger(db.nextAiRunId)) db.nextAiRunId = 1;
       currentDb = db;
       const ts = now();
       switch (cmd) {
@@ -1073,6 +1108,73 @@
           const direction = args.direction;
           if (direction !== "forward" && direction !== "reverse") throw "无效的箭头方向";
           db.arrowDirection = direction;
+          break;
+        }
+        case "save_task_ai_actions": {
+          const input = args.input || {};
+          const todo = db.todos.find((item) => item.id === input.todoId);
+          if (!todo) throw "任务不存在或已被删除";
+          for (const trigger of ["risk", "due"]) {
+            const value = input[trigger] || {};
+            const enabled = !!value.enabled;
+            const prompt = String(value.prompt || "").trim();
+            if (enabled && !prompt) throw "启用 AI 动作前请填写动作说明";
+            const existing = db.aiActions.find(
+              (action) => action.todoId === input.todoId && action.trigger === trigger
+            );
+            if (existing) {
+              existing.enabled = enabled;
+              existing.prompt = prompt;
+              existing.updatedAt = ts;
+            } else {
+              db.aiActions.push({
+                todoId: input.todoId,
+                trigger,
+                enabled,
+                prompt,
+                updatedAt: ts,
+              });
+            }
+            if (!enabled) {
+              db.aiRuns.forEach((run) => {
+                if (
+                  run.todoId === input.todoId &&
+                  run.trigger === trigger &&
+                  run.status === "pending"
+                ) {
+                  run.status = "cancelled";
+                  run.finishedAt = ts;
+                }
+              });
+            }
+          }
+          break;
+        }
+        case "run_task_ai_action": {
+          const todo = db.todos.find((item) => item.id === args.todoId);
+          if (!todo) throw "任务不存在或已被删除";
+          const trigger = args.trigger;
+          if (trigger !== "risk" && trigger !== "due") throw "无效的 AI 触发时机";
+          const action = db.aiActions.find(
+            (item) => item.todoId === args.todoId && item.trigger === trigger
+          );
+          const prompt = String((action && action.prompt) || "").trim();
+          if (!prompt) throw "启用 AI 动作前请填写动作说明";
+          db.aiRuns.push({
+            id: db.nextAiRunId++,
+            todoId: args.todoId,
+            trigger,
+            source: "manual",
+            scheduledFor: null,
+            status: "pending",
+            prompt,
+            result: "",
+            error: "",
+            agent: "",
+            createdAt: ts,
+            startedAt: null,
+            finishedAt: null,
+          });
           break;
         }
         default:

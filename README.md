@@ -26,6 +26,14 @@
 - Windows / Linux 上关闭窗口仍是退出应用；Linux 的托盘（AppIndicator）只响应菜单，请用「显示主窗口」恢复（GNOME 需要安装 AppIndicator 扩展才能显示托盘图标）
 - 应用已在运行时，再次从 Finder、Launchpad 或桌面快捷方式启动，不会打开第二个实例，而是恢复并聚焦当前窗口；macOS 点击 Dock 图标同样会唤回窗口
 
+### 任务 AI 动作
+
+- 每个任务可以为「风险阈值触发」和「截止时间触发」分别配置一个 AI 动作：在任务编辑弹窗点击「AI 动作」，或从任务详情/概况弹窗打开「配置 AI 动作」，在独立对话框中设置开关与动作说明（Prompt）。
+- 到达风险阈值时间或截止时间且任务未完成时，后端调度器会自动生成一条待执行的 AI 动作请求；同一任务、触发时机与时间点只触发一次，修改日期后可重新触发，应用关闭期间错过的触发会在下次启动补触发一次，任务完成或禁用动作会取消未执行的请求。
+- **结果记录到任务**：AI 执行结果单独保存在任务的 AI 记录中，不修改原有备注；任务行显示状态标签（待执行 / 执行中 / AI 已完成 / 失败）与结果摘要，任务详情展示完整结果、触发时间、来源与历史记录，并支持「重新执行」。
+- **与 AI Agent 沟通**：应用会自动检测本机安装的 Codex、OpenCode 和 WorkBuddy（桌面应用或命令行版，自动处理 GUI 应用的 PATH 与常见安装位置），在「设置 → AI Agent 接入 → AI 动作自动执行」中只需开启并选择检测到的 Agent，无需填写命令模板；到点后自动调用并把输出/错误写回任务。也可以不选择本机 Agent，由接入的 MCP Agent 通过 `list_ai_actions` 查看待执行请求、`claim_ai_action` 领取、`complete_ai_action` 回写结果；未检测到本机 Agent 时界面会给出说明与重新检测入口。相关 MCP 接口见 [docs/MCP.md](docs/MCP.md)。
+- 任务 AI 配置、执行记录随 SQLite 数据库一起保存并参与 GitHub 备份同步。
+
 ### 任务依赖
 
 - **设置前置依赖**：在任务编辑弹窗的「前置依赖」区域按标题搜索、按所属项目筛选并添加必须先完成的任务；候选列表会显示任务所属项目，一个任务可以有多个前置，也可以被多个后续任务依赖
@@ -141,6 +149,7 @@
 super-todo/
 ├── crates/todo-core/               # 共享领域模型与纯逻辑（可在宿主机测试）
 │   ├── src/lib.rs                  # 任务/项目模型、校验、排序、筛选、统计、IPC 输入类型
+│   ├── src/ai.rs                   # 任务 AI 动作类型、触发计算与 Prompt 校验
 │   ├── src/graph.rs                # 依赖 DAG 校验、阻塞/后续计算、拓扑分层布局算法
 │   └── src/sync.rs                 # GitHub 同步配置/结果等跨前后端类型（不含令牌）
 ├── crates/todo-store/              # 共享 SQLite 存储层（桌面端与 MCP server 共用）
@@ -151,12 +160,14 @@ super-todo/
 ├── src-tauri/                      # Tauri 2 后端
 │   ├── src/github.rs               # 同步配置存储、仓库文件提交、错误映射与单元测试
 │   ├── src/lib.rs                  # #[tauri::command]、状态管理与异步同步命令
+│   ├── src/ai_actions.rs           # AI 动作调度器、到点触发与 Agent CLI 自动执行
 │   ├── src/notifications.rs        # 提醒计划计算（去重/取消）与系统通知调度
 │   ├── tauri.conf.json             # 窗口、构建钩子与打包配置
 │   └── gen/android/                # Tauri Android 工程（Gradle、MainActivity、图标、Manifest）
 ├── frontend/                       # Dioxus 0.7 Web 前端（WASM）
 │   ├── src/main.rs                 # 应用状态、事件处理、自动同步调度、Toast
 │   ├── src/components/graph.rs     # 项目依赖图谱（SVG 连线、节点、缩放、关键路径与详情弹窗）
+│   ├── src/components/ai_action_modal.rs # 任务 AI 动作配置弹窗与结果展示
 │   ├── src/components/sync_modal.rs# GitHub 同步配置弹窗
 │   ├── src/components/             # Sidebar / Composer / TaskRow / Modals / Icons
 │   ├── src/api.rs                  # 类型化 IPC 调用

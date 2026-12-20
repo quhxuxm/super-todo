@@ -4,6 +4,7 @@ Super Todo 桌面端内置一个 **Streamable HTTP MCP server**，通过 `http:/
 
 - **建立项目和任务**：创建项目、创建任务、设置截止日期/优先级、建立前置依赖
 - **查询状态**：列出项目与任务、查看任务详情与统计、读取任务之间的依赖关系、查看关键路径
+- **执行任务 AI 动作**：为任务配置风险阈值 / 截止时间触发时的动作说明，领取到点触发的请求并回写执行结果
 
 MCP server 与桌面 App 共用同一个 SQLite 数据库和同一套校验规则，AI 的写入会立即反映到桌面端；桌面端也会在约 1 秒内感知外部写入并刷新界面与提醒。
 
@@ -116,6 +117,8 @@ cargo build --release
 | `get_task_dependencies` | 查看单个任务的完整依赖上下文：前置、后续、未完成阻塞、关键路径位置 |
 | `get_critical_path` | 找出最长前置依赖链（关键路径），返回有序任务 id |
 | `query_tasks` | 按标题与备注做不区分大小写的文本搜索 |
+| `get_task_ai_actions` | 查看任务的 AI 动作配置与全部执行记录（含结果和错误） |
+| `list_ai_actions` | 列出 AI 执行请求，默认只返回 `pending`；支持按状态、触发时机、任务过滤，附带任务上下文与 Prompt |
 
 ### 写入工具
 
@@ -132,6 +135,23 @@ cargo build --release
 | `add_dependency` | 为一个任务添加前置依赖；自动拦截自依赖、重复、循环 |
 | `remove_dependency` | 移除任务的一个前置依赖 |
 | `clear_completed` | 永久删除所有已完成任务 |
+| `set_task_ai_action` | 配置任务的 AI 动作：`trigger` 为 `risk` 或 `due`，`enabled` 控制开关，`prompt` 为动作说明 |
+| `clear_task_ai_action` | 清除任务某个触发时机的 AI 动作，并取消该时机未执行的请求 |
+| `claim_ai_action` | 原子领取一条待执行请求（`pending` → `running`），返回任务上下文与 Prompt；已被领取时失败 |
+| `complete_ai_action` | 回写执行结果：`runId` + `status`（`succeeded` / `failed`）+ `result` 或 `error`，结果保存在任务内 |
+| `cancel_ai_action` | 取消一条待执行的 AI 动作请求 |
+
+### 任务 AI 动作
+
+每个任务可以配置两组 AI 动作（`trigger` = `risk` / `due`），对应「到达风险阈值时间」和「到达截止时间」两个触发时机：
+
+1. 用 `set_task_ai_action`（或桌面端任务详情/编辑弹窗里的「AI 动作」）配置动作说明并启用。
+2. 到达对应时间且任务未完成时，调度器在数据库里生成一条 `pending` 的 AI 执行请求；同一任务、触发时机与时间点只会生成一次。修改日期后新时间点可再次触发；应用关闭期间错过的触发会在下次启动时补触发一次；任务完成或禁用动作会取消未执行的请求。
+3. Agent 使用 `list_ai_actions` 查看待执行请求（包含任务标题、备注、项目、截止/风险时间、Prompt），用 `claim_ai_action` 领取，然后执行动作。
+4. 使用 `complete_ai_action` 提交 `result`（或 `error`）与 `agent` 名称，结果写入执行记录并显示在任务的 AI 动作区；`get_task` / `list_tasks` 返回的 `aiRiskAction` / `aiDueAction` 也包含最近一次执行状态与结果。
+5. 如需自动执行，可在桌面端「设置 → AI Agent 接入 → AI 动作自动执行」开启自动执行并选择本机 Agent。桌面端会自动检测已安装的 Codex、OpenCode、WorkBuddy（包括桌面应用内置 CLI 与常见的命令行安装位置），无需填写命令；未检测到本机 Agent 时请求会保持 `pending`，等待接入的 MCP Agent 领取，界面会显示安装/登录提示与「重新检测」。
+
+桌面端任务行的 AI 状态标签和任务详情里的 AI 动作区会实时反映请求状态与结果；`complete_ai_action` 写入后会刷新桌面界面并参与 GitHub 备份同步。
 
 ### 依赖语义
 

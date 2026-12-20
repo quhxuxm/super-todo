@@ -1,10 +1,13 @@
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
-use super_todo_core::{is_at_risk, Priority, Todo, TodoList};
+use super_todo_core::{is_at_risk, AiRunStatus, Priority, TaskAiRun, Todo, TodoList};
 
+use crate::components::ai_action_modal::{
+    excerpt, status_class, status_label,
+};
 use crate::components::icons::Icon;
 use crate::date;
-use crate::i18n::{tf, tr};
+use crate::i18n::{t, tf, tr};
 
 #[component]
 pub fn TaskRow(
@@ -15,6 +18,8 @@ pub fn TaskRow(
     blocked_names: Vec<String>,
     prerequisite_count: usize,
     dependent_count: usize,
+    ai_latest: Option<TaskAiRun>,
+    ai_configured: bool,
     on_toggle: EventHandler<i64>,
     on_edit: EventHandler<Todo>,
     on_view_notes: EventHandler<Todo>,
@@ -76,6 +81,29 @@ pub fn TaskRow(
 
     let list_name = list.as_ref().map(|item| item.name.clone());
     let list_color = list.as_ref().map(|item| item.color.clone());
+    let show_ai = ai_latest.is_some() || ai_configured;
+    let ai_status = ai_latest.as_ref().map(|run| run.status);
+    let ai_badge_class = ai_latest
+        .as_ref()
+        .map(|run| status_class(run.status))
+        .unwrap_or("ai-configured");
+    let ai_badge_label = ai_latest
+        .as_ref()
+        .map(|run| status_label(run.status))
+        .unwrap_or_else(|| t("ai.row.configured"));
+    let ai_badge_title = format!("{} · {}", t("ai.title"), ai_badge_label);
+    let ai_excerpt = ai_latest.as_ref().and_then(|run| {
+        let text = if run.status == AiRunStatus::Failed && !run.error.trim().is_empty() {
+            &run.error
+        } else if !run.result.trim().is_empty() {
+            &run.result
+        } else if !run.error.trim().is_empty() {
+            &run.error
+        } else {
+            return None;
+        };
+        Some(excerpt(text, 120))
+    });
     let show_meta = (show_list && list.is_some())
         || todo.external
         || due_label.is_some()
@@ -162,7 +190,25 @@ pub fn TaskRow(
                         on_edit.call(todo_for_edit.clone());
                     }
                 },
-                div { class: "task-title", "{title}" }
+                div { class: "task-title-row",
+                    div { class: "task-title", "{title}" }
+                    if show_ai {
+                        span { class: "pill ai-pill {ai_badge_class}", title: "{ai_badge_title}",
+                            if let Some(status) = ai_status {
+                                if status == AiRunStatus::Succeeded {
+                                    Icon { name: "check", size: 11 }
+                                } else if status == AiRunStatus::Failed {
+                                    Icon { name: "alert", size: 11 }
+                                } else {
+                                    Icon { name: "sparkle", size: 11 }
+                                }
+                            } else {
+                                Icon { name: "sparkle", size: 11 }
+                            }
+                            "{ai_badge_label}"
+                        }
+                    }
+                }
                 if has_notes {
                     div { class: "task-notes notes-rich", dangerous_inner_html: "{notes_html}" }
                 }
@@ -240,6 +286,13 @@ pub fn TaskRow(
                         if priority == Priority::Low && !completed {
                             span { class: "pill prio-low", Icon { name: "flag", size: 11 } {tr("低优先", "Low")} }
                         }
+                    }
+                }
+                if let Some(text) = ai_excerpt {
+                    div { class: "task-ai-summary",
+                        Icon { name: "sparkle", size: 12 }
+                        span { class: "task-ai-summary-text", "{text}" }
+                        span { class: "task-ai-summary-more", {t("ai.row.view_result")} }
                     }
                 }
             }

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use super_todo_core::{AiRunSource, AiTrigger};
 use super_todo_mcp::serve_http;
 use super_todo_store::Database;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,6 +24,7 @@ async fn post(port: u16, body: &str) -> String {
 async fn http_transport_handles_initialize_and_tool_calls() {
     let cancel = tokio_util::sync::CancellationToken::new();
     let db = Arc::new(Mutex::new(Database::open(":memory:").unwrap()));
+    let db_handle = db.clone();
     let port = 39444u16;
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let handle = tokio::spawn(serve_http(addr, db, PathBuf::from("/tmp/super-todo-test.db"), cancel.clone()));
@@ -51,6 +53,62 @@ async fn http_transport_handles_initialize_and_tool_calls() {
     )
     .await;
     assert!(listed.contains("default") || listed.contains("\u{9ed8}\u{8ba4}"), "list_projects failed: {listed}");
+
+    // Task AI actions: configure, queue a run, claim it and record the result.
+    let configured = post(
+        port,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"set_task_ai_action","arguments":{"taskId":1,"trigger":"risk","enabled":true,"prompt":"分析风险"}}}"#,
+    )
+    .await;
+    assert!(configured.contains("分析风险"), "set_task_ai_action failed: {configured}");
+
+    {
+        let mut db = db_handle.lock().unwrap();
+        db.create_ai_run(
+            1,
+            AiTrigger::Risk,
+            AiRunSource::Trigger,
+            Some("2026-12-20T09:00"),
+            "分析风险".into(),
+        )
+        .unwrap()
+        .expect("run created");
+    }
+
+    let pending = post(
+        port,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_ai_actions","arguments":{}}}"#,
+    )
+    .await;
+    assert!(pending.contains("分析风险") && pending.contains("pending"), "list_ai_actions failed: {pending}");
+
+    let claimed = post(
+        port,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"claim_ai_action","arguments":{"runId":1,"agent":"test-agent"}}}"#,
+    )
+    .await;
+    assert!(claimed.contains("running") && claimed.contains("test-agent"), "claim_ai_action failed: {claimed}");
+
+    let duplicate = post(
+        port,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"claim_ai_action","arguments":{"runId":1}}}"#,
+    )
+    .await;
+    assert!(duplicate.contains("isError") || duplicate.contains("error"), "duplicate claim should fail: {duplicate}");
+
+    let completed = post(
+        port,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"complete_ai_action","arguments":{"runId":1,"status":"succeeded","result":"建议先处理法务审核","agent":"test-agent"}}}"#,
+    )
+    .await;
+    assert!(completed.contains("建议先处理法务审核") && completed.contains("succeeded"), "complete_ai_action failed: {completed}");
+
+    let task = post(
+        port,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"get_task","arguments":{"id":1}}}"#,
+    )
+    .await;
+    assert!(task.contains("建议先处理法务审核") && task.contains("aiRiskAction"), "get_task missing AI result: {task}");
 
     cancel.cancel();
     let _ = handle.await;

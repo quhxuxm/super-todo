@@ -3,15 +3,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super_todo_core::{
-    AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncResult,
-    GithubSyncSettingsInput, GraphArrowDirection, RestoreCompletionInput, RestoreTodoInput,
-    SyncDirection, ToggleTodoResult, UpdateListInput, UpdateTodoInput,
+    AiRunSource, AiTrigger, AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView,
+    GithubSyncResult, GithubSyncSettingsInput, GraphArrowDirection, RestoreCompletionInput,
+    RestoreTodoInput, SaveTaskAiActionsInput, SyncDirection, ToggleTodoResult, UpdateListInput,
+    UpdateTodoInput,
 };
 use tauri::{AppHandle, Manager, State};
 #[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
 
 mod agent_config;
+#[cfg(desktop)]
+mod ai_actions;
 mod github;
 #[cfg(test)]
 mod ipc_tests;
@@ -664,6 +667,76 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
     }
 }
 
+// -------------------------------------------------------------- AI actions
+
+#[tauri::command]
+fn save_task_ai_actions(
+    state: State<'_, AppState>,
+    input: SaveTaskAiActionsInput,
+) -> Result<AppSnapshot, String> {
+    with_db(&state, |db| db.save_task_ai_actions(input))
+}
+
+/// Creates a manual AI action run for a task and starts it immediately when an
+/// agent CLI command is configured. The returned snapshot includes the run.
+#[tauri::command]
+fn run_task_ai_action(
+    state: State<'_, AppState>,
+    todo_id: i64,
+    trigger: String,
+) -> Result<AppSnapshot, String> {
+    let trigger = AiTrigger::from_str(&trigger)
+        .ok_or_else(|| super_todo_core::t("error.ai.invalid_trigger").to_string())?;
+    with_db(&state, |db| {
+        let snapshot = db.snapshot()?;
+        let prompt = snapshot
+            .ai_actions
+            .iter()
+            .find(|action| action.todo_id == todo_id && action.trigger == trigger)
+            .map(|action| action.prompt.trim().to_string())
+            .unwrap_or_default();
+        db.create_ai_run(todo_id, trigger, AiRunSource::Manual, None, prompt)?;
+        db.snapshot()
+    })?;
+    #[cfg(desktop)]
+    ai_actions::tick_state(&state);
+    with_db(&state, |db| db.snapshot())
+}
+
+#[tauri::command]
+fn ai_detect_agents() -> Vec<storage::AgentInfo> {
+    #[cfg(desktop)]
+    {
+        ai_actions::detect_agents()
+    }
+    #[cfg(mobile)]
+    {
+        Vec::new()
+    }
+}
+
+#[tauri::command]
+fn ai_get_agent_settings(state: State<'_, AppState>) -> Result<storage::AiAgentSettings, String> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| super_todo_core::t("storage.error.unavailable").to_string())?;
+    Ok(settings.ai_agent_settings())
+}
+
+#[tauri::command]
+fn ai_save_agent_settings(
+    state: State<'_, AppState>,
+    input: storage::AiAgentSettings,
+) -> Result<storage::AiAgentSettings, String> {
+    let mut settings = state
+        .settings
+        .lock()
+        .map_err(|_| super_todo_core::t("storage.error.unavailable").to_string())?;
+    settings.set_ai_agent_settings(input)?;
+    Ok(settings.ai_agent_settings())
+}
+
 // --------------------------------------------------------- storage location
 
 fn sqlite_location_view(state: &AppState) -> storage::SqliteLocationView {
@@ -842,6 +915,13 @@ pub fn run() {
             scheduler.reschedule(app.handle(), &initial_snapshot);
             app.manage(scheduler);
             app.manage(updater::UpdateProgressState::default());
+            #[cfg(desktop)]
+            {
+                let scheduler_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    ai_actions::run_scheduler(scheduler_handle).await;
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -890,7 +970,12 @@ pub fn run() {
             updater::relaunch_app,
             sqlite_get_location,
             sqlite_save_location,
-            sqlite_choose_directory
+            sqlite_choose_directory,
+            save_task_ai_actions,
+            run_task_ai_action,
+            ai_detect_agents,
+            ai_get_agent_settings,
+            ai_save_agent_settings
         ])
         .build(tauri::generate_context!())
         .expect("error while building Super Todo")

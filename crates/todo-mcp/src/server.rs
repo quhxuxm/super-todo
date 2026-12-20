@@ -10,15 +10,17 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use super_todo_core::{
     completion_blockers, critical_path, direct_dependencies, direct_dependents, filter_todos,
-    view_counts, AppSnapshot, CreateListInput, CreateTodoInput, Priority, Todo, TodoDependency,
-    UpdateListInput, UpdateTodoInput, View,
+    latest_ai_run, view_counts, AiRunStatus, AiTrigger, AppSnapshot, CreateListInput,
+    CreateTodoInput, Priority, TaskAiActionInput, TaskAiRun, Todo, TodoDependency, UpdateListInput,
+    UpdateTodoInput, View,
 };
 use time::macros::format_description;
 use super_todo_store::Database;
 
 use crate::args::{
-    CreateProjectArgs, CreateTaskArgs, DependencyArgs, EmptyArgs, IdArgs, ListTasksArgs, QueryArgs,
-    TaskIdArgs, UpdateProjectArgs, UpdateTaskArgs,
+    CancelAiActionArgs, ClaimAiActionArgs, ClearTaskAiActionArgs, CompleteAiActionArgs,
+    CreateProjectArgs, CreateTaskArgs, DependencyArgs, EmptyArgs, IdArgs, ListAiActionsArgs,
+    ListTasksArgs, QueryArgs, SetTaskAiActionArgs, TaskIdArgs, UpdateProjectArgs, UpdateTaskArgs,
 };
 
 #[derive(Clone)]
@@ -52,6 +54,31 @@ struct ProjectSummary {
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+struct AiRunSummary {
+    id: i64,
+    trigger: String,
+    source: String,
+    scheduled_for: Option<String>,
+    status: String,
+    prompt: String,
+    result: String,
+    error: String,
+    agent: String,
+    created_at: i64,
+    started_at: Option<i64>,
+    finished_at: Option<i64>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct TaskAiActionSummary {
+    enabled: bool,
+    prompt: String,
+    latest_run: Option<AiRunSummary>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct TaskSummary {
     id: i64,
     title: String,
@@ -67,6 +94,50 @@ struct TaskSummary {
     blockers: Vec<i64>,
     blocked: bool,
     at_risk: bool,
+    ai_risk_action: Option<TaskAiActionSummary>,
+    ai_due_action: Option<TaskAiActionSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AiActionConfigView {
+    trigger: String,
+    enabled: bool,
+    prompt: String,
+    updated_at: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskAiActionsView {
+    task_id: i64,
+    task_title: String,
+    actions: Vec<AiActionConfigView>,
+    runs: Vec<AiRunSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AiActionRequest {
+    run_id: i64,
+    task_id: i64,
+    task_title: String,
+    project_name: String,
+    task_notes: String,
+    due_date: Option<String>,
+    risk_date: Option<String>,
+    completed: bool,
+    trigger: String,
+    source: String,
+    status: String,
+    scheduled_for: Option<String>,
+    prompt: String,
+    result: String,
+    error: String,
+    agent: String,
+    created_at: i64,
+    started_at: Option<i64>,
+    finished_at: Option<i64>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -134,6 +205,68 @@ fn project_name(snapshot: &AppSnapshot, list_id: i64) -> String {
         .unwrap_or_else(|| "默认项目".to_string())
 }
 
+fn ai_run_summary(run: &TaskAiRun) -> AiRunSummary {
+    AiRunSummary {
+        id: run.id,
+        trigger: run.trigger.as_str().to_string(),
+        source: run.source.as_str().to_string(),
+        scheduled_for: run.scheduled_for.clone(),
+        status: run.status.as_str().to_string(),
+        prompt: run.prompt.clone(),
+        result: run.result.clone(),
+        error: run.error.clone(),
+        agent: run.agent.clone(),
+        created_at: run.created_at,
+        started_at: run.started_at,
+        finished_at: run.finished_at,
+    }
+}
+
+fn task_ai_action_summary(
+    snapshot: &AppSnapshot,
+    todo_id: i64,
+    trigger: AiTrigger,
+) -> Option<TaskAiActionSummary> {
+    let action = snapshot
+        .ai_actions
+        .iter()
+        .find(|action| action.todo_id == todo_id && action.trigger == trigger);
+    let latest = latest_ai_run(snapshot, todo_id, trigger).map(ai_run_summary);
+    if action.is_none() && latest.is_none() {
+        return None;
+    }
+    Some(TaskAiActionSummary {
+        enabled: action.is_some_and(|action| action.enabled),
+        prompt: action.map(|action| action.prompt.clone()).unwrap_or_default(),
+        latest_run: latest,
+    })
+}
+
+fn ai_action_request(snapshot: &AppSnapshot, run: &TaskAiRun) -> Option<AiActionRequest> {
+    let task = find_task(snapshot, run.todo_id)?;
+    Some(AiActionRequest {
+        run_id: run.id,
+        task_id: task.id,
+        task_title: task.title.clone(),
+        project_name: project_name(snapshot, task.list_id),
+        task_notes: task.notes.clone(),
+        due_date: task.due_date.clone(),
+        risk_date: task.risk_date.clone(),
+        completed: task.completed,
+        trigger: run.trigger.as_str().to_string(),
+        source: run.source.as_str().to_string(),
+        status: run.status.as_str().to_string(),
+        scheduled_for: run.scheduled_for.clone(),
+        prompt: run.prompt.clone(),
+        result: run.result.clone(),
+        error: run.error.clone(),
+        agent: run.agent.clone(),
+        created_at: run.created_at,
+        started_at: run.started_at,
+        finished_at: run.finished_at,
+    })
+}
+
 fn task_summary(snapshot: &AppSnapshot, task: &Todo) -> TaskSummary {
     let prerequisites = direct_dependencies(task.id, &snapshot.dependencies);
     let dependents = direct_dependents(task.id, &snapshot.dependencies);
@@ -155,6 +288,8 @@ fn task_summary(snapshot: &AppSnapshot, task: &Todo) -> TaskSummary {
         blocked: !blockers.is_empty(),
         blockers,
         at_risk,
+        ai_risk_action: task_ai_action_summary(snapshot, task.id, AiTrigger::Risk),
+        ai_due_action: task_ai_action_summary(snapshot, task.id, AiTrigger::Due),
     }
 }
 
@@ -612,6 +747,173 @@ impl TodoMcpServer {
     }
 
     #[tool(
+        name = "get_task_ai_actions",
+        description = "Get a task's AI action configuration for risk/due triggers together with all execution runs and recorded results.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_task_ai_actions(&self, Parameters(args): Parameters<TaskIdArgs>) -> Result<CallToolResult, ErrorData> {
+        let snapshot = self.snapshot()?;
+        let Some(task) = find_task(&snapshot, args.id) else {
+            return fail(format!("task {} not found", args.id));
+        };
+        let actions = snapshot
+            .ai_actions
+            .iter()
+            .filter(|action| action.todo_id == args.id)
+            .map(|action| AiActionConfigView {
+                trigger: action.trigger.as_str().to_string(),
+                enabled: action.enabled,
+                prompt: action.prompt.clone(),
+                updated_at: action.updated_at,
+            })
+            .collect();
+        let mut runs: Vec<&TaskAiRun> = snapshot
+            .ai_runs
+            .iter()
+            .filter(|run| run.todo_id == args.id)
+            .collect();
+        runs.sort_by_key(|run| (run.created_at, run.id));
+        ok(TaskAiActionsView {
+            task_id: task.id,
+            task_title: task.title.clone(),
+            actions,
+            runs: runs.into_iter().map(ai_run_summary).collect(),
+        })
+    }
+
+    #[tool(
+        name = "set_task_ai_action",
+        description = "Configure an AI action for a task. trigger is risk or due; when that time is reached the prompt is queued for an AI agent to execute. Returns the updated snapshot."
+    )]
+    async fn set_task_ai_action(&self, Parameters(args): Parameters<SetTaskAiActionArgs>) -> Result<CallToolResult, ErrorData> {
+        let Some(trigger) = AiTrigger::from_str(&args.trigger) else {
+            return fail(super_todo_core::t("error.ai.invalid_trigger").to_string());
+        };
+        let snapshot = self.mutate(|db| {
+            db.save_task_ai_action(
+                args.task_id,
+                trigger,
+                TaskAiActionInput {
+                    enabled: args.enabled,
+                    prompt: args.prompt.clone(),
+                },
+            )
+        })?;
+        ok(snapshot)
+    }
+
+    #[tool(
+        name = "clear_task_ai_action",
+        description = "Remove one AI action configuration from a task and cancel its pending requests. Returns the updated snapshot."
+    )]
+    async fn clear_task_ai_action(&self, Parameters(args): Parameters<ClearTaskAiActionArgs>) -> Result<CallToolResult, ErrorData> {
+        let Some(trigger) = AiTrigger::from_str(&args.trigger) else {
+            return fail(super_todo_core::t("error.ai.invalid_trigger").to_string());
+        };
+        let snapshot = self.mutate(|db| db.clear_task_ai_action(args.task_id, trigger))?;
+        ok(snapshot)
+    }
+
+    #[tool(
+        name = "list_ai_actions",
+        description = "List task AI action execution requests. Defaults to pending requests; filter by status (pending, running, succeeded, failed, cancelled, all), trigger (risk/due) or task id. Includes task context and the prompt to execute.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_ai_actions(&self, Parameters(args): Parameters<ListAiActionsArgs>) -> Result<CallToolResult, ErrorData> {
+        let status_filter = match args.status.as_deref().unwrap_or("pending") {
+            "all" => None,
+            value => match AiRunStatus::from_str(value) {
+                Some(status) => Some(status),
+                None => return fail(format!("invalid status filter: {value}")),
+            },
+        };
+        let trigger_filter = match args.trigger.as_deref() {
+            Some(value) => match AiTrigger::from_str(value) {
+                Some(trigger) => Some(trigger),
+                None => return fail(format!("invalid trigger filter: {value}")),
+            },
+            None => None,
+        };
+        let snapshot = self.snapshot()?;
+        let mut requests: Vec<AiActionRequest> = snapshot
+            .ai_runs
+            .iter()
+            .filter(|run| status_filter.is_none_or(|status| run.status == status))
+            .filter(|run| trigger_filter.is_none_or(|trigger| run.trigger == trigger))
+            .filter(|run| args.task_id.is_none_or(|task_id| run.todo_id == task_id))
+            .filter_map(|run| ai_action_request(&snapshot, run))
+            .collect();
+        requests.sort_by_key(|request| (request.created_at, request.run_id));
+        ok(requests)
+    }
+
+    #[tool(
+        name = "claim_ai_action",
+        description = "Atomically claim a pending AI action request (pending -> running). Returns the full task context and prompt to execute. Fails if another agent already claimed it."
+    )]
+    async fn claim_ai_action(&self, Parameters(args): Parameters<ClaimAiActionArgs>) -> Result<CallToolResult, ErrorData> {
+        let agent = args.agent.clone().unwrap_or_else(|| "mcp-agent".to_string());
+        let request = self.mutate(|db| {
+            db.claim_ai_run(args.run_id, &agent)?;
+            let snapshot = db.snapshot()?;
+            snapshot
+                .ai_runs
+                .iter()
+                .find(|run| run.id == args.run_id)
+                .and_then(|run| ai_action_request(&snapshot, run))
+                .ok_or_else(|| super_todo_core::t("error.ai.run_missing").to_string())
+        })?;
+        ok(request)
+    }
+
+    #[tool(
+        name = "complete_ai_action",
+        description = "Record an AI action execution result on its task. status is succeeded (default) or failed; result/error and agent are stored on the run and shown in the task detail."
+    )]
+    async fn complete_ai_action(&self, Parameters(args): Parameters<CompleteAiActionArgs>) -> Result<CallToolResult, ErrorData> {
+        let status = match args.status.as_deref().unwrap_or("succeeded") {
+            "succeeded" | "completed" | "success" => AiRunStatus::Succeeded,
+            "failed" | "error" => AiRunStatus::Failed,
+            other => return fail(format!("invalid status: {other}")),
+        };
+        let request = self.mutate(|db| {
+            db.finish_ai_run(
+                args.run_id,
+                status,
+                args.result.clone().unwrap_or_default(),
+                args.error.clone().unwrap_or_default(),
+                args.agent.as_deref(),
+            )?;
+            let snapshot = db.snapshot()?;
+            snapshot
+                .ai_runs
+                .iter()
+                .find(|run| run.id == args.run_id)
+                .and_then(|run| ai_action_request(&snapshot, run))
+                .ok_or_else(|| super_todo_core::t("error.ai.run_missing").to_string())
+        })?;
+        ok(request)
+    }
+
+    #[tool(
+        name = "cancel_ai_action",
+        description = "Cancel a pending AI action request so it will not be executed."
+    )]
+    async fn cancel_ai_action(&self, Parameters(args): Parameters<CancelAiActionArgs>) -> Result<CallToolResult, ErrorData> {
+        let request = self.mutate(|db| {
+            db.cancel_ai_run(args.run_id)?;
+            let snapshot = db.snapshot()?;
+            snapshot
+                .ai_runs
+                .iter()
+                .find(|run| run.id == args.run_id)
+                .and_then(|run| ai_action_request(&snapshot, run))
+                .ok_or_else(|| super_todo_core::t("error.ai.run_missing").to_string())
+        })?;
+        ok(request)
+    }
+
+    #[tool(
         name = "clear_completed",
         description = "Permanently delete all completed tasks."
     )]
@@ -624,6 +926,6 @@ impl TodoMcpServer {
 #[tool_handler(
     name = "super-todo-mcp",
     version = "0.1.0",
-    instructions = "Manage Super Todo projects, tasks and their prerequisite dependencies. All dates use YYYY-MM-DDTHH:MM local time. Read tools are safe to call freely; write tools immediately affect the desktop app's data."
+    instructions = "Manage Super Todo projects, tasks, prerequisites and task AI actions. All dates use YYYY-MM-DDTHH:MM local time. Use list_ai_actions to find triggered AI action requests, claim one, then complete_ai_action with the result. Read tools are safe to call freely; write tools immediately affect the desktop app's data."
 )]
 impl ServerHandler for TodoMcpServer {}

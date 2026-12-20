@@ -93,6 +93,11 @@ fn tauri_ipc_smoke_test() {
         "set_graph_arrow_direction",
         "sqlite_get_location",
         "sqlite_save_location",
+        "save_task_ai_actions",
+        "run_task_ai_action",
+        "ai_detect_agents",
+        "ai_get_agent_settings",
+        "ai_save_agent_settings",
     ] {
         context
             .runtime_authority_mut()
@@ -119,7 +124,12 @@ fn tauri_ipc_smoke_test() {
             github_sync_now,
             set_graph_arrow_direction,
             sqlite_get_location,
-            sqlite_save_location
+            sqlite_save_location,
+            save_task_ai_actions,
+            run_task_ai_action,
+            ai_detect_agents,
+            ai_get_agent_settings,
+            ai_save_agent_settings
         ])
         .build(context)
         .expect("mock app builds");
@@ -594,6 +604,85 @@ fn tauri_ipc_smoke_test() {
     )
     .expect_err("relative path must be rejected");
     assert!(relative.to_string().contains("绝对路径"), "{relative}");
+
+    // 10. Task AI actions: save configuration, create a manual run, and persist
+    // the optional CLI execution command setting.
+    let created = ipc(
+        &webview,
+        "create_todo",
+        json!({ "input": { "title": "AI IPC 任务", "listId": 1 } }),
+    )
+    .expect("create AI test task");
+    let task_id = created["todos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|todo| todo["title"] == "AI IPC 任务")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let ai_snapshot = ipc(
+        &webview,
+        "save_task_ai_actions",
+        json!({
+            "input": {
+                "todoId": task_id,
+                "risk": { "enabled": true, "prompt": "分析这个任务的风险" },
+                "due": { "enabled": false, "prompt": "" }
+            }
+        }),
+    )
+    .expect("save ai actions");
+    assert_eq!(ai_snapshot["aiActions"].as_array().unwrap().len(), 2);
+    let risk_action = ai_snapshot["aiActions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["trigger"] == "risk")
+        .expect("risk action present");
+    assert_eq!(risk_action["enabled"], true);
+    assert_eq!(risk_action["prompt"], json!("分析这个任务的风险"));
+
+    let agents = ipc(&webview, "ai_detect_agents", Value::Null).expect("detect agents");
+    assert_eq!(agents.as_array().unwrap().len(), 3);
+    let agent_default =
+        ipc(&webview, "ai_get_agent_settings", Value::Null).expect("get agent settings");
+    assert_eq!(agent_default["enabled"], true);
+    assert_eq!(agent_default["agent"], "");
+    // Disable automatic execution in this test so creating a run never spawns
+    // a real agent process installed on the developer machine.
+    ipc(
+        &webview,
+        "ai_save_agent_settings",
+        json!({ "input": { "enabled": false, "agent": "" } }),
+    )
+    .expect("disable agent auto run");
+
+    let ran = ipc(
+        &webview,
+        "run_task_ai_action",
+        json!({ "todoId": task_id, "trigger": "risk" }),
+    )
+    .expect("run ai action");
+    assert_eq!(ran["aiRuns"].as_array().unwrap().len(), 1);
+    assert_eq!(ran["aiRuns"][0]["status"], json!("pending"));
+    assert_eq!(ran["aiRuns"][0]["source"], json!("manual"));
+
+    let agent_saved = ipc(
+        &webview,
+        "ai_save_agent_settings",
+        json!({ "input": { "enabled": true, "agent": "codex" } }),
+    )
+    .expect("save agent settings");
+    assert_eq!(agent_saved["enabled"], true);
+    assert_eq!(agent_saved["agent"], json!("codex"));
+    let invalid_agent = ipc(
+        &webview,
+        "ai_save_agent_settings",
+        json!({ "input": { "enabled": true, "agent": "unknown" } }),
+    )
+    .expect_err("unknown agent must be rejected");
+    assert!(invalid_agent.to_string().contains("Agent"), "{invalid_agent}");
 
     drop(webview);
     drop(app);

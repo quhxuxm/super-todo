@@ -126,3 +126,76 @@ pub struct TaskIdArgs {
     /// Id of the task.
     pub id: i64,
 }
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetTaskAiActionArgs {
+    /// Id of the task.
+    pub task_id: i64,
+    /// Trigger moment: risk or due.
+    pub trigger: String,
+    /// Whether this AI action is enabled.
+    pub enabled: bool,
+    /// Instructions sent to the AI agent when the trigger fires.
+    #[serde(default)]
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearTaskAiActionArgs {
+    /// Id of the task.
+    pub task_id: i64,
+    /// Trigger moment: risk or due.
+    pub trigger: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ListAiActionsArgs {
+    /// Filter by status: pending (default), running, succeeded, failed, cancelled or all.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Filter by trigger moment: risk or due.
+    #[serde(default)]
+    pub trigger: Option<String>,
+    /// Only requests for this task id.
+    #[serde(default)]
+    pub task_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimAiActionArgs {
+    /// Id of the AI action request returned by list_pending_ai_actions.
+    pub run_id: i64,
+    /// Agent name recorded on the run. Defaults to mcp-agent.
+    #[serde(default)]
+    pub agent: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CompleteAiActionArgs {
+    /// Id of the claimed AI action request.
+    pub run_id: i64,
+    /// succeeded (default) or failed.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Execution result text stored on the task.
+    #[serde(default)]
+    pub result: Option<String>,
+    /// Error message when status is failed.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Agent name recorded on the run.
+    #[serde(default)]
+    pub agent: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelAiActionArgs {
+    /// Id of a pending AI action request.
+    pub run_id: i64,
+}
