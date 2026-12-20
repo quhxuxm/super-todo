@@ -10,10 +10,11 @@
 
 ### 界面风格
 
-- 侧栏底部的「设置」按钮打开配置菜单，目前包含「界面风格」「界面语言」和「GitHub 同步」三项，每项显示当前取值与同步状态；点击菜单外任意位置或再次点击按钮即可收起。后续配置项统一加在这个菜单里。
+- 侧栏底部的「设置」按钮打开配置菜单，包含「界面风格」「界面语言」「GitHub 配置」以及桌面端的「AI Agent 接入」「数据存储位置」「检查更新」；每项显示当前取值与状态，点击菜单外任意位置或再次点击按钮即可收起。后续配置项统一加在这个菜单里。
 - 在配置菜单中点击「界面语言」，可在简体中文与 English 之间切换：侧栏、视图、弹窗、依赖图谱、日期格式、提示消息以及后端返回的校验与同步错误都会使用所选语言；切换立即生效并保存在本机，下次打开自动恢复。
 - 在配置菜单中点击「界面风格」，可预览并选择默认暖纸、GitHub 浅色／深色或 VS Code 浅色／深色。
 - 切换立即应用到任务列表、依赖图谱和弹窗。主题保存在当前设备，下次打开时自动恢复。
+- **数据存储位置（桌面端）**：在配置菜单中点击「数据存储位置」，可以手动输入或用系统文件夹选择器指定 `super-todo.db` 所在目录。保存后重启应用生效；目标目录已有 `super-todo.db` 时直接使用该文件，否则通过 `VACUUM INTO` 把当前数据完整复制过去。选择保存在平台配置目录的 `app-settings.json`（Unix 下文件权限 `0600`），移动后独立 `super-todo-mcp` 也会自动读取该位置；Android 仍使用应用私有数据目录。
 - 桌面版将鼠标移到侧栏右边缘即可看到拖动提示，可拖动边缘调整宽度，也可用 Tab 聚焦边缘后按左右方向键调整。点击侧栏顶部的箭头可收起或展开侧栏，收起后仍可通过图标切换视图和项目。宽度和展开状态保存在当前设备。
 - 侧栏的「智能视图」固定不动，项目列表在自己的区域里滚动；项目超过 6 个时，标题旁显示项目总数，并出现「筛选项目」输入框，按名称实时过滤。切换项目后筛选自动清空，当前项目始终滚动到可见位置。名称包含 `/` 的项目按首个 `/` 归入可折叠项目组（例如 `a/b`、`a/c` 显示在 `a` 组下），组内项目缩进显示；拖拽可调整项目组的顺序，或调整同组内子项目的顺序，排序结果保存在数据库中。手机端的项目条可横向滑动，并在最前面显示项目总数。
 
@@ -246,6 +247,78 @@ macOS / Apple Silicon 构建产物：
 在本机测试 macOS 通知时，可用 `APPLE_SIGNING_IDENTITY=- cargo tauri build` 生成临时签名的应用，再将它安装到「应用程序」。
 
 Windows 与 Linux 的产物位于 `src-tauri/target/release/bundle/` 下对应格式的目录。
+
+### 自动更新（macOS / Windows / Linux 桌面端）
+
+三个桌面平台都使用 Tauri 2 内置 updater：启动时静默检查，发现新版本会弹出提示；也可以随时从侧栏「设置 → 检查更新」手动检查。下载的安装包会先用内置公钥验签，通过后才会安装；macOS / Linux 安装完成后点「立即重启」生效，Windows 的 NSIS / MSI 安装器会自行重启应用。Android 端不参与此机制，仍通过应用市场或安装包更新。
+
+更新源固定为 GitHub Releases 的 `latest.json`：
+
+```
+https://github.com/quhxuxm/super-todo/releases/latest/download/latest.json
+```
+
+各平台更新的产物与 manifest 平台键：
+
+| 平台 | manifest 平台键 | 更新产物 |
+| --- | --- | --- |
+| macOS（Apple Silicon） | `darwin-aarch64` | `bundle/macos/*.app.tar.gz` |
+| Windows x64 | `windows-x86_64`（含 `-nsis` / `-msi`） | `bundle/nsis/*-setup.exe`、`bundle/msi/*.msi` |
+| Linux x64 | `linux-x86_64`（含 `-appimage` / `-deb` / `-rpm`） | `bundle/appimage/*.AppImage`、`.deb`、`.rpm` |
+
+**首次准备（只需一次）**
+
+```bash
+# 生成签名密钥对，私钥默认保存在 ~/.tauri/super-todo.key，公钥在 .key.pub
+cargo tauri signer generate -w "$HOME/.tauri/super-todo.key" --ci
+```
+
+把 `.key.pub` 的内容填入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。私钥不要提交到仓库；丢失后无法再为更新包签名。在 GitHub 仓库的 Settings → Secrets and variables → Actions 中添加 `TAURI_SIGNING_PRIVATE_KEY`（私钥文件完整内容），如设置了密码再添加 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
+
+**三平台发版（推荐）**
+
+```bash
+./scripts/release.sh 0.2.0 "本次更新说明"   # 同步三处版本号并本地校验签名构建
+git add src-tauri/tauri.conf.json src-tauri/Cargo.toml frontend/Cargo.toml
+git commit -m 'chore: release v0.2.0'
+git tag v0.2.0 && git push && git push origin v0.2.0
+```
+
+注意：在第一次发布 GitHub Release（并上传 `latest.json`）之前，更新检查会提示无法获取更新信息，这是正常的；发布首个 Release 后即可正常检查更新。
+
+推送 `v*` 标签会触发 `.github/workflows/release.yml`：分别在 macOS（`aarch64-apple-darwin`）、Windows（`x86_64-pc-windows-msvc`）和 Linux（`x86_64-unknown-linux-gnu`）构建签名产物，随后合并三个平台的签名与下载地址生成唯一的 `latest.json` 并创建 GitHub Release。发布完成后各端启动时都会读取同一份 manifest 并选中自己的平台键。
+
+单平台本地构建也可以直接运行 `./scripts/release.sh 0.2.0 "说明"`：脚本只打包当前系统，脚本会生成仅包含当前平台条目的 `src-tauri/latest.json`，并打印打 tag 与 `gh release create` 的提示；把 `latest.json` 以及其中引用的每个产物和对应 `.sig` 文件一并上传即可。要让三个平台同时具备自动更新，请使用上面的 Actions 流程或手动合并各平台条目。
+
+`latest.json` 结构（示例包含三个平台）：
+
+```json
+{
+  "version": "0.2.0",
+  "notes": "更新说明",
+  "pub_date": "2026-12-20T12:00:00Z",
+  "platforms": {
+    "darwin-aarch64": {
+      "signature": "<.sig 文件内容>",
+      "url": "https://github.com/quhxuxm/super-todo/releases/download/v0.2.0/Super%20Todo.app.tar.gz"
+    },
+    "windows-x86_64": {
+      "signature": "<.sig 文件内容>",
+      "url": "https://github.com/quhxuxm/super-todo/releases/download/v0.2.0/Super%20Todo_0.2.0_x64-setup.exe"
+    },
+    "linux-x86_64": {
+      "signature": "<.sig 文件内容>",
+      "url": "https://github.com/quhxuxm/super-todo/releases/download/v0.2.0/Super%20Todo_0.2.0_amd64.AppImage"
+    }
+  }
+}
+```
+
+macOS 上 updater 使用的是 `.app.tar.gz`（在 `bundle/macos/` 下），不是 `.dmg`；DMG 仍保留给用户手动下载。正式发版建议配置 `APPLE_SIGNING_IDENTITY`，否则自更新后的应用可能被 Gatekeeper 拦截。Linux 的 AppImage 支持就地自更新，deb / rpm 安装会调用系统包管理器并可能请求管理员权限；Windows 默认使用 NSIS 安装包升级。
+
+**本地联调**
+
+在 `src-tauri/tauri.conf.json` 中把 `plugins.updater.endpoints` 临时改成本地静态服务地址，并加上 `"dangerousInsecureTransportProtocol": true`（HTTP 必需，仅用于本地测试），构建后用旧版本启动即可验证「检查 → 下载 → 安装 → 重启」全链路。验证完记得改回 GitHub 地址。
 
 ### Android 构建
 

@@ -91,6 +91,8 @@ fn tauri_ipc_smoke_test() {
         "github_sync_save_settings",
         "github_sync_now",
         "set_graph_arrow_direction",
+        "sqlite_get_location",
+        "sqlite_save_location",
     ] {
         context
             .runtime_authority_mut()
@@ -115,7 +117,9 @@ fn tauri_ipc_smoke_test() {
             github_sync_get_settings,
             github_sync_save_settings,
             github_sync_now,
-            set_graph_arrow_direction
+            set_graph_arrow_direction,
+            sqlite_get_location,
+            sqlite_save_location
         ])
         .build(context)
         .expect("mock app builds");
@@ -124,11 +128,14 @@ fn tauri_ipc_smoke_test() {
     // test state directly on the built app before sending IPC requests.
     let database = Database::open(setup_dir.join("super-todo.db")).expect("open test database");
     let sync = GithubSyncStore::new(GithubSyncStore::config_path(&setup_dir));
+    let settings_path = storage::AppSettings::config_path(&setup_dir);
     app.manage(AppState {
         db: Arc::new(Mutex::new(database)),
         sync: Mutex::new(sync),
         sync_gate: tokio::sync::Mutex::new(()),
-        data_dir: setup_dir,
+        data_dir: setup_dir.clone(),
+        default_data_dir: setup_dir.clone(),
+        settings: Mutex::new(storage::AppSettings::load(settings_path)),
         app_handle: None,
         mcp: Mutex::new(McpRuntime {
             port: 0,
@@ -556,6 +563,37 @@ fn tauri_ipc_smoke_test() {
     let sync_config_path = dir.join("github-sync.json");
     let sync_config_text = std::fs::read_to_string(&sync_config_path).expect("sync config file");
     assert!(sync_config_text.contains("ghp_ipc_smoke_secret"));
+
+    // 9. SQLite storage location: saving a new folder exports the database and
+    // asks for a restart instead of swapping the open connection.
+    let location = ipc(&webview, "sqlite_get_location", Value::Null).expect("get location");
+    assert_eq!(location["restartRequired"], false);
+    let moved_dir = dir.join("moved-db");
+    let saved_location = ipc(
+        &webview,
+        "sqlite_save_location",
+        json!({ "dir": moved_dir.to_string_lossy() }),
+    )
+    .expect("save storage location");
+    assert_eq!(saved_location["restartRequired"], true);
+    assert!(moved_dir.join("super-todo.db").is_file());
+    let settings_text =
+        std::fs::read_to_string(dir.join("app-settings.json")).expect("settings file");
+    assert!(settings_text.contains("moved-db"));
+    let reset_location = ipc(
+        &webview,
+        "sqlite_save_location",
+        json!({ "dir": setup_dir.to_string_lossy() }),
+    )
+    .expect("reset storage location");
+    assert_eq!(reset_location["restartRequired"], false);
+    let relative = ipc(
+        &webview,
+        "sqlite_save_location",
+        json!({ "dir": "relative/folder" }),
+    )
+    .expect_err("relative path must be rejected");
+    assert!(relative.to_string().contains("绝对路径"), "{relative}");
 
     drop(webview);
     drop(app);

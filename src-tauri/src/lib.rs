@@ -16,8 +16,11 @@ mod github;
 #[cfg(test)]
 mod ipc_tests;
 mod notifications;
+#[cfg_attr(mobile, allow(dead_code))]
+mod storage;
 #[cfg(desktop)]
 mod tray;
+mod updater;
 use super_todo_store::{Database, SyncDecision};
 use github::GithubSyncStore;
 use notifications::NotificationScheduler;
@@ -35,6 +38,10 @@ struct AppState {
     /// Serializes sync operations while allowing local edits during network requests.
     sync_gate: tokio::sync::Mutex<()>,
     data_dir: PathBuf,
+    /// Default platform data folder, kept so the storage dialog can reset.
+    default_data_dir: PathBuf,
+    /// Persisted settings such as the selected SQLite folder.
+    settings: Mutex<storage::AppSettings>,
     /// Used to refresh OS reminders after a mutation. Absent in mock IPC tests.
     app_handle: Option<AppHandle>,
     /// Runtime state of the embedded MCP HTTP server, started on demand.
@@ -657,6 +664,124 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
     }
 }
 
+// --------------------------------------------------------- storage location
+
+fn sqlite_location_view(state: &AppState) -> storage::SqliteLocationView {
+    let default_dir = storage::normalize_dir(&state.default_data_dir);
+    let configured = state
+        .settings
+        .lock()
+        .ok()
+        .and_then(|settings| settings.sqlite_dir().map(str::to_string));
+    let selected = match configured.as_deref() {
+        Some(dir) => storage::resolve_data_dir(&state.default_data_dir, Some(dir)),
+        None => default_dir.clone(),
+    };
+    let selected = storage::normalize_dir(&selected);
+    let current_dir = storage::normalize_dir(&state.data_dir);
+    storage::SqliteLocationView {
+        dir: selected.to_string_lossy().to_string(),
+        db_path: storage::db_file(&selected).to_string_lossy().to_string(),
+        current_dir: current_dir.to_string_lossy().to_string(),
+        default_dir: default_dir.to_string_lossy().to_string(),
+        restart_required: !storage::same_dir(&selected, &current_dir),
+    }
+}
+
+#[tauri::command]
+fn sqlite_get_location(state: State<'_, AppState>) -> storage::SqliteLocationView {
+    sqlite_location_view(&state)
+}
+
+/// Opens the system folder picker. Returns `None` when the user cancels.
+///
+/// Must be `async`: blocking dialogs cannot run on the main thread, otherwise
+/// the event loop deadlocks and the app freezes. Async commands run on the
+/// async runtime, leaving the main thread free to show the dialog.
+#[tauri::command]
+#[cfg_attr(mobile, allow(unused_variables))]
+async fn sqlite_choose_directory(app: AppHandle) -> Result<Option<String>, String> {
+    #[cfg(mobile)]
+    return Err(super_todo_core::t("storage.error.mobile").to_string());
+
+    #[cfg(desktop)]
+    {
+        let Some(path) = app
+            .dialog()
+            .file()
+            .set_title(super_todo_core::t("storage.title"))
+            .blocking_pick_folder()
+        else {
+            return Ok(None);
+        };
+        let path = path
+            .into_path()
+            .map_err(|_| super_todo_core::t("storage.error.absolute").to_string())?;
+        Ok(Some(path.to_string_lossy().to_string()))
+    }
+}
+
+/// Validates the chosen folder, copies the live database there when needed
+/// and remembers the folder for the next launch. The running database is not
+/// swapped in place; the UI asks the user to restart when needed.
+#[tauri::command]
+#[cfg_attr(mobile, allow(unused_variables))]
+fn sqlite_save_location(
+    state: State<'_, AppState>,
+    dir: Option<String>,
+) -> Result<storage::SqliteLocationView, String> {
+    #[cfg(mobile)]
+    return Err(super_todo_core::t("storage.error.mobile").to_string());
+
+    #[cfg(desktop)]
+    {
+        let requested = dir.unwrap_or_default().trim().to_string();
+        let target_dir = if requested.is_empty() {
+            storage::normalize_dir(&state.default_data_dir)
+        } else {
+            let path = PathBuf::from(&requested);
+            if !path.is_absolute() {
+                return Err(super_todo_core::t("storage.error.absolute").to_string());
+            }
+            std::fs::create_dir_all(&path).map_err(|error| {
+                super_todo_core::t_args("storage.error.mkdir_failed", &[error.to_string()])
+            })?;
+            storage::normalize_dir(&path)
+        };
+
+        if !storage::same_dir(&target_dir, &state.data_dir) {
+            let target_file = storage::db_file(&target_dir);
+            if target_file.exists() {
+                if !target_file.is_file() || !storage::is_sqlite_file(&target_file) {
+                    return Err(super_todo_core::t("storage.error.invalid_target").to_string());
+                }
+            } else if let Err(error) =
+                with_db(&state, |db| db.export_snapshot(&target_file))
+            {
+                let _ = std::fs::remove_file(&target_file);
+                return Err(super_todo_core::t_args(
+                    "storage.error.copy_failed",
+                    &[error],
+                ));
+            }
+        }
+
+        let stored = if storage::same_dir(&target_dir, &state.default_data_dir) {
+            None
+        } else {
+            Some(target_dir.to_string_lossy().to_string())
+        };
+        {
+            let mut settings = state
+                .settings
+                .lock()
+                .map_err(|_| super_todo_core::t("storage.error.unavailable").to_string())?;
+            settings.set_sqlite_dir(stored)?;
+        }
+        Ok(sqlite_location_view(&state))
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
@@ -668,19 +793,23 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_dialog::init());
     builder
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            let data_dir = app
+            let default_data_dir = app
                 .path()
                 .app_data_dir()
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
-            std::fs::create_dir_all(&data_dir)?;
             let config_dir = app
                 .path()
                 .app_config_dir()
-                .unwrap_or_else(|_| data_dir.clone());
+                .unwrap_or_else(|_| default_data_dir.clone());
             std::fs::create_dir_all(&config_dir)?;
+            let settings =
+                storage::AppSettings::load(storage::AppSettings::config_path(&config_dir));
+            let data_dir = storage::resolve_data_dir(&default_data_dir, settings.sqlite_dir());
+            std::fs::create_dir_all(&data_dir)?;
             let database = Arc::new(Mutex::new(
-                Database::open(data_dir.join("super-todo.db"))
+                Database::open(storage::db_file(&data_dir))
                     .map_err(std::io::Error::other)?,
             ));
             let initial_snapshot = database
@@ -696,6 +825,8 @@ pub fn run() {
                 sync: Mutex::new(sync),
                 sync_gate: tokio::sync::Mutex::new(()),
                 data_dir,
+                default_data_dir,
+                settings: Mutex::new(settings),
                 app_handle: Some(app.handle().clone()),
                 mcp: Mutex::new(McpRuntime {
                     port: 0,
@@ -710,6 +841,7 @@ pub fn run() {
             notifications::setup_android_channel(app.handle());
             scheduler.reschedule(app.handle(), &initial_snapshot);
             app.manage(scheduler);
+            app.manage(updater::UpdateProgressState::default());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -750,7 +882,15 @@ pub fn run() {
             set_ui_language,
             set_graph_arrow_direction,
             save_graph_state,
-            set_graph_fullscreen
+            set_graph_fullscreen,
+            updater::app_version,
+            updater::check_update,
+            updater::install_update,
+            updater::update_progress,
+            updater::relaunch_app,
+            sqlite_get_location,
+            sqlite_save_location,
+            sqlite_choose_directory
         ])
         .build(tauri::generate_context!())
         .expect("error while building Super Todo")

@@ -11,7 +11,7 @@ use crate::api::McpStatus;
 use crate::components::icons::Icon;
 use crate::components::project_tree::ProjectList;
 use crate::components::theme_modal::Theme;
-use crate::i18n::{current_lang, tf, tr};
+use crate::i18n::{current_lang, t, tf, tr};
 
 #[wasm_bindgen]
 extern "C" {
@@ -166,6 +166,8 @@ pub fn Sidebar(
     on_open_theme: EventHandler<()>,
     on_open_language: EventHandler<()>,
     on_open_mcp: EventHandler<()>,
+    on_open_storage: EventHandler<()>,
+    on_open_update: EventHandler<()>,
 ) -> Element {
     let width = use_signal(|| match sidebar_width() {
         0 => DEFAULT_WIDTH,
@@ -642,6 +644,42 @@ pub fn Sidebar(
                                     }
                                     span { class: "config-item-icon", aria_hidden: "true",
                                         Icon { name: "settings", size: 15 }
+                                    }
+                                }
+                                button {
+                                    class: "config-item",
+                                    r#type: "button",
+                                    role: "menuitem",
+                                    title: t("storage.sidebar.tooltip"),
+                                    onclick: move |_| {
+                                        config_menu.set(false);
+                                        on_open_storage.call(());
+                                    },
+                                    span { class: "status-dot" }
+                                    span { class: "config-item-copy",
+                                        span { class: "config-item-title", {t("storage.sidebar.title")} }
+                                        span { class: "config-item-value", {t("storage.sidebar.value")} }
+                                    }
+                                    span { class: "config-item-icon", aria_hidden: "true",
+                                        Icon { name: "folder", size: 15 }
+                                    }
+                                }
+                                button {
+                                    class: "config-item",
+                                    r#type: "button",
+                                    role: "menuitem",
+                                    title: t("update.sidebar.tooltip"),
+                                    onclick: move |_| {
+                                        config_menu.set(false);
+                                        on_open_update.call(());
+                                    },
+                                    span { class: "status-dot" }
+                                    span { class: "config-item-copy",
+                                        span { class: "config-item-title", {t("update.sidebar.title")} }
+                                        span { class: "config-item-value", {t("update.sidebar.value")} }
+                                    }
+                                    span { class: "config-item-icon", aria_hidden: "true",
+                                        Icon { name: "download", size: 15 }
                                     }
                                 }
                             }

@@ -31,10 +31,12 @@ use components::project_menu::{ProjectDialogMode, ProjectListDialog, ProjectPick
 use components::sidebar::{
     load_pinned_projects, save_pinned_projects, save_sidebar_collapsed, sidebar_collapsed, Sidebar,
 };
+use components::storage_modal::StorageModal;
 use components::sync_modal::SyncSettingsModal;
 use components::task_row::TaskRow;
 use components::theme_modal::{Theme, ThemeModal};
-use i18n::{current_lang, tf, tr};
+use components::update_modal::UpdateModal;
+use i18n::{current_lang, t, tf, tr};
 
 static MAIN_CSS: Asset = asset!("/assets/main.css");
 
@@ -234,6 +236,21 @@ fn App() -> Element {
     });
     let mut mcp_results = use_signal(Vec::<api::McpConfigResult>::new);
     let mut mcp_busy = use_signal(|| false);
+    // Desktop auto-update state. The modal is opened on a successful startup
+    // check when a newer release exists, and from the settings menu otherwise.
+    let mut update_modal_open = use_signal(|| false);
+    let mut update_info = use_signal(|| None::<api::UpdateInfo>);
+    let mut update_busy = use_signal(|| false);
+    let mut update_installed = use_signal(|| false);
+    let mut update_checked = use_signal(|| false);
+    let mut update_progress = use_signal(api::DownloadProgress::default);
+    let mut update_error = use_signal(|| None::<String>);
+    let mut app_version = use_signal(String::new);
+    // Desktop SQLite storage location settings.
+    let mut storage_modal_open = use_signal(|| false);
+    let mut storage_location = use_signal(|| None::<api::SqliteLocation>);
+    let mut storage_busy = use_signal(|| false);
+    let mut storage_error = use_signal(|| None::<String>);
     let mut sync_modal_error = use_signal(|| None::<String>);
     let mut sync_saving = use_signal(|| false);
     let sync_running = use_signal(|| false);
@@ -286,6 +303,25 @@ fn App() -> Element {
                     toast,
                     snapshot,
                 );
+            }
+        }
+        if !api::is_android() {
+            if let Ok(location) = api::sqlite_get_location().await {
+                storage_location.set(Some(location));
+            }
+            if let Ok(version) = api::app_version().await {
+                app_version.set(version);
+            }
+            // Silent startup check: only surface a dialog when an update is
+            // actually available. Network failures are intentionally ignored.
+            match api::check_update().await {
+                Ok(Some(release)) => {
+                    update_info.set(Some(release));
+                    update_checked.set(true);
+                    update_modal_open.set(true);
+                }
+                Ok(None) => update_checked.set(true),
+                Err(_) => {}
             }
         }
     });
@@ -416,6 +452,114 @@ fn App() -> Element {
             auto_sync();
         }
     });
+
+    // Poll the backend's download progress while an update is installing.
+    use_future(move || async move {
+        loop {
+            if *update_busy.peek() {
+                if let Ok(value) = api::update_progress().await {
+                    update_progress.set(value);
+                }
+            }
+            TimeoutFuture::new(200).await;
+        }
+    });
+
+    let open_update_modal = move |_| {
+        if !api::is_android() {
+            update_error.set(None);
+            update_installed.set(false);
+            update_modal_open.set(true);
+        }
+    };
+
+    let run_update_check = move |_| {
+        if update_busy() {
+            return;
+        }
+        update_busy.set(true);
+        update_error.set(None);
+        spawn(async move {
+            match api::check_update().await {
+                Ok(Some(release)) => {
+                    update_info.set(Some(release));
+                    update_installed.set(false);
+                    update_checked.set(true);
+                }
+                Ok(None) => {
+                    update_info.set(None);
+                    update_error.set(None);
+                    update_checked.set(true);
+                }
+                Err(message) => {
+                    update_checked.set(false);
+                    update_error.set(Some(message));
+                }
+            }
+            update_busy.set(false);
+        });
+    };
+
+    let run_update_install = move |_| {
+        if update_busy() {
+            return;
+        }
+        update_busy.set(true);
+        update_error.set(None);
+        spawn(async move {
+            match api::install_update().await {
+                Ok(()) => update_installed.set(true),
+                Err(message) => update_error.set(Some(message)),
+            }
+            update_busy.set(false);
+        });
+    };
+
+    let relaunch_app = move |_| {
+        spawn(async move {
+            if let Err(message) = api::relaunch_app().await {
+                update_error.set(Some(message));
+            }
+        });
+    };
+
+    let open_storage_modal = move |_| {
+        if api::is_android() {
+            return;
+        }
+        storage_error.set(None);
+        storage_modal_open.set(true);
+        spawn(async move {
+            match api::sqlite_get_location().await {
+                Ok(location) => storage_location.set(Some(location)),
+                Err(message) => storage_error.set(Some(message)),
+            }
+        });
+    };
+
+    let save_storage_location = move |dir: String| {
+        if storage_busy() {
+            return;
+        }
+        storage_busy.set(true);
+        storage_error.set(None);
+        spawn(async move {
+            let dir = dir.trim().to_string();
+            let dir = if dir.is_empty() { None } else { Some(dir) };
+            match api::sqlite_save_location(dir).await {
+                Ok(location) => {
+                    let needs_restart = location.restart_required;
+                    storage_location.set(Some(location));
+                    if !needs_restart {
+                        storage_modal_open.set(false);
+                        toast_now(toast, t("storage.saved_no_restart"), ToastTone::Success);
+                    }
+                }
+                Err(message) => storage_error.set(Some(message)),
+            }
+            storage_busy.set(false);
+        });
+    };
 
     let mut save_sync_settings = move |input: GithubSyncSettingsInput| {
         if sync_saving() {
@@ -977,6 +1121,8 @@ fn App() -> Element {
     let theme_modal_open_value = theme_modal_open();
     let language_modal_open_value = language_modal_open();
     let mcp_modal_open_value = !api::is_android() && mcp_modal_open();
+    let update_modal_open_value = !api::is_android() && update_modal_open();
+    let storage_modal_open_value = !api::is_android() && storage_modal_open();
 
     let lists = snapshot_value
         .as_ref()
@@ -1059,7 +1205,9 @@ fn App() -> Element {
         || sync_modal_open_value
         || theme_modal_open_value
         || language_modal_open_value
-        || mcp_modal_open_value;
+        || mcp_modal_open_value
+        || update_modal_open_value
+        || storage_modal_open_value;
     let show_list_in_rows = !matches!(normalized_view, View::List(_));
     let placeholder = match &normalized_view {
         View::Today => tr("为今天添加一件小事…", "Add something for today…"),
@@ -1181,6 +1329,8 @@ fn App() -> Element {
                     on_open_theme: move |_| theme_modal_open.set(true),
                     on_open_language: move |_| language_modal_open.set(true),
                     on_open_mcp: move |_| mcp_modal_open.set(true),
+                    on_open_storage: open_storage_modal,
+                    on_open_update: open_update_modal,
                 }
 
                 main { class: "main",
@@ -1638,6 +1788,38 @@ fn App() -> Element {
                         on_start: move |_| start_mcp(()),
                         on_stop: move |_| stop_mcp(()),
                         on_close: move |_| mcp_modal_open.set(false),
+                    }
+                }
+
+                if update_modal_open_value {
+                    UpdateModal {
+                        current_version: app_version(),
+                        info: update_info(),
+                        busy: update_busy(),
+                        installed: update_installed(),
+                        checked: update_checked(),
+                        progress: update_progress(),
+                        error: update_error(),
+                        on_check: run_update_check,
+                        on_install: run_update_install,
+                        on_relaunch: relaunch_app,
+                        on_close: move |_| update_modal_open.set(false),
+                    }
+                }
+
+                if storage_modal_open_value {
+                    if let Some(location) = storage_location() {
+                        StorageModal {
+                            location,
+                            busy: storage_busy(),
+                            error: storage_error(),
+                            on_save: save_storage_location,
+                            on_relaunch: relaunch_app,
+                            on_close: move |_| {
+                                storage_modal_open.set(false);
+                                storage_error.set(None);
+                            },
+                        }
                     }
                 }
 

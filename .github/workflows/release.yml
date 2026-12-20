@@ -1,0 +1,215 @@
+name: Release
+
+# Push a tag like v0.2.0 to build signed updater artifacts for macOS, Windows
+# and Linux, merge every platform's signature into one latest.json and publish
+# the GitHub Release consumed by the in-app updater.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: macos-aarch64
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            artifact: linux-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libfuse2 \
+            file
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri -> target
+            frontend -> target
+            crates/todo-store -> target
+            crates/todo-mcp -> target
+            crates/todo-core -> target
+          key: ${{ matrix.target }}
+
+      - name: Install Dioxus CLI
+        run: cargo install dioxus-cli --version 0.7.12 --locked
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version 2.13.0 --locked
+
+      - name: Build signed desktop bundles
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: cargo tauri build --target ${{ matrix.target }}
+
+      - name: Collect updater artifacts
+        shell: bash
+        run: |
+          DEST="release-artifacts/${{ matrix.artifact }}"
+          mkdir -p "$DEST"
+          BASE="src-tauri/target/${{ matrix.target }}/release/bundle"
+          if [ -d "$BASE/macos" ]; then
+            find "$BASE/macos" -maxdepth 1 -type f \( -name "*.app.tar.gz" -o -name "*.app.tar.gz.sig" -o -name "*.dmg" \) -exec cp {} "$DEST/" \;
+          fi
+          if [ -d "$BASE/dmg" ]; then
+            find "$BASE/dmg" -maxdepth 1 -type f -name "*.dmg" -exec cp {} "$DEST/" \;
+          fi
+          if [ -d "$BASE/nsis" ]; then
+            find "$BASE/nsis" -maxdepth 1 -type f \( -name "*-setup.exe" -o -name "*-setup.exe.sig" \) -exec cp {} "$DEST/" \;
+          fi
+          if [ -d "$BASE/msi" ]; then
+            find "$BASE/msi" -maxdepth 1 -type f \( -name "*.msi" -o -name "*.msi.sig" \) -exec cp {} "$DEST/" \;
+          fi
+          if [ -d "$BASE/appimage" ]; then
+            find "$BASE/appimage" -maxdepth 1 -type f \( -name "*.AppImage" -o -name "*.AppImage.sig" -o -name "*.AppImage.tar.gz" -o -name "*.AppImage.tar.gz.sig" \) -exec cp {} "$DEST/" \;
+          fi
+          if [ -d "$BASE/deb" ]; then
+            find "$BASE/deb" -maxdepth 1 -type f \( -name "*.deb" -o -name "*.deb.sig" \) -exec cp {} "$DEST/" \;
+          fi
+          if [ -d "$BASE/rpm" ]; then
+            find "$BASE/rpm" -maxdepth 1 -type f \( -name "*.rpm" -o -name "*.rpm.sig" \) -exec cp {} "$DEST/" \;
+          fi
+          find "$DEST" -maxdepth 1 -type f -print
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: release-artifacts/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-aarch64
+          path: dist/macos
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/windows
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/linux
+
+      - name: Build latest.json and assemble release assets
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, pathlib, shutil, urllib.parse
+
+          root = pathlib.Path("release-assets")
+          root.mkdir(exist_ok=True)
+          for path in pathlib.Path("dist").rglob("*"):
+              if path.is_file():
+                  shutil.copy2(path, root / path.name)
+
+          def first(pattern, contains=None):
+              matches = [
+                  path for path in sorted(root.glob(pattern))
+                  if path.is_file() and not path.name.endswith(".sig")
+              ]
+              if contains is not None:
+                  matches = [path for path in matches if contains in path.name]
+              return matches[0] if matches else None
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.lstrip("v")
+          repo = os.environ.get("GITHUB_REPOSITORY", "quhxuxm/super-todo")
+          stamp = (
+              datetime.datetime.now(datetime.timezone.utc)
+              .replace(microsecond=0)
+              .isoformat()
+              .replace("+00:00", "Z")
+          )
+
+          platforms = {}
+
+          def add(key, artifact):
+              if artifact is None:
+                  return
+              signature = artifact.with_name(artifact.name + ".sig")
+              if not signature.is_file():
+                  print(f"  ! missing signature for {artifact.name}, skipping")
+                  return
+              name = urllib.parse.quote(artifact.name)
+              platforms[key] = {
+                  "signature": signature.read_text().strip(),
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+              }
+              print(f"  + {key}: {artifact.name}")
+
+          mac = first("*.app.tar.gz")
+          add("darwin-aarch64", mac)
+
+          nsis = first("*x64-setup.exe") or first("*-setup.exe")
+          add("windows-x86_64", nsis)
+          add("windows-x86_64-nsis", nsis)
+          msi = first("*.msi", contains="x64") or first("*.msi")
+          add("windows-x86_64-msi", msi)
+
+          appimage = first("*.AppImage.tar.gz") or first("*.AppImage")
+          add("linux-x86_64", appimage)
+          add("linux-x86_64-appimage", appimage)
+          add("linux-x86_64-deb", first("*.deb"))
+          add("linux-x86_64-rpm", first("*.rpm"))
+
+          if not platforms:
+              raise SystemExit("No signed updater artifacts were produced")
+
+          manifest = {
+              "version": version,
+              "notes": os.environ.get("RELEASE_NOTES", f"Super Todo {tag}"),
+              "pub_date": stamp,
+              "platforms": platforms,
+          }
+          (root / "latest.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+          )
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --title "Super Todo $TAG" --generate-notes
+          fi

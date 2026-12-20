@@ -3,6 +3,7 @@
 (function () {
   const PREVIEW_DB_KEY = "__super_todo_preview_db_v1";
   const PREVIEW_SYNC_KEY = "__super_todo_preview_sync_v1";
+  const PREVIEW_STORAGE_KEY = "__super_todo_preview_storage_v1";
   const THEME_KEY = "__super_todo_theme_v1";
   const LANG_KEY = "__super_todo_lang_v1";
   const SIDEBAR_KEY = "__super_todo_sidebar_collapsed";
@@ -760,9 +761,55 @@
       return undefined;
     }
 
+    // Browser preview has no updater. Report "no update" so the UI can be
+    // exercised with `dx serve --web` without hitting the desktop bridge.
+    function handleUpdate(cmd) {
+      if (cmd === "app_version") return "preview";
+      if (cmd === "check_update") return null;
+      if (cmd === "install_update" || cmd === "relaunch_app") return null;
+      if (cmd === "update_progress") return { downloaded: 0, total: null };
+      return undefined;
+    }
+
+    // Browser preview has no native folder picker; keep the selected folder
+    // in localStorage so the modal can be exercised.
+    function storageView(dir) {
+      const folder = String(dir || "/preview/super-todo-data");
+      return {
+        dir: folder,
+        dbPath: folder.replace(/\/+$/, "") + "/super-todo.db",
+        currentDir: folder,
+        defaultDir: "/preview/super-todo-data",
+        restartRequired: false,
+      };
+    }
+
+    function handleStorage(cmd, args) {
+      if (cmd === "sqlite_get_location") {
+        let saved = "";
+        try {
+          saved = localStorage.getItem(PREVIEW_STORAGE_KEY) || "";
+        } catch (_) {}
+        return storageView(saved);
+      }
+      if (cmd === "sqlite_choose_directory") return null;
+      if (cmd === "sqlite_save_location") {
+        const dir = String((args && args.dir) || "").trim() || "/preview/super-todo-data";
+        try {
+          localStorage.setItem(PREVIEW_STORAGE_KEY, dir);
+        } catch (_) {}
+        return storageView(dir);
+      }
+      return undefined;
+    }
+
     function handle(cmd, args) {
       const syncResult = handleSync(cmd, args);
       if (syncResult !== undefined) return syncResult;
+      const updateResult = handleUpdate(cmd);
+      if (updateResult !== undefined) return updateResult;
+      const storageResult = handleStorage(cmd, args);
+      if (storageResult !== undefined) return storageResult;
       if (cmd === "external_change_stamp") return "";
       if (cmd === "agent_mcp_status") return { enabled: false, port: 0, url: "" };
       if (cmd === "agent_mcp_start_and_configure") return [{ enabled: false, port: 0, url: "" }, []];

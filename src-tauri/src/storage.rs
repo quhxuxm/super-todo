@@ -1,0 +1,203 @@
+//! Persistent application settings and the SQLite storage location.
+//!
+//! The selected folder is stored in the platform config directory and read
+//! before the database is opened. Moving the folder exports a consistent
+//! snapshot there, so the next launch starts with the current data.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use super_todo_core::t_args;
+
+pub const DB_FILE_NAME: &str = "super-todo.db";
+const SETTINGS_FILE_NAME: &str = "app-settings.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredSettings {
+    #[serde(default)]
+    sqlite_dir: Option<String>,
+}
+
+/// Location returned to the settings dialog.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqliteLocationView {
+    /// Folder the database will be loaded from on the next launch.
+    pub dir: String,
+    /// Full database file path for the selected folder.
+    pub db_path: String,
+    /// Folder used by the currently running process.
+    pub current_dir: String,
+    /// Default platform data folder.
+    pub default_dir: String,
+    /// Whether the selected folder differs from the running one.
+    pub restart_required: bool,
+}
+
+pub struct AppSettings {
+    path: PathBuf,
+    sqlite_dir: Option<String>,
+}
+
+impl AppSettings {
+    pub fn config_path(config_dir: &Path) -> PathBuf {
+        config_dir.join(SETTINGS_FILE_NAME)
+    }
+
+    /// Reads the settings file, falling back to defaults when missing or
+    /// unreadable so a damaged file never prevents the app from starting.
+    pub fn load(path: PathBuf) -> Self {
+        let stored = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<StoredSettings>(&raw).ok())
+            .unwrap_or_default();
+        let sqlite_dir = stored
+            .sqlite_dir
+            .map(|dir| dir.trim().to_string())
+            .filter(|dir| !dir.is_empty());
+        Self { path, sqlite_dir }
+    }
+
+    pub fn sqlite_dir(&self) -> Option<&str> {
+        self.sqlite_dir.as_deref()
+    }
+
+    pub fn set_sqlite_dir(&mut self, dir: Option<String>) -> Result<(), String> {
+        let previous = self.sqlite_dir.clone();
+        self.sqlite_dir = dir;
+        if let Err(error) = self.persist() {
+            self.sqlite_dir = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                t_args("storage.error.settings_write_failed", &[error.to_string()])
+            })?;
+        }
+        let payload = serde_json::to_vec_pretty(&StoredSettings {
+            sqlite_dir: self.sqlite_dir.clone(),
+        })
+        .map_err(|error| t_args("storage.error.settings_write_failed", &[error.to_string()]))?;
+        let temp_path = self.path.with_extension("json.tmp");
+        fs::write(&temp_path, payload)
+            .map_err(|error| t_args("storage.error.settings_write_failed", &[error.to_string()]))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+                let _ = fs::remove_file(&temp_path);
+                t_args("storage.error.settings_write_failed", &[error.to_string()])
+            })?;
+        }
+
+        match fs::rename(&temp_path, &self.path) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // Windows cannot rename over an existing file; replace it
+                // explicitly there. On Unix the rename is atomic.
+                if cfg!(windows) && self.path.exists() {
+                    let _ = fs::remove_file(&self.path);
+                    fs::rename(&temp_path, &self.path).map_err(|error| {
+                        let _ = fs::remove_file(&temp_path);
+                        t_args("storage.error.settings_write_failed", &[error.to_string()])
+                    })
+                } else {
+                    let _ = fs::remove_file(&temp_path);
+                    Err(t_args(
+                        "storage.error.settings_write_failed",
+                        &[error.to_string()],
+                    ))
+                }
+            }
+        }
+    }
+}
+
+pub fn db_file(dir: &Path) -> PathBuf {
+    dir.join(DB_FILE_NAME)
+}
+
+/// True when the file starts with the SQLite header, so pointing the app at
+/// an unrelated existing file is rejected before saving the setting.
+pub fn is_sqlite_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header).is_ok() && &header == b"SQLite format 3\0"
+}
+
+pub fn normalize_dir(dir: &Path) -> PathBuf {
+    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+pub fn same_dir(left: &Path, right: &Path) -> bool {
+    normalize_dir(left) == normalize_dir(right)
+}
+
+/// Resolves the folder the app should open. A configured path must be
+/// absolute and creatable; anything else falls back to the default folder.
+pub fn resolve_data_dir(default_dir: &Path, configured: Option<&str>) -> PathBuf {
+    let Some(configured) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return default_dir.to_path_buf();
+    };
+    let candidate = PathBuf::from(configured);
+    if !candidate.is_absolute() {
+        return default_dir.to_path_buf();
+    }
+    if fs::create_dir_all(&candidate).is_err() {
+        return default_dir.to_path_buf();
+    }
+    normalize_dir(&candidate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn falls_back_to_default_for_missing_or_relative_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let default = dir.path().join("default");
+        fs::create_dir_all(&default).unwrap();
+        assert_eq!(
+            resolve_data_dir(&default, None),
+            default,
+        );
+        assert_eq!(
+            resolve_data_dir(&default, Some("relative/path")),
+            default,
+        );
+        let custom = dir.path().join("custom");
+        assert_eq!(
+            resolve_data_dir(&default, Some(custom.to_string_lossy().as_ref())),
+            normalize_dir(&custom),
+        );
+        assert!(custom.is_dir());
+    }
+
+    #[test]
+    fn persists_and_reloads_the_sqlite_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = AppSettings::config_path(dir.path());
+        let mut settings = AppSettings::load(path.clone());
+        assert_eq!(settings.sqlite_dir(), None);
+
+        let custom = dir.path().join("data").to_string_lossy().to_string();
+        settings.set_sqlite_dir(Some(custom.clone())).unwrap();
+        let reloaded = AppSettings::load(path.clone());
+        assert_eq!(reloaded.sqlite_dir(), Some(custom.as_str()));
+
+        settings.set_sqlite_dir(None).unwrap();
+        let reset = AppSettings::load(path);
+        assert_eq!(reset.sqlite_dir(), None);
+    }
+}

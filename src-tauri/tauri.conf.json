@@ -28,8 +28,17 @@
       "csp": null
     }
   },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/quhxuxm/super-todo/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI3N0IxNzEzMTEwQ0Q1RjUKUldUMTFRd1JFeGQ3SjNZUDFDWSs5NlE1YWRYZDBiKy9RWUdyc3NVWmswRk9rRkpRZDJRUnVjWW8K"
+    }
+  },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": "all",
     "category": "Productivity",
     "shortDescription": "A focused desktop todo app built with Rust",

@@ -94,3 +94,18 @@ pub fn tf(zh: String, en: String) -> String {
         Lang::En => en,
     }
 }
+
+/// Looks up a message from `crates/todo-core/locales/*.properties` in the
+/// current interface language.
+pub fn t(key: &'static str) -> &'static str {
+    let lang = LANG();
+    super_todo_core::set_language(lang.id());
+    super_todo_core::t(key)
+}
+
+/// Same as `t` but substitutes `{0}`, `{1}`, ... with `args`.
+pub fn t_args<S: AsRef<str>>(key: &'static str, args: &[S]) -> String {
+    let lang = LANG();
+    super_todo_core::set_language(lang.id());
+    super_todo_core::t_args(key, args)
+}

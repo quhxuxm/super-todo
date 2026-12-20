@@ -9859,3 +9859,186 @@ html.graph-zen .graph-board:focus {
     border-color: var(--coral);
     color: #fff;
 }
+
+/* ------------------------------------------------------------------ update */
+.update-modal {
+    width: min(520px, 100%);
+}
+
+.update-intro {
+    margin: 6px 0 18px;
+    color: var(--ink-soft);
+    font-size: 13px;
+    line-height: 1.65;
+}
+
+.update-state {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-height: 92px;
+    padding: 18px;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    background: #fffefa;
+}
+
+.update-state-empty {
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted);
+    font-size: 13.5px;
+}
+
+.update-version {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--ink);
+    font-size: 15px;
+    font-weight: 650;
+}
+
+.update-version-current {
+    color: var(--muted);
+}
+
+.update-version-new {
+    color: var(--coral-deep);
+}
+
+.update-date {
+    margin: 0;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.update-notes {
+    margin: 0;
+    max-height: 160px;
+    overflow: auto;
+    color: var(--ink-soft);
+    font-family: inherit;
+    font-size: 12.5px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.update-error {
+    margin: 0 0 14px;
+    padding: 10px 13px;
+    border-radius: 10px;
+    background: #fff0eb;
+    color: #a63b1c;
+    font-size: 12.5px;
+    line-height: 1.5;
+}
+
+.update-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.update-progress-bar {
+    height: 8px;
+    overflow: hidden;
+    border-radius: 999px;
+    background: var(--line);
+}
+
+.update-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--coral), #f3a17f);
+    transition: width 0.18s ease;
+}
+
+.update-progress-text {
+    color: var(--muted);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+}
+
+.update-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-top: 18px;
+}
+
+/* ---------------------------------------------------------- storage modal */
+.storage-modal {
+    width: min(560px, 100%);
+}
+
+.storage-info {
+    display: grid;
+    gap: 10px;
+    margin-bottom: 14px;
+    padding: 14px 16px;
+    border: 1px solid var(--t-border, var(--line));
+    border-radius: 14px;
+    background: var(--t-surface-2, #fffefa);
+}
+
+.storage-path-block {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+}
+
+.storage-path-value {
+    color: var(--ink-soft);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+
+.storage-form {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.storage-input-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.storage-input-row .text-input {
+    flex: 1;
+    min-width: 0;
+}
+
+.storage-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 13px;
+    border-radius: 12px;
+    background: var(--t-success-soft, #e7f5ef);
+    color: var(--t-success, #16825d);
+    font-size: 12.5px;
+    line-height: 1.5;
+}
+
+.storage-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.storage-actions-right {
+    display: flex;
+    gap: 10px;
+    margin-left: auto;
+}

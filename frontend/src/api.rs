@@ -26,6 +26,34 @@ use super_todo_core::{
     GithubSyncSettingsInput, RestoreCompletionInput, RestoreTodoInput, ToggleTodoResult,
     UpdateListInput, UpdateTodoInput,
 };
+
+/// Update metadata announced by the desktop update endpoint.
+#[derive(serde::Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub version: String,
+    pub body: Option<String>,
+    pub date: Option<String>,
+}
+
+/// Bytes downloaded so far and the announced total.
+#[derive(serde::Deserialize, Clone, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgress {
+    pub downloaded: usize,
+    pub total: Option<u64>,
+}
+
+/// Effective and configured SQLite storage locations.
+#[derive(serde::Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SqliteLocation {
+    pub dir: String,
+    pub db_path: String,
+    pub current_dir: String,
+    pub default_dir: String,
+    pub restart_required: bool,
+}
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -216,4 +244,44 @@ pub async fn export_graph_image(data: String, file_name: String) -> Result<Optio
         json!({ "data": data, "fileName": file_name }),
     )
     .await
+}
+
+/// Version of the running app.
+pub async fn app_version() -> Result<String, String> {
+    call("app_version", json!({})).await
+}
+
+/// Checks the update endpoint. `None` means the app is already up to date.
+pub async fn check_update() -> Result<Option<UpdateInfo>, String> {
+    call("check_update", json!({})).await
+}
+
+/// Downloads, verifies and installs the newest release.
+pub async fn install_update() -> Result<(), String> {
+    call("install_update", json!({})).await
+}
+
+/// Polls download progress while an install is running.
+pub async fn update_progress() -> Result<DownloadProgress, String> {
+    call("update_progress", json!({})).await
+}
+
+/// Restarts the app to apply a macOS/Linux update.
+pub async fn relaunch_app() -> Result<(), String> {
+    call("relaunch_app", json!({})).await
+}
+
+/// Returns the current and configured SQLite storage folders.
+pub async fn sqlite_get_location() -> Result<SqliteLocation, String> {
+    call("sqlite_get_location", json!({})).await
+}
+
+/// Opens the native folder picker for the SQLite storage folder.
+pub async fn sqlite_choose_directory() -> Result<Option<String>, String> {
+    call("sqlite_choose_directory", json!({})).await
+}
+
+/// Saves the SQLite storage folder; `None` resets to the default location.
+pub async fn sqlite_save_location(dir: Option<String>) -> Result<SqliteLocation, String> {
+    call("sqlite_save_location", json!({ "dir": dir })).await
 }
