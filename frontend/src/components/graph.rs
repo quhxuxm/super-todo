@@ -14,8 +14,8 @@ use dioxus::web::WebEventExt;
 use super_todo_core::{
     critical_path, dependency_ancestors, dependency_descendants, direct_dependencies,
     direct_dependents, external_project_links, is_at_risk, layout_graph_positions_sized,
-    project_graph_scope, AiTrigger, GraphArrowDirection, GraphMode, GraphPoint, TaskAiAction,
-    TaskAiRun, Todo, TodoDependency, TodoList, NODE_HEIGHT, NODE_WIDTH, ROW_GAP,
+    project_graph_scope, view_anchor_date, AiTrigger, GraphArrowDirection, GraphMode, GraphPoint,
+    TaskAiAction, TaskAiRun, Todo, TodoDependency, TodoList, NODE_HEIGHT, NODE_WIDTH, ROW_GAP,
 };
 
 use crate::api;
@@ -1026,6 +1026,21 @@ fn is_mobile_graph_list() -> bool {
 const LIST_ROW_HEIGHT: f32 = 92.0;
 const LIST_ROW_GAP: f32 = 10.0;
 
+/// Graph cards keep their slots when a task is completed or restored to todo.
+/// The shared task-list sort groups completed tasks at the end, which would
+/// reorder the graph; this comparator ignores completion state entirely.
+fn sort_graph_todos(todos: &mut [Todo]) {
+    todos.sort_by(|a, b| {
+        let a_due = view_anchor_date(a).unwrap_or("9999-12-31");
+        let b_due = view_anchor_date(b).unwrap_or("9999-12-31");
+        a_due
+            .cmp(b_due)
+            .then_with(|| b.priority.rank().cmp(&a.priority.rank()))
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 fn graph_task_order(
     scoped_todos: &[Todo],
     scoped_dependencies: &[TodoDependency],
@@ -1217,8 +1232,9 @@ fn GraphListView(
             tap_target.set(None);
         }
     });
-    let (scoped_todos, scoped_dependencies) =
+    let (mut scoped_todos, scoped_dependencies) =
         project_graph_scope(&todos, &dependencies, project_id);
+    sort_graph_todos(&mut scoped_todos);
     if scoped_todos.is_empty() {
         return rsx! {
             div { class: "graph-empty",
@@ -2398,8 +2414,9 @@ fn GraphCanvasView(
 
     // Keep the project's tasks (still subject to the search box) and only the
     // edges whose two ends belong to this project.
-    let (scoped_todos, scoped_dependencies) =
+    let (mut scoped_todos, scoped_dependencies) =
         project_graph_scope(&todos, &dependencies, project_id);
+    sort_graph_todos(&mut scoped_todos);
     let visible_ids: HashSet<i64> = scoped_todos.iter().map(|todo| todo.id).collect();
     let mut seen_edges: BTreeSet<(i64, i64)> = BTreeSet::new();
     let visible_deps: Vec<TodoDependency> = scoped_dependencies
