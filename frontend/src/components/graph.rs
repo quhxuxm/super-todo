@@ -5418,7 +5418,7 @@ fn GraphCanvasView(
                                     }
                                     if node.notes_preview.is_some() || !node.ai_previews.is_empty() {
                                         div {
-                                            class: "node-detail-preview",
+                                            class: if node.notes_preview.is_some() { "node-detail-preview has-notes" } else { "node-detail-preview" },
                                             onpointerdown: move |event| event.stop_propagation(),
                                             onwheel: move |event| event.stop_propagation(),
                                             if let Some(preview) = &node.notes_preview {

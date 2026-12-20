@@ -11671,3 +11671,73 @@ button.relation-chip:focus-visible {
         margin-right: -41px;
     }
 }
+
+/* Cap the expanded AI result body inside graph cards so it never consumes the
+   whole card and squeezes out the notes preview above it. */
+.node-ai-result-body {
+    max-height: 160px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--t-border-strong, #c9bbab) transparent;
+}
+.node-ai-result-body::-webkit-scrollbar {
+    width: 7px;
+}
+.node-ai-result-body::-webkit-scrollbar-thumb {
+    border-radius: 999px;
+    background: var(--t-border-strong, #c9bbab);
+}
+
+/* When the enlarged card also has notes, keep the AI results block within a
+   fraction of the preview so the notes never get squeezed to zero height. */
+.node-detail-preview.has-notes .node-ai-results {
+    max-height: 62%;
+}
+
+/* Notes and AI results share one scrollable container inside the card so both
+   stay reachable by scrolling the card content itself. */
+.node-detail-preview {
+    justify-content: flex-start;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--t-border-strong, #c9bbab) transparent;
+}
+.node-detail-preview::-webkit-scrollbar {
+    width: 7px;
+}
+.node-detail-preview::-webkit-scrollbar-thumb {
+    border-radius: 999px;
+    background: var(--t-border-strong, #c9bbab);
+}
+.node-detail-preview .node-notes-preview {
+    flex: 0 0 auto;
+    min-height: auto;
+    overflow: visible;
+}
+.node-detail-preview .node-ai-results,
+.node-detail-preview.has-notes .node-ai-results {
+    max-height: none;
+    overflow: visible;
+}
+.node-detail-preview .node-ai-result-body {
+    max-height: none;
+    overflow: visible;
+}
+
+/* Notes stretch to fill the card's free space; the preview wrapper scrolls
+   when content overflows instead of clipping the notes. */
+.node-detail-preview .node-notes-preview {
+    flex: 1 0 auto;
+    min-height: auto;
+    overflow: visible;
+}
+
+/* Keep the card header from shrinking when the preview/expanded AI results
+   make the column content taller, otherwise the title overflows onto the
+   project-name row. */
+.graph-node .node-head {
+    flex: none;
+}
