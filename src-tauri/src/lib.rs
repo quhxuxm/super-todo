@@ -704,14 +704,64 @@ fn run_task_ai_action(
 }
 
 #[tauri::command]
-fn ai_detect_agents() -> Vec<storage::AgentInfo> {
+async fn ai_detect_agents() -> Vec<storage::AgentInfo> {
     #[cfg(desktop)]
     {
-        ai_actions::detect_agents()
+        tauri::async_runtime::spawn_blocking(ai_actions::detect_agents)
+            .await
+            .unwrap_or_default()
     }
     #[cfg(mobile)]
     {
         Vec::new()
+    }
+}
+
+#[tauri::command]
+async fn ai_list_models(agent_id: String) -> Vec<String> {
+    #[cfg(desktop)]
+    {
+        tauri::async_runtime::spawn_blocking(move || ai_actions::list_models(&agent_id))
+            .await
+            .unwrap_or_default()
+    }
+    #[cfg(mobile)]
+    {
+        let _ = agent_id;
+        Vec::new()
+    }
+}
+
+#[tauri::command]
+async fn ai_list_all_models() -> std::collections::HashMap<String, Vec<String>> {
+    #[cfg(desktop)]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            let ids: Vec<String> = ai_actions::detect_agents()
+                .into_iter()
+                .map(|agent| agent.id)
+                .collect();
+            // Query each agent concurrently so one slow CLI does not delay others.
+            let handles: Vec<_> = ids
+                .into_iter()
+                .map(|id| {
+                    std::thread::spawn(move || {
+                        let models = ai_actions::list_models(&id);
+                        (id, models)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+    #[cfg(mobile)]
+    {
+        std::collections::HashMap::new()
     }
 }
 
@@ -974,6 +1024,8 @@ pub fn run() {
             save_task_ai_actions,
             run_task_ai_action,
             ai_detect_agents,
+            ai_list_models,
+            ai_list_all_models,
             ai_get_agent_settings,
             ai_save_agent_settings
         ])

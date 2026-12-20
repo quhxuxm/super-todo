@@ -246,6 +246,8 @@ fn App() -> Element {
     let mut ai_agent_error = use_signal(|| None::<String>);
     let mut ai_agents = use_signal(Vec::<api::AiAgentInfo>::new);
     let ai_agents_detecting = use_signal(|| false);
+    let mut agent_models = use_signal(std::collections::HashMap::<String, Vec<String>>::new);
+    let mut agent_models_loading = use_signal(|| false);
     // Desktop auto-update state. The modal is opened on a successful startup
     // check when a newer release exists, and from the settings menu otherwise.
     let mut update_modal_open = use_signal(|| false);
@@ -969,6 +971,18 @@ fn App() -> Element {
         });
     };
 
+    let mut load_agent_models = move |_| {
+        if agent_models_loading() || !agent_models().is_empty() {
+            return;
+        }
+        agent_models_loading.set(true);
+        spawn(async move {
+            let result = api::ai_list_all_models().await;
+            agent_models.set(result.unwrap_or_default());
+            agent_models_loading.set(false);
+        });
+    };
+
     let mut save_list = move |values: ListFormValues| {
         if modal_busy() {
             return;
@@ -1403,6 +1417,7 @@ fn App() -> Element {
                     on_open_mcp: move |_| {
                         mcp_modal_open.set(true);
                         refresh_ai_agents(ai_agents, ai_agents_detecting);
+                        load_agent_models(());
                     },
                     on_open_storage: open_storage_modal,
                     on_open_update: open_update_modal,
@@ -1883,6 +1898,8 @@ fn App() -> Element {
                         agent_settings: ai_agent_settings(),
                         agent_saving: ai_agent_saving(),
                         agent_error: ai_agent_error(),
+                        models: agent_models(),
+                        models_loading: agent_models_loading(),
                         on_start: move |_| start_mcp(()),
                         on_stop: move |_| stop_mcp(()),
                         on_detect_agents: move |_| refresh_ai_agents(ai_agents, ai_agents_detecting),

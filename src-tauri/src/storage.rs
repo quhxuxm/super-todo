@@ -22,6 +22,8 @@ struct StoredSettings {
     ai_agent_enabled: Option<bool>,
     #[serde(default)]
     ai_agent: Option<String>,
+    #[serde(default)]
+    ai_agent_model: Option<String>,
     /// Legacy command template from earlier builds; migrated into `ai_agent`.
     #[serde(default)]
     ai_agent_command: Option<String>,
@@ -46,6 +48,8 @@ pub struct AiAgentSettings {
     pub enabled: bool,
     #[serde(default)]
     pub agent: String,
+    #[serde(default)]
+    pub model: String,
 }
 
 fn default_enabled() -> bool {
@@ -57,6 +61,7 @@ impl Default for AiAgentSettings {
         Self {
             enabled: true,
             agent: String::new(),
+            model: String::new(),
         }
     }
 }
@@ -95,6 +100,7 @@ pub struct AppSettings {
     sqlite_dir: Option<String>,
     ai_agent_enabled: bool,
     ai_agent: String,
+    ai_agent_model: String,
 }
 
 impl AppSettings {
@@ -128,6 +134,11 @@ impl AppSettings {
             sqlite_dir,
             ai_agent_enabled: stored.ai_agent_enabled.unwrap_or(true),
             ai_agent,
+            ai_agent_model: stored
+                .ai_agent_model
+                .map(|model| model.trim().to_string())
+                .filter(|model| !model.is_empty())
+                .unwrap_or_default(),
         }
     }
 
@@ -139,6 +150,7 @@ impl AppSettings {
         AiAgentSettings {
             enabled: self.ai_agent_enabled,
             agent: self.ai_agent.clone(),
+            model: self.ai_agent_model.clone(),
         }
     }
 
@@ -149,11 +161,14 @@ impl AppSettings {
         }
         let previous_enabled = self.ai_agent_enabled;
         let previous_agent = self.ai_agent.clone();
+        let previous_model = self.ai_agent_model.clone();
         self.ai_agent_enabled = settings.enabled;
         self.ai_agent = agent;
+        self.ai_agent_model = settings.model.trim().to_string();
         if let Err(error) = self.persist() {
             self.ai_agent_enabled = previous_enabled;
             self.ai_agent = previous_agent;
+            self.ai_agent_model = previous_model;
             return Err(error);
         }
         Ok(())
@@ -179,6 +194,7 @@ impl AppSettings {
             sqlite_dir: self.sqlite_dir.clone(),
             ai_agent_enabled: Some(self.ai_agent_enabled),
             ai_agent: Some(self.ai_agent.clone()),
+            ai_agent_model: Some(self.ai_agent_model.clone()),
             ai_agent_command: None,
         })
         .map_err(|error| t_args("storage.error.settings_write_failed", &[error.to_string()]))?;
@@ -308,7 +324,8 @@ mod tests {
             settings.ai_agent_settings(),
             AiAgentSettings {
                 enabled: true,
-                agent: String::new()
+                agent: String::new(),
+                model: String::new()
             }
         );
 
@@ -316,11 +333,13 @@ mod tests {
             .set_ai_agent_settings(AiAgentSettings {
                 enabled: true,
                 agent: "unknown".into(),
+                model: String::new(),
             })
             .is_err());
         let saved = AiAgentSettings {
             enabled: true,
             agent: "opencode".into(),
+            model: "anthropic/claude-sonnet-4".into(),
         };
         settings.set_ai_agent_settings(saved.clone()).unwrap();
         let reloaded = AppSettings::load(path);

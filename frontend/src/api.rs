@@ -277,6 +277,7 @@ pub async fn relaunch_app() -> Result<(), String> {
 pub struct AiAgentSettings {
     pub enabled: bool,
     pub agent: String,
+    pub model: String,
 }
 
 impl Default for AiAgentSettings {
@@ -284,6 +285,7 @@ impl Default for AiAgentSettings {
         Self {
             enabled: true,
             agent: String::new(),
+            model: String::new(),
         }
     }
 }
@@ -314,6 +316,14 @@ pub async fn run_task_ai_action(todo_id: i64, trigger: &str) -> Result<AppSnapsh
 
 pub async fn ai_detect_agents() -> Result<Vec<AiAgentInfo>, String> {
     call("ai_detect_agents", json!({})).await
+}
+
+pub async fn ai_list_models(agent_id: String) -> Result<Vec<String>, String> {
+    call("ai_list_models", json!({ "agentId": agent_id })).await
+}
+
+pub async fn ai_list_all_models() -> Result<std::collections::HashMap<String, Vec<String>>, String> {
+    call("ai_list_all_models", json!({})).await
 }
 
 pub async fn ai_get_agent_settings() -> Result<AiAgentSettings, String> {

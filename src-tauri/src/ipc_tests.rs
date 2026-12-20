@@ -96,6 +96,8 @@ fn tauri_ipc_smoke_test() {
         "save_task_ai_actions",
         "run_task_ai_action",
         "ai_detect_agents",
+        "ai_list_models",
+        "ai_list_all_models",
         "ai_get_agent_settings",
         "ai_save_agent_settings",
     ] {
@@ -128,6 +130,8 @@ fn tauri_ipc_smoke_test() {
             save_task_ai_actions,
             run_task_ai_action,
             ai_detect_agents,
+            ai_list_models,
+            ai_list_all_models,
             ai_get_agent_settings,
             ai_save_agent_settings
         ])
@@ -649,6 +653,7 @@ fn tauri_ipc_smoke_test() {
         ipc(&webview, "ai_get_agent_settings", Value::Null).expect("get agent settings");
     assert_eq!(agent_default["enabled"], true);
     assert_eq!(agent_default["agent"], "");
+    assert_eq!(agent_default["model"], "");
     // Disable automatic execution in this test so creating a run never spawns
     // a real agent process installed on the developer machine.
     ipc(
@@ -676,6 +681,7 @@ fn tauri_ipc_smoke_test() {
     .expect("save agent settings");
     assert_eq!(agent_saved["enabled"], true);
     assert_eq!(agent_saved["agent"], json!("codex"));
+    assert_eq!(agent_saved["model"], json!(""));
     let invalid_agent = ipc(
         &webview,
         "ai_save_agent_settings",

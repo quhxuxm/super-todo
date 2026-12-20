@@ -61,6 +61,47 @@ const AGENTS: [(&str, &str, AgentKind, &[&str]); 3] = [
     ),
 ];
 
+/// Known model ids per agent, used when the agent cannot be queried at
+/// runtime (for example a CLI that exposes no model-list command).
+const FALLBACK_MODELS: [(&str, &[&str]); 3] = [
+    (
+        "codex",
+        &[
+            "gpt-6.3-astra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-5.6-sol",
+            "gpt-5.4",
+            "gpt-5.2",
+            "o4-mini",
+            "o3",
+        ],
+    ),
+    (
+        "opencode",
+        &[
+            "anthropic/claude-sonnet-4-20250514",
+            "anthropic/claude-3-5-sonnet-20241022",
+            "anthropic/claude-haiku-4-5-20251001",
+            "openai/gpt-4o",
+            "openai/gpt-4.1",
+            "google/gemini-2.0-flash",
+            "deepseek/deepseek-chat",
+            "zhipuai-coding-plan/glm-4.7",
+        ],
+    ),
+    (
+        "workbuddy",
+        &[
+            "hy3",
+            "kimi-k3-2",
+            "glm-4.7",
+            "deepseek-v3",
+            "minimax-m2",
+        ],
+    ),
+];
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -360,6 +401,199 @@ fn resolve_agent(preferred: &str) -> Option<ResolvedAgent> {
     })
 }
 
+// ------------------------------------------------------------- models
+
+/// Returns the models advertised by the selected agent itself, so the model
+/// picker always matches what that agent can actually run.
+pub fn list_models(agent_id: &str) -> Vec<String> {
+    let id = agent_id.trim().to_ascii_lowercase();
+    let key = if id.is_empty() { "codex" } else { id.as_str() };
+    let mut models = match key {
+        "codex" => list_codex_models(),
+        "opencode" => list_command_models("opencode", &["models"]),
+        "workbuddy" => list_workbuddy_models(),
+        _ => Vec::new(),
+    };
+    if models.is_empty() {
+        if let Some((_, fallback)) = FALLBACK_MODELS.iter().find(|(agent, _)| *agent == key) {
+            models = fallback
+                .iter()
+                .map(|model| (*model).to_string())
+                .collect();
+        }
+    }
+    models
+}
+
+/// Codex has no plain `models` subcommand; its app-server exposes the full
+/// catalog through the `model/list` JSON-RPC method. A short handshake delay
+/// is required because the server emits startup notifications before it
+/// accepts requests.
+fn list_codex_models() -> Vec<String> {
+    let Some(path) = find_agent_path("codex") else {
+        return Vec::new();
+    };
+    let mut child = match Command::new(path)
+        .arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return Vec::new(),
+    };
+    if let Some(stdin) = child.stdin.as_mut() {
+        let _ = writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"clientInfo":{{"name":"super-todo","version":"1.0"}}}}}}"#
+        );
+        let _ = stdin.flush();
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","method":"initialized","params":{{}}}}"#
+        );
+        let _ = stdin.flush();
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"model/list","params":{{}}}}"#
+        );
+        let _ = stdin.flush();
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    let _ = child.kill();
+    let Ok(output) = child.wait_with_output() else {
+        return Vec::new();
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        if !line.contains("\"id\":2") || !line.contains("\"result\"") {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(data) = value
+            .get("result")
+            .and_then(|result| result.get("data"))
+            .and_then(|data| data.as_array())
+        else {
+            continue;
+        };
+        let models: Vec<String> = data
+            .iter()
+            .filter(|model| {
+                !model
+                    .get("hidden")
+                    .and_then(|hidden| hidden.as_bool())
+                    .unwrap_or(false)
+            })
+            .filter_map(|model| {
+                model
+                    .get("id")
+                    .or_else(|| model.get("model"))
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            })
+            .filter(|model| !model.is_empty())
+            .collect();
+        return models;
+    }
+    Vec::new()
+}
+
+/// Agents such as OpenCode list their models with a single CLI command, one
+/// `provider/model` id per line.
+fn list_command_models(agent_id: &str, args: &[&str]) -> Vec<String> {
+    let Some(path) = find_agent_path(agent_id) else {
+        return Vec::new();
+    };
+    let Ok(output) = Command::new(path).args(args).output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// WorkBuddy has no non-interactive model command, so read the user-level
+/// model definitions it uses for `/model list`.
+fn list_workbuddy_models() -> Vec<String> {
+    let mut models = Vec::new();
+    if let Some(home) = home_dir() {
+        for relative in [
+            ".workbuddy/models.json",
+            ".codebuddy/models.json",
+            "WorkBuddy/models.json",
+        ] {
+            let path = home.join(relative);
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                collect_model_ids(&raw, &mut models);
+            }
+        }
+    }
+    models.sort();
+    models.dedup();
+    models
+}
+
+fn collect_model_ids(raw: &str, out: &mut Vec<String>) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    let mut push = |id: &str| {
+        let id = id.trim();
+        if !id.is_empty() && !out.iter().any(|existing| existing == id) {
+            out.push(id.to_string());
+        }
+    };
+    match &value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                match item {
+                    serde_json::Value::String(id) => push(id),
+                    serde_json::Value::Object(map) => {
+                        for key in ["id", "modelId", "model"] {
+                            if let Some(id) = map.get(key).and_then(|v| v.as_str()) {
+                                push(id);
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, item) in map {
+                if let Some(id) = item.as_str() {
+                    push(id);
+                } else if item.is_object() {
+                    let mut found = false;
+                    for field in ["id", "modelId", "model"] {
+                        if let Some(id) = item.get(field).and_then(|v| v.as_str()) {
+                            push(id);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        push(key);
+                    }
+                } else {
+                    push(key);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 // ------------------------------------------------------------ scheduler
 
 /// Writes the stamp polled by the desktop UI to refresh its snapshot.
@@ -479,8 +713,19 @@ pub fn tick_state(state: &AppState) -> bool {
         stamp_changes(&state.data_dir);
     }
 
+    let model = settings
+        .as_ref()
+        .map(|settings| settings.model.trim().to_string())
+        .unwrap_or_default();
     for (run_id, agent, prompt) in dispatch_jobs {
-        spawn_worker(state.db.clone(), state.data_dir.clone(), run_id, agent, prompt);
+        spawn_worker(
+            state.db.clone(),
+            state.data_dir.clone(),
+            run_id,
+            agent,
+            prompt,
+            model.clone(),
+        );
     }
     changed
 }
@@ -491,11 +736,18 @@ fn spawn_worker(
     run_id: i64,
     agent: ResolvedAgent,
     prompt: String,
+    model: String,
 ) {
     std::thread::Builder::new()
         .name(format!("super-todo-ai-run-{run_id}"))
         .spawn(move || {
-            let outcome = execute_agent(&agent, &prompt, COMMAND_TIMEOUT, &std::env::temp_dir());
+            let outcome = execute_agent(
+                &agent,
+                &prompt,
+                &model,
+                COMMAND_TIMEOUT,
+                &std::env::temp_dir(),
+            );
             if let Ok(mut db) = db.lock() {
                 let status = if outcome.succeeded {
                     AiRunStatus::Succeeded
@@ -622,10 +874,12 @@ fn apply_agent_env(command: &mut Command, agent: &ResolvedAgent) {
 fn execute_agent(
     agent: &ResolvedAgent,
     prompt: &str,
+    model: &str,
     timeout: Duration,
     cwd: &Path,
 ) -> CommandOutcome {
     let mut command = Command::new(&agent.path);
+    let model = model.trim();
     let uses_stdin = match agent.kind {
         AgentKind::Codex => {
             command.args([
@@ -636,12 +890,18 @@ fn execute_agent(
                 "--ephemeral",
                 "--sandbox",
                 "read-only",
-                "-",
             ]);
+            if !model.is_empty() {
+                command.args(["--model", model]);
+            }
+            command.arg("-");
             true
         }
         AgentKind::Opencode => {
             command.args(["run", "--standalone", "--auto", "--format", "default"]);
+            if !model.is_empty() {
+                command.args(["--model", model]);
+            }
             command.arg(prompt);
             false
         }
@@ -654,6 +914,9 @@ fn execute_agent(
                 "--tools",
                 "",
             ]);
+            if !model.is_empty() {
+                command.args(["--model", model]);
+            }
             command.arg(prompt);
             false
         }
@@ -785,6 +1048,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_model_ids_from_workbuddy_config() {
+        let raw = r#"{"hy3":{"name":"Hy3"},"kimi-k3-2":{"modelId":"kimi-k3-2"},"plain":"gpt-6"}"#;
+        let mut models = Vec::new();
+        collect_model_ids(raw, &mut models);
+        assert!(models.contains(&"hy3".to_string()));
+        assert!(models.contains(&"kimi-k3-2".to_string()));
+        assert!(models.contains(&"gpt-6".to_string()));
+    }
+
+    #[test]
+    fn lists_codex_models_when_installed() {
+        if find_agent_path("codex").is_none() {
+            return;
+        }
+        let models = list_models("codex");
+        assert!(!models.is_empty(), "codex app-server should advertise models");
+        assert!(models.iter().any(|model| model.contains("gpt")));
+    }
+
+    #[test]
     fn strips_html_from_notes() {
         assert_eq!(
             plain_text_from_html("<p>你好&nbsp;<b>世界</b></p><ul><li>一</li></ul>"),
@@ -815,6 +1098,7 @@ mod tests {
         let outcome = execute_agent(
             &agent,
             "来自 stdin 的提示",
+            "",
             Duration::from_secs(5),
             dir.path(),
         );
@@ -829,7 +1113,7 @@ mod tests {
             AgentKind::Opencode,
             "#!/bin/sh\nfor arg in \"$@\"; do printf '%s ' \"$arg\"; done\n",
         );
-        let outcome = execute_agent(&agent, "run prompt", Duration::from_secs(5), dir.path());
+        let outcome = execute_agent(&agent, "run prompt", "", Duration::from_secs(5), dir.path());
         assert!(outcome.succeeded, "{}", outcome.error);
         assert!(outcome
             .output
@@ -839,7 +1123,7 @@ mod tests {
             AgentKind::WorkBuddy,
             "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\"; done\n",
         );
-        let outcome2 = execute_agent(&agent2, "wb prompt", Duration::from_secs(5), dir2.path());
+        let outcome2 = execute_agent(&agent2, "wb prompt", "", Duration::from_secs(5), dir2.path());
         assert!(outcome2.succeeded, "{}", outcome2.error);
         assert!(outcome2.output.contains("-p"));
         assert!(outcome2.output.contains("wb prompt"));
@@ -852,7 +1136,7 @@ mod tests {
             AgentKind::WorkBuddy,
             "#!/bin/sh\necho 'Authentication required. Please use /login command to sign in to your account' >&2\nexit 0\n",
         );
-        let outcome = execute_agent(&agent, "hi", Duration::from_secs(5), dir.path());
+        let outcome = execute_agent(&agent, "hi", "", Duration::from_secs(5), dir.path());
         assert!(!outcome.succeeded);
         assert!(outcome.error.contains("Authentication required"));
     }
