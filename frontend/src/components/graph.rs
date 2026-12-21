@@ -2789,7 +2789,6 @@ fn GraphCanvasView(
     // pointer but stops a padding inside the viewport; once the pointer
     // reaches an edge zone the canvas scrolls under it instead.
     let loop_origin = canvas_origin.clone();
-    let link_origin = canvas_origin.clone();
     let canvas_origin_for_menu = canvas_origin.clone();
     let update_drag = Rc::new(move |point: (f64, f64)| {
         let mut drag_moved = drag_moved;
@@ -3606,12 +3605,14 @@ fn GraphCanvasView(
         drag.canvas = (0.0, 0.0);
         if let Some(element) = mounted().and_then(|data| data.try_as_web_event()) {
             let rect = element.get_bounding_client_rect();
-            let (origin_x, origin_y) = link_origin.get();
+            // Node positions, edge anchors and bend points are all expressed in
+            // canvas-local coordinates (the render shifts world positions by
+            // the canvas origin), so convert the pointer without re-adding the
+            // origin. Otherwise a canvas that grew left/up offsets the dragged
+            // link line by the origin distance.
             let canvas = (
-                ((point.0 - rect.left() + element.scroll_left() as f64) / zoom_value as f64) as f32
-                    + origin_x,
-                ((point.1 - rect.top() + element.scroll_top() as f64) / zoom_value as f64) as f32
-                    + origin_y,
+                ((point.0 - rect.left() + element.scroll_left() as f64) / zoom_value as f64) as f32,
+                ((point.1 - rect.top() + element.scroll_top() as f64) / zoom_value as f64) as f32,
             );
             if drag.down_canvas.is_none() {
                 drag.down_canvas = Some(canvas);
