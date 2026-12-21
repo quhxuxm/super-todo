@@ -2182,6 +2182,10 @@ fn GraphCanvasView(
             .unwrap_or((NODE_WIDTH, NODE_HEIGHT))
     };
     let mut drag_state = use_signal(|| None::<NodeDrag>);
+    // The most recently dropped node stays above its neighbours even after it
+    // loses selection, so a card placed on top of another keeps that visual
+    // order instead of dropping behind it.
+    let mut topmost_node = use_signal(|| None::<i64>);
     let mut resize_state = use_signal(|| None::<NodeResize>);
     let mut bend_drag = use_signal(|| None::<BendDrag>);
     let mut edge_routes = use_signal(|| load_stored_edge_routes(project_id));
@@ -3463,6 +3467,9 @@ fn GraphCanvasView(
         if drag_moved() && drag_state().is_some_and(|drag| drag.id == todo.id) {
             class.push_str(" dragging");
         }
+        if topmost_node() == Some(todo.id) {
+            class.push_str(" topmost");
+        }
         let (node_w, node_h) = size_of(todo.id);
         // Notes and AI results only belong on enlarged cards; shrinking the
         // card in either direction hides them again.
@@ -4684,6 +4691,9 @@ fn GraphCanvasView(
                         let before_positions = drag_before_positions();
                         drag_before_positions.set(None);
                         if drag_moved() {
+                            // Keep the dropped card above the one it was
+                            // placed on, even after focus/selection moves on.
+                            topmost_node.set(Some(drag.id));
                             persist_positions();
                             if let Some(before_positions) = before_positions {
                                 on_history.call(GraphHistoryChange {

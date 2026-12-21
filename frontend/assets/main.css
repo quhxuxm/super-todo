@@ -4749,6 +4749,13 @@ button:focus-visible {
     box-shadow: 0 0 0 4px rgba(232, 102, 61, 0.15), 0 14px 28px rgba(57, 45, 32, 0.14);
 }
 
+/* Most recently dropped node stays above the card it was placed on, even
+   after it loses focus/selection. Placed after .selected so equal-specificity
+   rules let it win when a node is both topmost and selected. */
+.graph-node.topmost {
+    z-index: 4;
+}
+
 .graph-node.dimmed {
     opacity: 0.28;
     filter: saturate(0.55);
