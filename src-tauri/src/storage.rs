@@ -156,7 +156,7 @@ impl AppSettings {
 
     pub fn set_ai_agent_settings(&mut self, settings: AiAgentSettings) -> Result<(), String> {
         let agent = settings.agent.trim().to_ascii_lowercase();
-        if !matches!(agent.as_str(), "" | "codex" | "opencode" | "workbuddy" | "ollama") {
+        if !matches!(agent.as_str(), "" | "codex" | "opencode" | "workbuddy") {
             return Err(t("ai.error.invalid_agent").to_string());
         }
         let previous_enabled = self.ai_agent_enabled;

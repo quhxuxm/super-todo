@@ -5,6 +5,9 @@ use crate::api::{AiAgentInfo, AiAgentSettings, McpConfigResult, McpStatus};
 use crate::components::icons::Icon;
 use crate::i18n::{t, t_args, tr};
 
+/// Show a search box once the agent list grows past this many entries.
+const AGENT_SEARCH_THRESHOLD: usize = 6;
+
 #[component]
 pub fn McpModal(
     status: McpStatus,
@@ -29,6 +32,7 @@ pub fn McpModal(
     let mut active_tab = use_signal(|| 0usize);
     let mut model_open = use_signal(|| false);
     let mut model_menu_style = use_signal(String::new);
+    let mut agent_search = use_signal(String::new);
 
     let available_count = agents.iter().filter(|agent| agent.available).count();
     let default_agent = agents
@@ -37,12 +41,37 @@ pub fn McpModal(
         .map(|agent| agent.id.clone())
         .unwrap_or_else(|| "codex".to_string());
     let selected_value = selected_agent();
-    let effective_selected = if selected_value.trim().is_empty() {
+    // A saved id may no longer exist (e.g. an agent removed in a later build),
+    // which would leave no row selected. Fall back to the default in that case.
+    let effective_selected = if selected_value.trim().is_empty()
+        || !agents.iter().any(|agent| agent.id == selected_value)
+    {
         default_agent
     } else {
         selected_value
     };
     let agent_checked = agent_enabled();
+    let show_agent_search = agents.len() > AGENT_SEARCH_THRESHOLD;
+    let search_query = agent_search();
+    let search_needle = if show_agent_search {
+        search_query.trim().to_lowercase()
+    } else {
+        String::new()
+    };
+    let mut visible_agents: Vec<&AiAgentInfo> = agents
+        .iter()
+        .filter(|agent| {
+            search_needle.is_empty()
+                || agent.name.to_lowercase().contains(&search_needle)
+                || agent.id.to_lowercase().contains(&search_needle)
+        })
+        .collect();
+    visible_agents.sort_by_key(|agent| !agent.available);
+    let visible_available_count = visible_agents
+        .iter()
+        .filter(|agent| agent.available)
+        .count();
+    let visible_agent_count = visible_agents.len();
     let state = if status.enabled {
         tr("运行中", "Running").to_string()
     } else {
@@ -241,48 +270,105 @@ pub fn McpModal(
                             }
                         }
 
-                        div { class: "mcp-agent-tabs", role: "tablist",
+                        if show_agent_search {
+                            div {
+                                class: if search_query.is_empty() { "agent-search" } else { "agent-search has-value" },
+                                span { class: "agent-search-icon", Icon { name: "search", size: 14 } }
+                                input {
+                                    r#type: "text",
+                                    id: "mcp-agent-search",
+                                    class: "agent-search-input",
+                                    placeholder: t("mcp.agent.search_placeholder"),
+                                    aria_label: t("mcp.agent.search_placeholder"),
+                                    value: "{search_query}",
+                                    oninput: move |event| agent_search.set(event.value()),
+                                }
+                                if !search_query.is_empty() {
+                                    button {
+                                        r#type: "button",
+                                        class: "agent-search-clear",
+                                        aria_label: t("mcp.agent.search_clear"),
+                                        onclick: move |_| {
+                                            agent_search.set(String::new());
+                                            let _ = document::eval(
+                                                "document.getElementById('mcp-agent-search')?.focus();",
+                                            );
+                                        },
+                                        Icon { name: "close", size: 12 }
+                                    }
+                                }
+                            }
+                        }
+
+                        div { class: "mcp-agent-list", role: "radiogroup",
                             aria_label: t("mcp.agent.use"),
-                            for agent in agents.iter() {
+                            for agent in visible_agents.iter() {
                                 {
                                     let id = agent.id.clone();
                                     let is_active = id == effective_selected;
                                     let available = agent.available;
-                                    let tab_class = if is_active {
-                                        "edit-tab active"
+                                    let item_class = if is_active {
+                                        "ai-agent-option active"
                                     } else if available {
-                                        "edit-tab"
+                                        "ai-agent-option"
                                     } else {
-                                        "edit-tab unavailable"
+                                        "ai-agent-option unavailable"
                                     };
                                     let select_id = id.clone();
+                                    let scroll_id = id.clone();
                                     rsx! {
                                         button {
-                                            key: "agent-tab-{id}",
+                                            key: "agent-option-{id}",
                                             r#type: "button",
-                                            role: "tab",
-                                            class: "{tab_class}",
-                                            aria_selected: if is_active { "true" } else { "false" },
+                                            role: "radio",
+                                            class: "{item_class}",
+                                            "data-agent-id": "{id}",
+                                            aria_checked: if is_active { "true" } else { "false" },
                                             disabled: !available || agent_saving,
                                             onclick: move |_| {
                                                 if available {
                                                     selected_agent.set(select_id.clone());
                                                     selected_model.set(String::new());
                                                     model_open.set(false);
+                                                    let _ = document::eval(&format!(
+                                                        "document.querySelector('[data-agent-id=\"{scroll_id}\"]')?.scrollIntoView({{block:'nearest'}});"
+                                                    ));
                                                 }
                                             },
-                                            span { {agent.name.clone()} }
-                                            if !available {
-                                                span { class: "mcp-agent-tab-off", {t("mcp.agent.unavailable")} }
+                                            span { class: "ai-agent-radio", aria_hidden: "true" }
+                                            span { class: "ai-agent-copy",
+                                                span { class: "ai-agent-name-row",
+                                                    span { class: "ai-agent-name", {agent.name.clone()} }
+                                                    if available {
+                                                        span { class: "ai-agent-state available", {t("mcp.agent.available")} }
+                                                    } else {
+                                                        span { class: "ai-agent-state", {t("mcp.agent.unavailable")} }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+                        if show_agent_search && visible_agents.is_empty() {
+                            div { class: "agent-search-empty",
+                                div { class: "mcp-agent-empty-title", {t("mcp.agent.search_empty")} }
+                            }
+                        }
                         div { class: "mcp-agent-tab-tools",
                             p { class: "field-note",
-                                {t_args("mcp.agent.detected", &[available_count.to_string()])}
+                                if search_needle.is_empty() {
+                                    {t_args("mcp.agent.detected", &[available_count.to_string()])}
+                                } else {
+                                    {t_args(
+                                        "mcp.agent.search_matched",
+                                        &[
+                                            visible_agent_count.to_string(),
+                                            visible_available_count.to_string(),
+                                        ],
+                                    )}
+                                }
                             }
                             button {
                                 r#type: "button",

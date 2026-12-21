@@ -10702,6 +10702,13 @@ html.graph-zen .graph-board:focus {
     opacity: 0.58;
     cursor: not-allowed;
 }
+.ai-agent-option:disabled {
+    cursor: not-allowed;
+}
+.ai-agent-option:focus-visible {
+    outline: 2px solid var(--coral);
+    outline-offset: 1px;
+}
 .ai-agent-option > .icon {
     flex: none;
     color: var(--coral-deep, #c8552f);
@@ -10732,6 +10739,7 @@ html.graph-zen .graph-board:focus {
     font-size: 13px;
     font-weight: 700;
     color: var(--ink);
+    white-space: nowrap;
 }
 .ai-agent-state {
     padding: 2px 6px;
@@ -10740,6 +10748,7 @@ html.graph-zen .graph-board:focus {
     color: var(--muted);
     font-size: 10px;
     font-weight: 650;
+    white-space: nowrap;
 }
 .ai-agent-state.available {
     background: var(--t-success-soft, #e6f4ee);
@@ -11479,6 +11488,13 @@ html.graph-zen .graph-board:focus {
         width: 24px;
         height: 24px;
     }
+    .mcp-agent-list {
+        gap: 6px;
+        margin: 10px 0 2px;
+    }
+    .mcp-agent-list .ai-agent-option {
+        padding: 8px 10px;
+    }
 }
 
 .hidden-panel {
@@ -11573,31 +11589,93 @@ button.relation-chip:focus-visible {
     font-size: 11px;
     color: var(--muted, #8a7d6e);
 }
-.mcp-agent-tabs {
+.agent-search {
+    position: relative;
+    margin: 10px 0 0;
+}
+.agent-search-icon {
+    position: absolute;
+    left: 11px;
+    top: 50%;
+    transform: translateY(-50%);
     display: flex;
-    gap: 4px;
-    margin: 12px 0 4px;
-    padding: 4px;
-    border-radius: 12px;
+    align-items: center;
+    color: var(--muted, #8a7d6e);
+    pointer-events: none;
+}
+.agent-search-input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 9px 34px 9px 32px;
     border: 1px solid var(--t-border, var(--line));
-    background: var(--t-surface-2, #f7f1e8);
+    border-radius: 10px;
+    background: var(--t-surface, #fff);
+    color: var(--ink);
+    font: inherit;
+    font-size: 12.5px;
+    outline: none;
+    transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
-.mcp-agent-tabs .edit-tab {
-    flex: 1 1 0;
-    min-width: 0;
-    flex-wrap: wrap;
-    row-gap: 1px;
-    white-space: nowrap;
+.agent-search-input::placeholder {
+    color: var(--muted, #8a7d6e);
 }
-.mcp-agent-tabs .edit-tab.unavailable {
-    opacity: 0.5;
-    cursor: not-allowed;
+.agent-search-input:focus {
+    border-color: var(--coral);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--coral) 12%, transparent);
 }
-.mcp-agent-tab-off {
-    font-size: 10px;
-    opacity: 0.75;
-    margin-left: 4px;
-    white-space: nowrap;
+.agent-search-clear {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--muted, #8a7d6e);
+    cursor: pointer;
+}
+.agent-search-clear:hover {
+    background: var(--t-surface-3, #f1ece4);
+    color: var(--ink);
+}
+.agent-search-clear:focus-visible {
+    outline: 2px solid var(--coral);
+    outline-offset: 1px;
+}
+.agent-search-empty {
+    margin-top: 8px;
+    padding: 14px 8px;
+    text-align: center;
+}
+/* Agent single-select list: card styles live in .ai-agent-* (around line
+   10672); this block only adds the MCP-specific container and spacing. */
+.mcp-agent-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 12px 0 2px;
+    max-height: 196px;
+    overflow-y: auto;
+    padding-right: 2px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--t-border-strong, #c9baa6) transparent;
+}
+.mcp-agent-list::-webkit-scrollbar {
+    width: 6px;
+}
+.mcp-agent-list::-webkit-scrollbar-thumb {
+    background: var(--t-border-strong, #c9baa6);
+    border-radius: 999px;
+}
+.mcp-agent-list .ai-agent-option {
+    flex: none;
+    padding: 9px 11px;
 }
 .mcp-agent-tab-tools {
     display: flex;
