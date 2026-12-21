@@ -4,7 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use super_todo_core::{
-    clean_ai_prompt, clean_color, clean_list_name, clean_todo_fields, normalize_datetime,
+    clean_ai_prompt, clean_color, clean_list_name, clean_list_notes, clean_todo_fields,
+    normalize_datetime,
     sort_todos, t, t_args, validate_dependency_ids, would_create_cycle, AiRunSource, AiRunStatus,
     AiTrigger, AppSnapshot, CreateListInput, CreateTodoInput, GraphArrowDirection, Priority,
     RestoreCompletionInput, RestoreTodoInput, SaveTaskAiActionsInput, TaskAiAction,
@@ -22,6 +23,7 @@ const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS lists (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     name       TEXT    NOT NULL,
+    notes      TEXT    NOT NULL DEFAULT '',
     color      TEXT    NOT NULL,
     position   INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
@@ -97,7 +99,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_task_ai_runs_trigger_unique
     WHERE source = 'trigger' AND scheduled_for IS NOT NULL;
 "#;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 const TODO_COLUMNS: &str =
     "id, title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date, external";
@@ -149,6 +151,7 @@ impl Database {
             return Err(t("db.database.too_new").to_string());
         }
         self.conn.execute_batch(SCHEMA).map_err(db_error)?;
+        self.ensure_column("lists", "notes", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("todos", "risk_date", "TEXT")?;
         self.ensure_column("todos", "external", "INTEGER NOT NULL DEFAULT 0")?;
         if previous_version < 3 {
@@ -228,7 +231,7 @@ impl Database {
         for (id, name_key, color, position) in DEFAULT_LISTS {
             let name = t(name_key);
             tx.execute(
-                "INSERT INTO lists (id, name, color, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO lists (id, name, notes, color, position, created_at) VALUES (?1, ?2, '', ?3, ?4, ?5)",
                 params![id, name, color, position, now],
             )
             .map_err(db_error)?;
@@ -240,16 +243,17 @@ impl Database {
         let lists = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT id, name, color, position, created_at FROM lists ORDER BY position ASC, id ASC")
+                .prepare("SELECT id, name, notes, color, position, created_at FROM lists ORDER BY position ASC, id ASC")
                 .map_err(db_error)?;
             let rows = stmt
                 .query_map([], |row| {
                     Ok(TodoList {
                         id: row.get(0)?,
                         name: row.get(1)?,
-                        color: row.get(2)?,
-                        position: row.get(3)?,
-                        created_at: row.get(4)?,
+                        notes: row.get(2)?,
+                        color: row.get(3)?,
+                        position: row.get(4)?,
+                        created_at: row.get(5)?,
                     })
                 })
                 .map_err(db_error)?;
@@ -1148,6 +1152,7 @@ impl Database {
 
     pub fn create_list(&mut self, input: CreateListInput) -> Result<AppSnapshot, String> {
         let name = clean_list_name(&input.name)?;
+        let notes = clean_list_notes(&input.notes)?;
         let color = clean_color(&input.color)?;
         self.ensure_unique_list_name(&name, None)?;
 
@@ -1163,8 +1168,8 @@ impl Database {
         let tx = self.conn.transaction().map_err(db_error)?;
         let changed = tx
             .execute(
-                "INSERT INTO lists (name, color, position, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![name, color, next_position, now_ms()],
+                "INSERT INTO lists (name, notes, color, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![name, notes, color, next_position, now_ms()],
             )
             .map_err(db_error)?;
         Self::commit_change(tx, changed > 0)?;
@@ -1173,6 +1178,7 @@ impl Database {
 
     pub fn update_list(&mut self, input: UpdateListInput) -> Result<AppSnapshot, String> {
         let name = clean_list_name(&input.name)?;
+        let notes = clean_list_notes(&input.notes)?;
         let color = clean_color(&input.color)?;
         self.ensure_list(input.id)?;
         self.ensure_unique_list_name(&name, Some(input.id))?;
@@ -1180,8 +1186,8 @@ impl Database {
         let tx = self.conn.transaction().map_err(db_error)?;
         let changed = tx
             .execute(
-                "UPDATE lists SET name = ?1, color = ?2 WHERE id = ?3",
-                params![name, color, input.id],
+                "UPDATE lists SET name = ?1, notes = ?2, color = ?3 WHERE id = ?4",
+                params![name, notes, color, input.id],
             )
             .map_err(db_error)?;
         Self::commit_change(tx, changed > 0)?;
@@ -1804,6 +1810,7 @@ mod tests {
         db.update_list(UpdateListInput {
             id: INBOX_LIST_ID,
             name: "已更名".into(),
+            notes: String::new(),
             color: "#E8663D".into(),
         })
         .unwrap();
@@ -2143,17 +2150,20 @@ mod tests {
         let snapshot = db
             .create_list(CreateListInput {
                 name: "  阅读  ".into(),
+                notes: "  我的读书计划  ".into(),
                 color: "#c05ddb".into(),
             })
             .unwrap();
         let reading = snapshot.lists.last().unwrap();
         assert_eq!(reading.name, "阅读");
+        assert_eq!(reading.notes, "我的读书计划");
         assert_eq!(reading.color, "#C05DDB");
         let reading_id = reading.id;
 
         let duplicate = db
             .create_list(CreateListInput {
                 name: "阅读".into(),
+                notes: String::new(),
                 color: "#3D9FB8".into(),
             })
             .unwrap_err();
@@ -2163,10 +2173,12 @@ mod tests {
             .update_list(UpdateListInput {
                 id: reading_id,
                 name: "读书清单".into(),
+                notes: "每周读完一本".into(),
                 color: "#3D9FB8".into(),
             })
             .unwrap();
         assert_eq!(renamed.lists.last().unwrap().name, "读书清单");
+        assert_eq!(renamed.lists.last().unwrap().notes, "每周读完一本");
         assert_eq!(renamed.lists.last().unwrap().color, "#3D9FB8");
 
         let snapshot = db
@@ -2197,6 +2209,7 @@ mod tests {
         let snapshot = db
             .create_list(CreateListInput {
                 name: "阅读".into(),
+                notes: String::new(),
                 color: "#C05DDB".into(),
             })
             .unwrap();

@@ -303,6 +303,7 @@ mod tests {
             lists: vec![TodoList {
                 id: 1,
                 name: "默认项目".to_string(),
+                notes: String::new(),
                 color: "#E8663D".to_string(),
                 position: 0,
                 created_at: 0,

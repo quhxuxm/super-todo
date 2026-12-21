@@ -22,6 +22,7 @@ pub const TITLE_MAX_CHARS: usize = 200;
 /// than the visible text alone would suggest.
 pub const NOTES_MAX_CHARS: usize = 20000;
 pub const LIST_NAME_MAX_CHARS: usize = 48;
+pub const LIST_NOTES_MAX_CHARS: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -82,6 +83,8 @@ impl Priority {
 pub struct TodoList {
     pub id: i64,
     pub name: String,
+    #[serde(default)]
+    pub notes: String,
     pub color: String,
     pub position: i64,
     pub created_at: i64,
@@ -296,6 +299,8 @@ pub struct RestoreCompletionInput {
 #[serde(rename_all = "camelCase")]
 pub struct CreateListInput {
     pub name: String,
+    #[serde(default)]
+    pub notes: String,
     pub color: String,
 }
 
@@ -304,6 +309,8 @@ pub struct CreateListInput {
 pub struct UpdateListInput {
     pub id: i64,
     pub name: String,
+    #[serde(default)]
+    pub notes: String,
     pub color: String,
 }
 
@@ -562,6 +569,18 @@ pub fn clean_list_name(raw: &str) -> Result<String, String> {
         ));
     }
     Ok(name.to_string())
+}
+
+/// Trim and validate project notes.
+pub fn clean_list_notes(raw: &str) -> Result<String, String> {
+    let notes = raw.trim();
+    if notes.chars().count() > LIST_NOTES_MAX_CHARS {
+        return Err(crate::t_args(
+            "error.project.notes_too_long",
+            &[LIST_NOTES_MAX_CHARS.to_string()],
+        ));
+    }
+    Ok(notes.to_string())
 }
 
 /// Validate a `#RRGGBB` color and normalize it to uppercase.

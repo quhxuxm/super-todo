@@ -2,11 +2,11 @@ use dioxus::prelude::*;
 use std::collections::HashMap;
 
 use super_todo_core::{
-    clean_color, clean_list_name, clean_todo_fields, direct_dependencies, direct_dependents,
-    is_at_risk, would_create_cycle, AiTrigger, AppSnapshot, CreateTodoInput, GraphArrowDirection,
-    Priority, RestoreTodoInput, SaveTaskAiActionsInput, TaskAiAction, TaskAiRun, Todo,
-    TodoCompletionState, TodoDependency, TodoList, UpdateTodoInput, LIST_NAME_MAX_CHARS,
-    NOTES_MAX_CHARS, TITLE_MAX_CHARS,
+    clean_color, clean_list_name, clean_list_notes, clean_todo_fields, direct_dependencies,
+    direct_dependents, is_at_risk, would_create_cycle, AiTrigger, AppSnapshot, CreateTodoInput,
+    GraphArrowDirection, Priority, RestoreTodoInput, SaveTaskAiActionsInput, TaskAiAction,
+    TaskAiRun, Todo, TodoCompletionState, TodoDependency, TodoList, UpdateTodoInput,
+    LIST_NAME_MAX_CHARS, LIST_NOTES_MAX_CHARS, NOTES_MAX_CHARS, TITLE_MAX_CHARS,
 };
 
 use crate::api;
@@ -34,6 +34,7 @@ pub enum ModalState {
     TaskOverview(Todo),
     CreateList,
     EditList(TodoList),
+    ProjectOverview(TodoList),
     DeleteList(TodoList),
     CompleteList(TodoList),
     ClearCompleted(usize),
@@ -42,6 +43,7 @@ pub enum ModalState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ListFormValues {
     pub name: String,
+    pub notes: String,
     pub color: String,
 }
 
@@ -237,6 +239,16 @@ pub fn ModalHost(
                     busy: busy,
                     on_close: on_close,
                     on_save: on_save_list,
+                }
+            }
+        }
+        ModalState::ProjectOverview(list) => {
+            let key = format!("project-overview-{}", list.id);
+            rsx! {
+                ProjectOverviewModal {
+                    key: "{key}",
+                    list: list,
+                    on_close: on_close,
                 }
             }
         }
@@ -2094,6 +2106,50 @@ fn CreateTaskModal(
 }
 
 #[component]
+fn ProjectOverviewModal(list: TodoList, on_close: EventHandler<()>) -> Element {
+    let notes = list.notes.trim().to_string();
+    let has_notes = !notes.is_empty();
+    rsx! {
+        div {
+            class: "modal-overlay",
+            div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
+            div {
+                class: "modal-card notes-viewer-card task-overview-card project-overview-card",
+                role: "dialog",
+                aria_label: tr("项目概况", "Project overview"),
+                div { class: "modal-head",
+                    div {
+                        div { class: "modal-eyebrow", "OVERVIEW" }
+                        h2 { class: "modal-title", {tr("项目概况", "Project overview")} }
+                    }
+                    button {
+                        class: "icon-btn modal-close",
+                        title: tr("关闭", "Close"),
+                        aria_label: tr("关闭", "Close"),
+                        onclick: move |_| on_close.call(()),
+                        Icon { name: "close", size: 18 }
+                    }
+                }
+                div { class: "task-overview-fields",
+                    div { class: "task-overview-field",
+                        span { class: "task-overview-label", {tr("项目名称", "Project name")} }
+                        span { class: "task-overview-value", "{list.name}" }
+                    }
+                    div { class: "task-overview-field task-overview-notes",
+                        span { class: "task-overview-label", {tr("项目备注", "Project notes")} }
+                        if has_notes {
+                            div { class: "project-overview-notes", "{notes}" }
+                        } else {
+                            div { class: "project-overview-notes is-empty", {tr("暂无备注", "No notes yet")} }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
 fn ListFormModal(
     editing: Option<TodoList>,
     busy: bool,
@@ -2105,18 +2161,24 @@ fn ListFormModal(
         .as_ref()
         .map(|list| list.name.clone())
         .unwrap_or_default();
+    let initial_notes = editing
+        .as_ref()
+        .map(|list| list.notes.clone())
+        .unwrap_or_default();
     let initial_color = editing
         .as_ref()
         .map(|list| list.color.to_ascii_uppercase())
         .unwrap_or_else(|| PALETTE[0].to_string());
 
     let mut name = use_signal(|| initial_name);
+    let mut notes = use_signal(|| initial_notes);
     let mut color = use_signal(|| initial_color);
     let mut form_error = use_signal(|| None::<String>);
 
     use_effect(move || focus_selector("#list-name"));
 
     let current_name = name();
+    let current_notes = notes();
     let current_color = color();
     let current_error = form_error();
     let preview_name = {
@@ -2163,16 +2225,20 @@ fn ListFormModal(
                     onsubmit: move |event| {
                         event.prevent_default();
                         let name_result = clean_list_name(&name());
+                        let notes_result = clean_list_notes(&notes());
                         let color_result = clean_color(&color());
-                        match (name_result, color_result) {
-                            (Ok(clean_name), Ok(clean_color)) => {
+                        match (name_result, notes_result, color_result) {
+                            (Ok(clean_name), Ok(clean_notes), Ok(clean_color)) => {
                                 form_error.set(None);
                                 on_save.call(ListFormValues {
                                     name: clean_name,
+                                    notes: clean_notes,
                                     color: clean_color,
                                 });
                             }
-                            (Err(message), _) | (_, Err(message)) => form_error.set(Some(message)),
+                            (Err(message), _, _)
+                            | (_, Err(message), _)
+                            | (_, _, Err(message)) => form_error.set(Some(message)),
                         }
                     },
 
@@ -2189,6 +2255,22 @@ fn ListFormModal(
                             value: "{current_name}",
                             oninput: move |event| {
                                 name.set(event.value());
+                                form_error.set(None);
+                            },
+                        }
+                    }
+
+                    div { class: "field",
+                        label { class: "field-label", r#for: "list-notes", {tr("项目备注", "Project notes")} }
+                        textarea {
+                            id: "list-notes",
+                            class: "text-input list-notes-input",
+                            rows: "4",
+                            maxlength: "{LIST_NOTES_MAX_CHARS}",
+                            placeholder: tr("补充项目目标、范围或背景说明…", "Add goals, scope or background for this project…"),
+                            value: "{current_notes}",
+                            oninput: move |event| {
+                                notes.set(event.value());
                                 form_error.set(None);
                             },
                         }

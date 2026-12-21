@@ -998,12 +998,14 @@ fn App() -> Element {
                 api::update_list(UpdateListInput {
                     id,
                     name: values.name,
+                    notes: values.notes,
                     color: values.color,
                 })
                 .await
             } else {
                 api::create_list(CreateListInput {
                     name: values.name,
+                    notes: values.notes,
                     color: values.color,
                 })
                 .await
@@ -1391,6 +1393,7 @@ fn App() -> Element {
                     on_select: move |view| select_view(view),
                     on_select_graph_project: move |id| select_graph_project(id),
                     on_edit_list: move |list| open_modal(ModalState::EditList(list)),
+                    on_view_project: move |list| open_modal(ModalState::ProjectOverview(list)),
                     on_delete_list: move |list| open_modal(ModalState::DeleteList(list)),
                     on_reorder_lists: move |ids| reorder_lists(ids),
                     on_open_sync: move |_| {

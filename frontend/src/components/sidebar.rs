@@ -159,6 +159,7 @@ pub fn Sidebar(
     on_select: EventHandler<View>,
     on_select_graph_project: EventHandler<i64>,
     on_edit_list: EventHandler<TodoList>,
+    on_view_project: EventHandler<TodoList>,
     on_delete_list: EventHandler<TodoList>,
     on_reorder_lists: EventHandler<Vec<i64>>,
     on_open_sync: EventHandler<()>,
@@ -449,6 +450,7 @@ pub fn Sidebar(
                             on_select.call(View::List(id));
                         },
                         on_edit_list: move |list| on_edit_list.call(list),
+                        on_view_project: move |list| on_view_project.call(list),
                         on_delete_list: move |list| on_delete_list.call(list),
                         on_reorder_lists: move |pinned_order: Vec<i64>| {
                             let mut next_pinned = pinned_order.into_iter();

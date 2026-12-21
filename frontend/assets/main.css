@@ -9731,6 +9731,35 @@ button:focus-visible {
     color: var(--t-muted, #8a7e6f);
 }
 
+.list-notes-input {
+    min-height: 96px;
+    line-height: 1.5;
+    resize: vertical;
+}
+
+.project-overview-card {
+    width: min(520px, calc(100vw - 32px));
+}
+
+.project-overview-notes {
+    min-height: 96px;
+    padding: 12px 14px;
+    border: 1px solid var(--t-border, #eadfd2);
+    border-radius: 12px;
+    background: var(--t-surface-2, #faf5ee);
+    font-size: 14px;
+    line-height: 1.6;
+    color: var(--t-text, #3c342b);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 42vh;
+    overflow: auto;
+}
+
+.project-overview-notes.is-empty {
+    color: var(--t-muted, #8a7e6f);
+}
+
 /* Resizable task cards and their enlarged-card notes preview. */
 .node-resize-handle {
     position: absolute;

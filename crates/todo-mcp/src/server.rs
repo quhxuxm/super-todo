@@ -46,6 +46,7 @@ fn fail(message: impl Into<String>) -> Result<CallToolResult, ErrorData> {
 struct ProjectSummary {
     id: i64,
     name: String,
+    notes: String,
     color: String,
     position: i64,
     open_tasks: usize,
@@ -377,6 +378,7 @@ impl TodoMcpServer {
                 ProjectSummary {
                     id: list.id,
                     name: list.name.clone(),
+                    notes: list.notes.clone(),
                     color: list.color.clone(),
                     position: list.position,
                     open_tasks: tasks.iter().filter(|task| !task.completed).count(),
@@ -551,6 +553,7 @@ impl TodoMcpServer {
         let snapshot = self.mutate(|db| {
             db.create_list(CreateListInput {
                 name: args.name,
+                notes: args.notes.unwrap_or_default(),
                 color: args.color,
             })
         })?;
@@ -559,13 +562,24 @@ impl TodoMcpServer {
 
     #[tool(
         name = "update_project",
-        description = "Rename or recolor an existing project by id."
+        description = "Rename, recolor or update notes of an existing project by id. Omit notes to keep them."
     )]
     async fn update_project(&self, Parameters(args): Parameters<UpdateProjectArgs>) -> Result<CallToolResult, ErrorData> {
         let snapshot = self.mutate(|db| {
+            let notes = match args.notes {
+                Some(notes) => notes,
+                None => db
+                    .snapshot()?
+                    .lists
+                    .into_iter()
+                    .find(|list| list.id == args.id)
+                    .map(|list| list.notes)
+                    .unwrap_or_default(),
+            };
             db.update_list(UpdateListInput {
                 id: args.id,
                 name: args.name,
+                notes,
                 color: args.color,
             })
         })?;
