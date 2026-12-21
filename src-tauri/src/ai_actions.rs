@@ -35,6 +35,7 @@ enum AgentKind {
     Codex,
     Opencode,
     WorkBuddy,
+    Ollama,
 }
 
 #[derive(Debug, Clone)]
@@ -45,7 +46,7 @@ struct ResolvedAgent {
     bundled_workbuddy: bool,
 }
 
-const AGENTS: [(&str, &str, AgentKind, &[&str]); 3] = [
+const AGENTS: [(&str, &str, AgentKind, &[&str]); 4] = [
     ("codex", "Codex", AgentKind::Codex, &["codex"]),
     (
         "opencode",
@@ -59,11 +60,12 @@ const AGENTS: [(&str, &str, AgentKind, &[&str]); 3] = [
         AgentKind::WorkBuddy,
         &["workbuddy", "workbuddy-code", "codebuddy"],
     ),
+    ("ollama", "Ollama", AgentKind::Ollama, &["ollama"]),
 ];
 
 /// Known model ids per agent, used when the agent cannot be queried at
 /// runtime (for example a CLI that exposes no model-list command).
-const FALLBACK_MODELS: [(&str, &[&str]); 3] = [
+const FALLBACK_MODELS: [(&str, &[&str]); 4] = [
     (
         "codex",
         &[
@@ -98,6 +100,17 @@ const FALLBACK_MODELS: [(&str, &[&str]); 3] = [
             "glm-4.7",
             "deepseek-v3",
             "minimax-m2",
+        ],
+    ),
+    (
+        "ollama",
+        &[
+            "llama3.2",
+            "qwen2.5",
+            "deepseek-r1",
+            "mistral",
+            "phi4",
+            "gemma3",
         ],
     ),
 ];
@@ -184,6 +197,7 @@ fn candidate_dirs() -> Vec<PathBuf> {
             add(home.join(".workbuddy").join("bin"));
             add(home.join(".codebuddy").join("bin"));
             add(home.join(".codex").join("bin"));
+            add(home.join(".ollama").join("bin"));
             add(home.join(".asdf").join("shims"));
             add(home.join(".local").join("share").join("fnm").join("aliases").join("default").join("bin"));
             add(home.join(".fnm").join("aliases").join("default").join("bin"));
@@ -200,6 +214,7 @@ fn candidate_dirs() -> Vec<PathBuf> {
         }
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             add(PathBuf::from(&local).join("Programs"));
+            add(PathBuf::from(&local).join("Programs").join("Ollama"));
             add(PathBuf::from(&local).join("pnpm"));
             add(PathBuf::from(&local).join("Volta").join("bin"));
         }
@@ -448,6 +463,7 @@ pub fn list_models(agent_id: &str) -> Vec<String> {
         "codex" => list_codex_models(),
         "opencode" => list_command_models("opencode", &["models"]),
         "workbuddy" => list_workbuddy_models(),
+        "ollama" => list_ollama_models(),
         _ => Vec::new(),
     };
     if models.is_empty() {
@@ -576,6 +592,32 @@ fn list_workbuddy_models() -> Vec<String> {
     models.sort();
     models.dedup();
     models
+}
+
+/// Ollama lists locally installed models with `ollama list`. The first column
+/// of each row after the header is the full model id (e.g. `llama3.2:latest`).
+fn list_ollama_models() -> Vec<String> {
+    let Some(path) = find_agent_path("ollama") else {
+        return Vec::new();
+    };
+    let Ok(output) = agent_command(&path).arg("list").output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_ollama_list(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Parses the first column of `ollama list` rows, skipping the header.
+fn parse_ollama_list(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .skip(1) // NAME ID SIZE MODIFIED header
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn collect_model_ids(raw: &str, out: &mut Vec<String>) {
@@ -956,6 +998,26 @@ fn execute_agent(
             command.arg(prompt);
             false
         }
+        AgentKind::Ollama => {
+            // `ollama run <model> <prompt>` runs one shot and exits. Ollama
+            // needs a model; fall back to the first known one when the user
+            // left the picker on its default.
+            command.arg("run");
+            if model.is_empty() {
+                command.arg(
+                    FALLBACK_MODELS
+                        .iter()
+                        .find(|(agent, _)| *agent == "ollama")
+                        .and_then(|(_, models)| models.first())
+                        .copied()
+                        .unwrap_or("llama3.2"),
+                );
+            } else {
+                command.arg(model);
+            }
+            command.arg(prompt);
+            false
+        }
     };
     apply_agent_env(&mut command, agent);
     command.current_dir(cwd);
@@ -1080,7 +1142,19 @@ mod tests {
     fn detection_lists_all_supported_agents() {
         let agents = detect_agents();
         let ids: Vec<String> = agents.into_iter().map(|agent| agent.id).collect();
-        assert_eq!(ids, vec!["codex", "opencode", "workbuddy"]);
+        assert_eq!(ids, vec!["codex", "opencode", "workbuddy", "ollama"]);
+    }
+
+    #[test]
+    fn parses_ollama_list_output() {
+        let raw = "NAME                    ID              SIZE      MODIFIED\n\
+                   llama3.2:latest         a80c4f465c37    1.9 GB    2 weeks ago\n\
+                   qwen2.5:7b              h812f2a4c9d1    4.7 GB    3 weeks ago\n";
+        assert_eq!(
+            parse_ollama_list(raw),
+            vec!["llama3.2:latest", "qwen2.5:7b"]
+        );
+        assert!(parse_ollama_list("NAME ID SIZE MODIFIED\n").is_empty());
     }
 
     #[test]
@@ -1140,6 +1214,35 @@ mod tests {
         );
         assert!(outcome.succeeded, "{}", outcome.error);
         assert_eq!(outcome.output, "来自 stdin 的提示");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ollama_passes_model_and_prompt_as_arguments() {
+        let (dir, agent) = fake_agent(
+            AgentKind::Ollama,
+            "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\"; done\n",
+        );
+        let outcome = execute_agent(
+            &agent,
+            "hello ollama",
+            "llama3.2",
+            Duration::from_secs(5),
+            dir.path(),
+        );
+        assert!(outcome.succeeded, "{}", outcome.error);
+        assert!(outcome.output.contains("run"));
+        assert!(outcome.output.contains("llama3.2"));
+        assert!(outcome.output.contains("hello ollama"));
+
+        // Empty model falls back to a known default rather than being omitted.
+        let (dir2, agent2) = fake_agent(
+            AgentKind::Ollama,
+            "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\"; done\n",
+        );
+        let outcome2 = execute_agent(&agent2, "hi", "", Duration::from_secs(5), dir2.path());
+        assert!(outcome2.succeeded, "{}", outcome2.error);
+        assert!(outcome2.output.contains("llama3.2"));
     }
 
     #[cfg(unix)]
