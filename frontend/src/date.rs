@@ -249,6 +249,20 @@ pub fn format_sync_time(timestamp_ms: i64) -> String {
     )
 }
 
+/// Compact local calendar date from a millisecond timestamp, e.g. `2026-12-15`.
+pub fn format_date(timestamp_ms: i64) -> String {
+    if timestamp_ms <= 0 {
+        return "—".to_string();
+    }
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp_ms as f64));
+    format!(
+        "{:04}-{:02}-{:02}",
+        date.get_full_year(),
+        date.get_month() + 1,
+        date.get_date()
+    )
+}
+
 /// Formats a completion timestamp (milliseconds since epoch) in local time.
 pub fn format_completed(timestamp_ms: i64) -> String {
     let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp_ms as f64));

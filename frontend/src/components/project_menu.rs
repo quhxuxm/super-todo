@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+
 use dioxus::prelude::*;
-use super_todo_core::TodoList;
+use super_todo_core::{Todo, TodoList};
 
 use crate::components::icons::Icon;
+use crate::date;
 use crate::focus_selector;
 use crate::i18n::{tf, tr};
 
@@ -9,6 +12,69 @@ use crate::i18n::{tf, tr};
 pub enum ProjectDialogMode {
     Select,
     Pin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectSortColumn {
+    Name,
+    CreatedAt,
+    TaskCount,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProjectSort {
+    column: ProjectSortColumn,
+    descending: bool,
+}
+
+fn toggle_project_sort(mut sort: Signal<Option<ProjectSort>>, column: ProjectSortColumn) {
+    let next = match sort() {
+        Some(current) if current.column == column => ProjectSort {
+            column,
+            descending: !current.descending,
+        },
+        _ => ProjectSort {
+            column,
+            descending: false,
+        },
+    };
+    sort.set(Some(next));
+}
+
+fn project_sort_header(
+    column: ProjectSortColumn,
+    label: &'static str,
+    sort_label: &'static str,
+    sort_state: Option<ProjectSort>,
+    sort: Signal<Option<ProjectSort>>,
+) -> Element {
+    let active = sort_state.is_some_and(|state| state.column == column);
+    let descending = active && sort_state.is_some_and(|state| state.descending);
+    let mut class = String::from("project-dialog-sort");
+    if active {
+        class.push_str(" active");
+    }
+    if column == ProjectSortColumn::TaskCount {
+        class.push_str(" numeric");
+    }
+    let icon = if descending {
+        "chevron-down"
+    } else {
+        "chevron-up"
+    };
+    rsx! {
+        button {
+            r#type: "button",
+            class: "{class}",
+            title: "{sort_label}",
+            aria_label: "{sort_label}",
+            onclick: move |_| toggle_project_sort(sort, column),
+            span { "{label}" }
+            if active {
+                Icon { name: icon, size: 12 }
+            }
+        }
+    }
 }
 
 /// A pending single-project pick requested by one `ProjectField`. The app
@@ -31,6 +97,7 @@ pub fn ProjectListDialog(
     mode: ProjectDialogMode,
     title: String,
     lists: Vec<TodoList>,
+    todos: Vec<Todo>,
     selected: Option<i64>,
     pinned: Vec<i64>,
     #[props(default)] all_label: Option<String>,
@@ -40,13 +107,37 @@ pub fn ProjectListDialog(
     on_close: EventHandler<()>,
 ) -> Element {
     let mut query = use_signal(String::new);
+    let sort = use_signal(|| None::<ProjectSort>);
     let needle = query().trim().to_lowercase();
     let filtering = !needle.is_empty();
-    let filtered: Vec<TodoList> = lists
+    let task_counts: HashMap<i64, usize> = todos.iter().fold(HashMap::new(), |mut counts, todo| {
+        *counts.entry(todo.list_id).or_insert(0) += 1;
+        counts
+    });
+    let sort_state = sort();
+    let mut filtered: Vec<TodoList> = lists
         .iter()
         .filter(|list| !filtering || list.name.to_lowercase().contains(&needle))
         .cloned()
         .collect();
+    if let Some(active_sort) = sort_state {
+        filtered.sort_by(|a, b| {
+            let ordering = match active_sort.column {
+                ProjectSortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                ProjectSortColumn::CreatedAt => a.created_at.cmp(&b.created_at),
+                ProjectSortColumn::TaskCount => {
+                    let a_count = task_counts.get(&a.id).copied().unwrap_or(0);
+                    let b_count = task_counts.get(&b.id).copied().unwrap_or(0);
+                    a_count.cmp(&b_count)
+                }
+            };
+            if active_sort.descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        });
+    }
     let pinned_count = lists
         .iter()
         .filter(|list| pinned.contains(&list.id))
@@ -96,6 +187,31 @@ pub fn ProjectListDialog(
                     }
                 }
 
+                div { class: "project-dialog-table-head",
+                    {project_sort_header(
+                        ProjectSortColumn::Name,
+                        tr("名字", "Name"),
+                        tr("按名字排序", "Sort by name"),
+                        sort_state,
+                        sort,
+                    )}
+                    {project_sort_header(
+                        ProjectSortColumn::CreatedAt,
+                        tr("创建日期", "Created date"),
+                        tr("按创建日期排序", "Sort by created date"),
+                        sort_state,
+                        sort,
+                    )}
+                    {project_sort_header(
+                        ProjectSortColumn::TaskCount,
+                        tr("任务数", "Tasks"),
+                        tr("按任务数排序", "Sort by tasks"),
+                        sort_state,
+                        sort,
+                    )}
+                    span { class: "project-dialog-head-slot", aria_hidden: "true" }
+                }
+
                 div {
                     class: "project-dialog-list",
                     role: if is_pin { "group" } else { "listbox" },
@@ -119,10 +235,14 @@ pub fn ProjectListDialog(
                                             on_pick.call(None);
                                             on_close.call(());
                                         },
-                                        span { class: "project-dialog-all-icon", aria_hidden: "true",
-                                            Icon { name: "all", size: 15 }
+                                        span { class: "project-dialog-main",
+                                            span { class: "project-dialog-all-icon", aria_hidden: "true",
+                                                Icon { name: "all", size: 15 }
+                                            }
+                                            span { class: "project-dialog-name", "{label}" }
                                         }
-                                        span { class: "project-dialog-name", "{label}" }
+                                        span { class: "project-dialog-date", aria_hidden: "true", "—" }
+                                        span { class: "project-dialog-count", aria_hidden: "true", "—" }
                                         if active {
                                             span { class: "project-dialog-selected-check", aria_hidden: "true",
                                                 Icon { name: "check", size: 15 }
@@ -166,10 +286,18 @@ pub fn ProjectListDialog(
                                             on_close.call(());
                                         }
                                     },
-                                    span { class: "project-dialog-dot", aria_hidden: "true", style: "background: {list.color};" }
-                                    span { class: "project-dialog-name", "{list.name}" }
-                                    if is_pin && is_pinned {
-                                        span { class: "project-dialog-tag", {tr("已固定", "Pinned")} }
+                                    span { class: "project-dialog-main",
+                                        span { class: "project-dialog-dot", aria_hidden: "true", style: "background: {list.color};" }
+                                        span { class: "project-dialog-name", "{list.name}" }
+                                        if is_pin && is_pinned {
+                                            span { class: "project-dialog-tag", {tr("已固定", "Pinned")} }
+                                        }
+                                    }
+                                    span { class: "project-dialog-date",
+                                        {date::format_date(list.created_at)}
+                                    }
+                                    span { class: "project-dialog-count",
+                                        {task_counts.get(&id).copied().unwrap_or(0).to_string()}
                                     }
                                     if is_pin {
                                         span { class: "project-dialog-check", aria_hidden: "true",

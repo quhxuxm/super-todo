@@ -9263,6 +9263,63 @@ button:focus-visible {
     box-shadow: 0 0 0 3px var(--t-accent-ring, var(--coral-soft));
 }
 
+.project-dialog-table-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 104px 66px 20px;
+    align-items: center;
+    gap: 10px;
+    flex: none;
+    margin: 0 0 2px;
+    padding: 0 11px 7px;
+    border-bottom: 1px solid var(--t-border, #ece3d7);
+}
+
+.project-dialog-sort {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+    padding: 0;
+    border: none;
+    background: none;
+    color: var(--t-muted, #8c8275);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-align: left;
+    cursor: pointer;
+    transition: color 0.14s ease;
+}
+
+.project-dialog-sort span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.project-dialog-sort.numeric {
+    justify-content: flex-end;
+    text-align: right;
+}
+
+.project-dialog-sort:hover,
+.project-dialog-sort:focus-visible,
+.project-dialog-sort.active {
+    color: var(--t-accent-hover, var(--coral-deep));
+}
+
+.project-dialog-sort:focus-visible {
+    outline: 2px solid var(--t-accent, var(--coral));
+    outline-offset: 2px;
+    border-radius: 4px;
+}
+
+.project-dialog-head-slot {
+    width: 20px;
+}
+
 .project-dialog-list {
     display: flex;
     flex-direction: column;
@@ -9277,7 +9334,8 @@ button:focus-visible {
 }
 
 .project-dialog-row {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 104px 66px 20px;
     align-items: center;
     gap: 10px;
     width: 100%;
@@ -9329,12 +9387,34 @@ button:focus-visible {
     color: var(--t-accent-hover, var(--coral-deep));
 }
 
+.project-dialog-main {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+}
+
 .project-dialog-name {
     flex: 1;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.project-dialog-date,
+.project-dialog-count {
+    overflow: hidden;
+    color: var(--t-muted, #8c8275);
+    font-size: 12px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.project-dialog-count {
+    text-align: right;
 }
 
 .project-dialog-tag {
@@ -9591,6 +9671,11 @@ button:focus-visible {
 
     .project-dialog-row {
         min-height: 46px;
+    }
+
+    .project-dialog-table-head,
+    .project-dialog-row {
+        grid-template-columns: minmax(0, 1fr) 94px 46px 20px;
     }
 
     /* Larger time spinner controls in the calendar picker. */
