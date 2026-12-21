@@ -4274,6 +4274,19 @@ button:focus-visible {
     cursor: grabbing;
 }
 
+.graph-scroll.selecting {
+    cursor: crosshair;
+}
+
+.graph-marquee {
+    position: absolute;
+    z-index: 5;
+    border: 1px solid var(--coral);
+    background: rgba(232, 102, 61, 0.12);
+    border-radius: 3px;
+    pointer-events: none;
+}
+
 .graph-canvas {
     position: relative;
     min-width: 100%;

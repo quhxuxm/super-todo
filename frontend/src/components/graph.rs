@@ -99,12 +99,27 @@ fn blur_canvas_input() {
     });
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct NodeDrag {
     id: i64,
+    /// Every node moving with this drag (the grabbed node alone, or the whole
+    /// marquee selection).
+    ids: Vec<i64>,
     pointer: (f32, f32),
     position: (f32, f32),
+    /// Starting world position of each dragged node.
+    positions: Vec<(i64, (f32, f32))>,
     view_origin: (f32, f32),
+}
+
+/// Rubber-band selection drawn on empty canvas space.
+#[derive(Clone, Copy)]
+struct MarqueeDrag {
+    start: (f32, f32),
+    current: (f32, f32),
+    start_client: (f64, f64),
+    moved: bool,
+    additive: bool,
 }
 
 /// Resizing a task card from its bottom-right corner. The starting size is
@@ -2149,6 +2164,9 @@ fn GraphCanvasView(
     on_delete_task: EventHandler<i64>,
 ) -> Element {
     let mut selected = use_signal(|| None::<i64>);
+    let mut multi_selected = use_signal(BTreeSet::<i64>::new);
+    let mut marquee = use_signal(|| None::<MarqueeDrag>);
+    let mut marquee_base = use_signal(BTreeSet::<i64>::new);
     let mut selected_edge = use_signal(|| None::<String>);
     let mut edge_menu = use_signal(|| None::<EdgeMenuState>);
     let mut canvas_menu = use_signal(|| None::<CanvasMenuState>);
@@ -2182,10 +2200,10 @@ fn GraphCanvasView(
             .unwrap_or((NODE_WIDTH, NODE_HEIGHT))
     };
     let mut drag_state = use_signal(|| None::<NodeDrag>);
-    // The most recently dropped node stays above its neighbours even after it
-    // loses selection, so a card placed on top of another keeps that visual
-    // order instead of dropping behind it.
-    let mut topmost_node = use_signal(|| None::<i64>);
+    // The most recently dropped node(s) stay above their neighbours even after
+    // losing selection, so cards placed on top keep that visual order instead
+    // of dropping behind them.
+    let mut topmost_nodes = use_signal(BTreeSet::<i64>::new);
     let mut resize_state = use_signal(|| None::<NodeResize>);
     let mut bend_drag = use_signal(|| None::<BendDrag>);
     let mut edge_routes = use_signal(|| load_stored_edge_routes(project_id));
@@ -2214,6 +2232,7 @@ fn GraphCanvasView(
     use_effect(move || {
         if let Some(id) = focus_todo() {
             selected.set(None);
+            multi_selected.set(BTreeSet::new());
             selected_edge.set(None);
             focused.set(Some(id));
             tap_target.set(None);
@@ -2260,6 +2279,7 @@ fn GraphCanvasView(
         zoom_frame.set(false);
         critical_mode.set(false);
         selected.set(None);
+        multi_selected.set(BTreeSet::new());
         selected_edge.set(None);
         edge_menu.set(None);
         canvas_menu.set(None);
@@ -2385,6 +2405,7 @@ fn GraphCanvasView(
         node_sizes.set(load_stored_node_sizes(project_id));
         edge_routes.set(load_stored_edge_routes(project_id));
         selected.set(None);
+        multi_selected.set(BTreeSet::new());
         selected_edge.set(None);
         edge_menu.set(None);
         canvas_menu.set(None);
@@ -2396,6 +2417,7 @@ fn GraphCanvasView(
         drag_before_positions.set(None);
         drag_moved.set(false);
         link_drag.set(None);
+        marquee.set(None);
         tap_target.set(None);
         drag_bounds.set((0.0, 0.0, 0.0, 0.0));
         if let Some(data) = mounted() {
@@ -2813,11 +2835,15 @@ fn GraphCanvasView(
             (point.1 as f32 - drag.pointer.1) / zoom_value,
         );
         let view_start = (origin_x + scroll.0, origin_y + scroll.1);
-        let raw = (
-            drag.position.0 + pointer_delta.0 + view_start.0 - drag.view_origin.0,
-            drag.position.1 + pointer_delta.1 + view_start.1 - drag.view_origin.1,
+        let base_delta = (
+            pointer_delta.0 + view_start.0 - drag.view_origin.0,
+            pointer_delta.1 + view_start.1 - drag.view_origin.1,
         );
-        let node = (
+        let raw = (
+            drag.position.0 + base_delta.0,
+            drag.position.1 + base_delta.1,
+        );
+        let primary = (
             raw.0.clamp(
                 view_start.0 + CANVAS_PAD,
                 (view_start.0 + view_size.0 - CANVAS_PAD - NODE_WIDTH)
@@ -2829,13 +2855,20 @@ fn GraphCanvasView(
                     .max(view_start.1 + CANVAS_PAD),
             ),
         );
+        let delta = (
+            primary.0 - drag.position.0,
+            primary.1 - drag.position.1,
+        );
         if !drag_moved() {
-            if (node.0 - drag.position.0).abs() <= 0.5 && (node.1 - drag.position.1).abs() <= 0.5 {
+            if delta.0.abs() <= 0.5 && delta.1.abs() <= 0.5 {
                 return;
             }
             drag_moved.set(true);
         }
-        manual_positions.write().insert(drag.id, node);
+        let mut positions = manual_positions.write();
+        for &(id, start) in &drag.positions {
+            positions.insert(id, (start.0 + delta.0, start.1 + delta.1));
+        }
     });
 
     // While a node is dragged, scroll the canvas when the pointer rests in an
@@ -3422,7 +3455,10 @@ fn GraphCanvasView(
                 class.push_str(" critical-dimmed");
             }
         }
-        if selected_id == Some(todo.id) || focused_id == Some(todo.id) {
+        if selected_id == Some(todo.id)
+            || focused_id == Some(todo.id)
+            || multi_selected().contains(&todo.id)
+        {
             class.push_str(" selected");
         }
         if link_drag().and_then(|drag| drag.target) == Some(todo.id) {
@@ -3463,10 +3499,10 @@ fn GraphCanvasView(
             .copied()
             .unwrap_or((CANVAS_PAD, CANVAS_PAD));
 
-        if drag_moved() && drag_state().is_some_and(|drag| drag.id == todo.id) {
+        if drag_moved() && drag_state().is_some_and(|drag| drag.ids.contains(&todo.id)) {
             class.push_str(" dragging");
         }
-        if topmost_node() == Some(todo.id) {
+        if topmost_nodes().contains(&todo.id) {
             class.push_str(" topmost");
         }
         let (node_w, node_h) = size_of(todo.id);
@@ -3585,6 +3621,63 @@ fn GraphCanvasView(
         });
     }
 
+    // Convert a client pointer into canvas-local coordinates. Node positions,
+    // edge anchors and bend points all live in this space.
+    let pointer_to_canvas = Rc::new(move |point: (f64, f64)| -> Option<(f32, f32)> {
+        let element = mounted().and_then(|data| data.try_as_web_event())?;
+        let rect = element.get_bounding_client_rect();
+        Some((
+            ((point.0 - rect.left() + element.scroll_left() as f64) / zoom_value as f64) as f32,
+            ((point.1 - rect.top() + element.scroll_top() as f64) / zoom_value as f64) as f32,
+        ))
+    });
+    let world_positions: Rc<HashMap<i64, (f32, f32)>> = Rc::new(
+        positions
+            .iter()
+            .map(|(&id, &(x, y))| (id, (x + left, y + top)))
+            .collect(),
+    );
+    let marquee_nodes = node_views.clone();
+    let marquee_pointer = pointer_to_canvas.clone();
+    let update_marquee = Rc::new(RefCell::new(move |point: (f64, f64)| {
+        let Some(mut drag) = marquee() else {
+            return;
+        };
+        let Some(canvas) = marquee_pointer(point) else {
+            return;
+        };
+        drag.current = canvas;
+        let dx = point.0 - drag.start_client.0;
+        let dy = point.1 - drag.start_client.1;
+        if !drag.moved && dx * dx + dy * dy > 9.0 {
+            drag.moved = true;
+        }
+        if drag.moved {
+            let rect_left = drag.start.0.min(canvas.0);
+            let rect_right = drag.start.0.max(canvas.0);
+            let rect_top = drag.start.1.min(canvas.1);
+            let rect_bottom = drag.start.1.max(canvas.1);
+            let mut next = if drag.additive {
+                marquee_base()
+            } else {
+                BTreeSet::new()
+            };
+            for node in marquee_nodes.iter() {
+                let size = size_of(node.id);
+                if node.x < rect_right
+                    && node.x + size.0 > rect_left
+                    && node.y < rect_bottom
+                    && node.y + size.1 > rect_top
+                {
+                    next.insert(node.id);
+                }
+            }
+            multi_selected.set(next);
+            selected.set(None);
+            selected_edge.set(None);
+        }
+        marquee.set(Some(drag));
+    }));
     // Translate a client pointer into canvas coordinates and find the task
     // card underneath it. Hit testing in canvas space also works while the
     // canvas is scrolled or zoomed, and avoids relying on pointer capture.
@@ -3800,6 +3893,7 @@ fn GraphCanvasView(
                         onclick: move |_| {
                             focused.set(None);
                             selected.set(None);
+                            multi_selected.set(BTreeSet::new());
                         },
                     }
                     div {
@@ -3846,6 +3940,7 @@ fn GraphCanvasView(
                                 onclick: move |_| {
                                     focused.set(None);
                                     selected.set(None);
+                                    multi_selected.set(BTreeSet::new());
                                     on_edit.call(edit_todo.clone());
                                 },
                                 Icon { name: "edit", size: 14 }
@@ -3858,6 +3953,7 @@ fn GraphCanvasView(
                                 onclick: move |_| {
                                     focused.set(None);
                                     selected.set(None);
+                                    multi_selected.set(BTreeSet::new());
                                 },
                                 Icon { name: "close", size: 17 }
                             }
@@ -4172,6 +4268,16 @@ fn GraphCanvasView(
         ),
     };
 
+    let marquee_rect = marquee().filter(|drag| drag.moved).map(|drag| {
+        let x = drag.start.0.min(drag.current.0);
+        let y = drag.start.1.min(drag.current.1);
+        (
+            x,
+            y,
+            (drag.start.0 - drag.current.0).abs(),
+            (drag.start.1 - drag.current.1).abs(),
+        )
+    });
     let live_positions_for_pointerup = live_positions.clone();
     let live_positions_for_delete_hotkey = live_positions.clone();
     let live_positions_for_delete_menu = live_positions.clone();
@@ -4377,13 +4483,20 @@ fn GraphCanvasView(
                         event.prevent_default();
                         event.stop_propagation();
                         selected.set(None);
+                        multi_selected.set(BTreeSet::new());
                         focused.set(None);
                         selected_edge.set(None);
                     }
                 },
                 div { class: "graph-main",
                 div {
-                class: if panning() { "graph-scroll panning" } else { "graph-scroll" },
+                class: if panning() {
+                    "graph-scroll panning"
+                } else if marquee().is_some() {
+                    "graph-scroll selecting"
+                } else {
+                    "graph-scroll"
+                },
                 onmounted: move |event| {
                     let data = event.data();
                     if let Some(element) = data.try_as_web_event() {
@@ -4471,7 +4584,10 @@ fn GraphCanvasView(
                     });
                 },
                 onpointerdown: move |event| {
-                    if event.trigger_button() != Some(MouseButton::Primary) {
+                    let button = event.trigger_button();
+                    let primary = button == Some(MouseButton::Primary);
+                    let auxiliary = button == Some(MouseButton::Auxiliary);
+                    if !primary && !auxiliary {
                         return;
                     }
                     canvas_menu.set(None);
@@ -4484,20 +4600,57 @@ fn GraphCanvasView(
                     let start = event.client_coordinates();
                     panning.set(false);
                     pointer_active.set(true);
-                    if let Some(data) = mounted() {
-                        spawn(async move {
-                            if let Ok(offset) = data.get_scroll_offset().await {
-                                if pointer_active() {
-                                    drag_origin.set(Some((
-                                        start.x,
-                                        start.y,
-                                        offset.x,
-                                        offset.y,
-                                    )));
+                    let modifiers = event.modifiers();
+                    let touch = matches!(event.pointer_type().as_str(), "touch" | "pen");
+                    // Empty-canvas drag draws a selection box. Panning stays
+                    // available with the middle button, Alt+drag or touch.
+                    let wants_pan = auxiliary
+                        || (primary
+                            && (touch
+                                || modifiers.contains(Modifiers::ALT)
+                                || modifiers.contains(Modifiers::CONTROL)));
+                    if wants_pan {
+                        marquee.set(None);
+                        if let Some(data) = mounted() {
+                            spawn(async move {
+                                if let Ok(offset) = data.get_scroll_offset().await {
+                                    if pointer_active() {
+                                        drag_origin.set(Some((
+                                            start.x,
+                                            start.y,
+                                            offset.x,
+                                            offset.y,
+                                        )));
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
+                        return;
                     }
+                    drag_origin.set(None);
+                    let Some(canvas) = pointer_to_canvas((start.x, start.y)) else {
+                        return;
+                    };
+                    let additive = modifiers.contains(Modifiers::SHIFT)
+                        || modifiers.contains(Modifiers::META);
+                    marquee_base.set(if additive {
+                        multi_selected()
+                    } else {
+                        BTreeSet::new()
+                    });
+                    if !additive {
+                        multi_selected.set(BTreeSet::new());
+                    }
+                    selected.set(None);
+                    selected_edge.set(None);
+                    focused.set(None);
+                    marquee.set(Some(MarqueeDrag {
+                        start: canvas,
+                        current: canvas,
+                        start_client: (start.x, start.y),
+                        moved: false,
+                        additive,
+                    }));
                 },
                 onpointermove: move |event| {
                     if let Some(drag) = bend_drag() {
@@ -4541,6 +4694,11 @@ fn GraphCanvasView(
                         update_drag((point.x, point.y));
                         return;
                     }
+                    if marquee().is_some() {
+                        let point = event.client_coordinates();
+                        update_marquee.borrow_mut()((point.x, point.y));
+                        return;
+                    }
                     let Some((start_x, start_y, origin_x, origin_y)) = drag_origin() else {
                         return;
                     };
@@ -4570,6 +4728,19 @@ fn GraphCanvasView(
                     if resize_state().is_some() {
                         resize_state.set(None);
                         store_graph_node_sizes(project_id, &node_sizes());
+                        return;
+                    }
+                    if let Some(drag) = marquee() {
+                        marquee.set(None);
+                        pointer_active.set(false);
+                        drag_origin.set(None);
+                        panning.set(false);
+                        if !drag.moved && !drag.additive {
+                            multi_selected.set(BTreeSet::new());
+                            selected.set(None);
+                            selected_edge.set(None);
+                            focused.set(None);
+                        }
                         return;
                     }
                     if let Some(drag) = link_drag() {
@@ -4692,9 +4863,9 @@ fn GraphCanvasView(
                         let before_positions = drag_before_positions();
                         drag_before_positions.set(None);
                         if drag_moved() {
-                            // Keep the dropped card above the one it was
+                            // Keep the dropped card(s) above the cards they were
                             // placed on, even after focus/selection moves on.
-                            topmost_node.set(Some(drag.id));
+                            topmost_nodes.set(drag.ids.iter().copied().collect());
                             persist_positions();
                             if let Some(before_positions) = before_positions {
                                 on_history.call(GraphHistoryChange {
@@ -4718,11 +4889,19 @@ fn GraphCanvasView(
                     }
                     if !was_panning {
                         selected.set(None);
+                        multi_selected.set(BTreeSet::new());
                         selected_edge.set(None);
                         focused.set(None);
                     }
                 },
                 onpointercancel: move |_| {
+                    if marquee().is_some() {
+                        marquee.set(None);
+                        pointer_active.set(false);
+                        panning.set(false);
+                        drag_origin.set(None);
+                        return;
+                    }
                     if bend_drag().is_some() {
                         bend_drag.set(None);
                         store_graph_edge_routes(project_id, &edge_routes());
@@ -4760,6 +4939,13 @@ fn GraphCanvasView(
                     drag_origin.set(None);
                 },
                 onpointerleave: move |_| {
+                    if marquee().is_some() {
+                        marquee.set(None);
+                        pointer_active.set(false);
+                        panning.set(false);
+                        drag_origin.set(None);
+                        return;
+                    }
                     if bend_drag().is_some() {
                         bend_drag.set(None);
                         store_graph_edge_routes(project_id, &edge_routes());
@@ -4796,6 +4982,7 @@ fn GraphCanvasView(
                     event.stop_propagation();
                     blur_canvas_input();
                     selected.set(None);
+                    multi_selected.set(BTreeSet::new());
                     focused.set(None);
                     selected_edge.set(None);
                     edge_menu.set(None);
@@ -4910,6 +5097,7 @@ fn GraphCanvasView(
                                     event.prevent_default();
                                     blur_canvas_input();
                                     selected.set(None);
+                                    multi_selected.set(BTreeSet::new());
                                     focused.set(None);
                                     selected_edge.set(Some(select_key.clone()));
                                     let point = event.client_coordinates();
@@ -4946,6 +5134,7 @@ fn GraphCanvasView(
                                             canvas_menu.set(None);
                                             task_menu.set(None);
                                             selected.set(None);
+                                            multi_selected.set(BTreeSet::new());
                                             focused.set(None);
                                             selected_edge.set(Some(menu_key.clone()));
                                             let point = event.client_coordinates();
@@ -4999,6 +5188,7 @@ fn GraphCanvasView(
                                                 event.prevent_default();
                                                 blur_canvas_input();
                                                 selected.set(None);
+                                                multi_selected.set(BTreeSet::new());
                                                 focused.set(None);
                                                 selected_edge.set(Some(drag_key.clone()));
                                                 edge_menu.set(None);
@@ -5045,6 +5235,7 @@ fn GraphCanvasView(
                                                 canvas_menu.set(None);
                                                 task_menu.set(None);
                                                 selected.set(None);
+                                                multi_selected.set(BTreeSet::new());
                                                 focused.set(None);
                                                 selected_edge.set(Some(menu_key.clone()));
                                                 let point = event.client_coordinates();
@@ -5184,6 +5375,7 @@ fn GraphCanvasView(
                                         blur_canvas_input();
                                         drag_moved.set(false);
                                         tap_target.set(None);
+                                        multi_selected.set(BTreeSet::new());
                                         focused.set(Some(node_id));
                                         selected_edge.set(None);
                                         drag_before_positions.set(Some(manual_positions()));
@@ -5197,6 +5389,11 @@ fn GraphCanvasView(
                                                     left + element.scroll_left() as f32 / zoom_value,
                                                     top + element.scroll_top() as f32 / zoom_value,
                                                 ),
+                                                ids: vec![node_id],
+                                                positions: vec![(
+                                                    node_id,
+                                                    (project_x + left, project_y + top),
+                                                )],
                                             }));
                                         }
                                         drag_pointer.set((point.x, point.y));
@@ -5221,6 +5418,7 @@ fn GraphCanvasView(
                                             focused.set(Some(node_id));
                                             selected_edge.set(None);
                                             selected.set(None);
+                                            multi_selected.set(BTreeSet::new());
                                         }
                                     },
                                     ondoubleclick: move |event| {
@@ -5277,6 +5475,7 @@ fn GraphCanvasView(
                             let handle_origin =
                                 (node.x + node_size.0 / 2.0, node.y + node_size.1);
                             let node_update = update_link_drag.clone();
+                            let node_world_positions = world_positions.clone();
                             let live_positions_for_resize = live_positions.clone();
                             let handle_tip = if arrow_direction == GraphArrowDirection::Reverse {
                                 tf(
@@ -5304,6 +5503,7 @@ fn GraphCanvasView(
                                             focused.set(Some(node_id));
                                             selected_edge.set(None);
                                             selected.set(None);
+                                            multi_selected.set(BTreeSet::new());
                                             if let Some(todo) = node_todo_key.clone() {
                                                 on_edit.call(todo);
                                             }
@@ -5317,6 +5517,7 @@ fn GraphCanvasView(
                                         edge_menu.set(None);
                                         selected_edge.set(None);
                                         selected.set(None);
+                                        multi_selected.set(BTreeSet::new());
                                         focused.set(Some(node_id));
                                         let point = event.client_coordinates();
                                         task_menu.set(Some(TaskMenuState {
@@ -5338,8 +5539,33 @@ fn GraphCanvasView(
                                         blur_canvas_input();
                                         drag_moved.set(false);
                                         tap_target.set(None);
-                                        focused.set(Some(node_id));
                                         selected_edge.set(None);
+                                        let current_multi = multi_selected();
+                                        let (group, positions): (Vec<i64>, Vec<(i64, (f32, f32))>) =
+                                            if current_multi.contains(&node_id) {
+                                                selected.set(None);
+                                                focused.set(None);
+                                                let ids: Vec<i64> = current_multi.into_iter().collect();
+                                                let positions = ids
+                                                    .iter()
+                                                    .filter_map(|id| {
+                                                        node_world_positions
+                                                            .get(id)
+                                                            .map(|&pos| (*id, pos))
+                                                    })
+                                                    .collect();
+                                                (ids, positions)
+                                            } else {
+                                                multi_selected.set(BTreeSet::new());
+                                                focused.set(Some(node_id));
+                                                (
+                                                    vec![node_id],
+                                                    vec![(
+                                                        node_id,
+                                                        (node_x + left, node_y + top),
+                                                    )],
+                                                )
+                                            };
                                         drag_before_positions.set(Some(manual_positions()));
                                         let point = event.client_coordinates();
                                         if let Some(element) = mounted().and_then(|data| data.try_as_web_event()) {
@@ -5351,6 +5577,8 @@ fn GraphCanvasView(
                                                     left + element.scroll_left() as f32 / zoom_value,
                                                     top + element.scroll_top() as f32 / zoom_value,
                                                 ),
+                                                ids: group,
+                                                positions,
                                             }));
                                         }
                                         drag_pointer.set((point.x, point.y));
@@ -5371,6 +5599,7 @@ fn GraphCanvasView(
                                             focused.set(Some(node_id));
                                             selected_edge.set(None);
                                             selected.set(None);
+                                            multi_selected.set(BTreeSet::new());
                                             if let Some(todo) = node_todo_click.clone() {
                                                 on_edit.call(todo);
                                             }
@@ -5380,6 +5609,7 @@ fn GraphCanvasView(
                                             focused.set(Some(node_id));
                                             selected_edge.set(None);
                                             selected.set(None);
+                                            multi_selected.set(BTreeSet::new());
                                         }
                                     },
                                     ondoubleclick: move |event| {
@@ -5389,6 +5619,7 @@ fn GraphCanvasView(
                                             focused.set(Some(node_id));
                                             selected_edge.set(None);
                                             selected.set(None);
+                                            multi_selected.set(BTreeSet::new());
                                             if let Some(todo) = node_todo_dbl.clone() {
                                                 on_edit.call(todo);
                                             }
@@ -5524,6 +5755,7 @@ fn GraphCanvasView(
                                             }
                                             event.prevent_default();
                                             blur_canvas_input();
+                                            multi_selected.set(BTreeSet::new());
                                             freeze_graph_positions(
                                                 manual_positions,
                                                 &live_positions_for_resize,
@@ -5549,6 +5781,7 @@ fn GraphCanvasView(
                                             event.prevent_default();
                                             blur_canvas_input();
                                             selected_edge.set(None);
+                                            multi_selected.set(BTreeSet::new());
                                             let point = event.client_coordinates();
                                             link_drag.set(Some(LinkDrag {
                                                 edge_key: None,
@@ -5581,6 +5814,12 @@ fn GraphCanvasView(
                             }
                         }
                     }
+                    if let Some((x, y, w, h)) = marquee_rect {
+                        div {
+                            class: "graph-marquee",
+                            style: "left: {x:.1}px; top: {y:.1}px; width: {w:.1}px; height: {h:.1}px;",
+                        }
+                    }
                     }
                 }
                 }
@@ -5610,6 +5849,7 @@ fn GraphCanvasView(
                     aria_hidden: "true",
                     onclick: move |_| {
                         selected.set(None);
+                        multi_selected.set(BTreeSet::new());
                         focused.set(None);
                         selected_edge.set(None);
                     },
