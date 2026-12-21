@@ -4632,11 +4632,18 @@ button:focus-visible {
 }
 
 .graph-node.dragging {
-    z-index: 3;
+    z-index: 10;
     transform: none;
     cursor: grabbing;
     box-shadow: 0 16px 32px rgba(57, 45, 32, 0.18);
     transition: none;
+}
+
+/* A dragged card is usually also selected. Raise specificity here so the
+   .graph-node.selected rule cannot pull its z-index back down to 3, which
+   would let a card rendered later cover the one being dragged. */
+.graph-node.dragging.selected {
+    z-index: 10;
 }
 
 .graph-node:hover:not(.dragging) {

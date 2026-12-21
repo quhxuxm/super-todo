@@ -225,21 +225,33 @@ fn augmented_path() -> Option<std::ffi::OsString> {
 
 /// Builds a Command for an agent launcher. On Windows, npm-installed CLIs
 /// expose a `.cmd`/`.bat` shim that CreateProcess cannot execute directly —
-/// it fails with os error 193 — so route those through cmd.exe.
+/// it fails with os error 193 — so route those through cmd.exe. The
+/// CREATE_NO_WINDOW flag stops the GUI app from flashing a console window
+/// whenever it starts one of these console agents in the background.
 fn agent_command(path: &Path) -> Command {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
         let is_batch = path
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "cmd" | "bat"));
-        if is_batch {
+        let mut command = if is_batch {
             let mut command = Command::new("cmd.exe");
             command.arg("/C").arg(path);
-            return command;
-        }
+            command
+        } else {
+            Command::new(path)
+        };
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
     }
-    Command::new(path)
+    #[cfg(not(windows))]
+    {
+        Command::new(path)
+    }
 }
 
 fn is_executable_file(path: &Path) -> bool {
