@@ -9331,7 +9331,7 @@ button:focus-visible {
 .project-dialog-card {
     display: flex;
     flex-direction: column;
-    width: min(460px, 100%);
+    width: min(620px, 100%);
     max-height: min(620px, calc(100vh - 48px));
     padding: 20px 22px 16px;
     overflow: hidden;
