@@ -249,8 +249,31 @@ pub fn is_sqlite_file(path: &Path) -> bool {
     file.read_exact(&mut header).is_ok() && &header == b"SQLite format 3\0"
 }
 
+/// `std::fs::canonicalize` returns `\\?\`-prefixed NT paths on Windows. They
+/// are valid for file APIs but look wrong in the UI and are also persisted to
+/// settings, so strip the verbatim prefix back to a normal Win32 path.
+#[cfg(any(windows, test))]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub fn normalize_dir(dir: &Path) -> PathBuf {
-    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    #[cfg(windows)]
+    {
+        strip_verbatim_prefix(&canonical)
+    }
+    #[cfg(not(windows))]
+    {
+        canonical
+    }
 }
 
 pub fn same_dir(left: &Path, right: &Path) -> bool {
@@ -276,6 +299,24 @@ pub fn resolve_data_dir(default_dir: &Path, configured: Option<&str>) -> PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_windows_verbatim_path_prefix() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(
+                r"\\?\C:\Users\quh\AppData\Roaming\com.supertodo.desktop"
+            )),
+            Path::new(r"C:\Users\quh\AppData\Roaming\com.supertodo.desktop")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\data")),
+            Path::new(r"\\server\share\data")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\normal\path")),
+            Path::new(r"C:\normal\path")
+        );
+    }
 
     #[test]
     fn falls_back_to_default_for_missing_or_relative_settings() {

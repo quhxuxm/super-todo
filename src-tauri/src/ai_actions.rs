@@ -223,6 +223,25 @@ fn augmented_path() -> Option<std::ffi::OsString> {
     std::env::join_paths(candidate_dirs()).ok()
 }
 
+/// Builds a Command for an agent launcher. On Windows, npm-installed CLIs
+/// expose a `.cmd`/`.bat` shim that CreateProcess cannot execute directly —
+/// it fails with os error 193 — so route those through cmd.exe.
+fn agent_command(path: &Path) -> Command {
+    #[cfg(windows)]
+    {
+        let is_batch = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "cmd" | "bat"));
+        if is_batch {
+            let mut command = Command::new("cmd.exe");
+            command.arg("/C").arg(path);
+            return command;
+        }
+    }
+    Command::new(path)
+}
+
 fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -244,11 +263,16 @@ fn is_executable_file(path: &Path) -> bool {
 fn find_in_directory(dir: &Path, name: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     {
+        // npm-installed CLIs ship an extensionless Unix shell script next to
+        // their Windows launcher (e.g. `codex` and `codex.cmd`). CreateProcess
+        // cannot run the shell script and fails with os error 193, so prefer
+        // native executables and Windows launchers over the extensionless
+        // script.
         for candidate in [
-            name.to_string(),
             format!("{name}.exe"),
             format!("{name}.cmd"),
             format!("{name}.bat"),
+            name.to_string(),
         ] {
             let path = dir.join(candidate);
             if is_executable_file(&path) {
@@ -433,7 +457,7 @@ fn list_codex_models() -> Vec<String> {
     let Some(path) = find_agent_path("codex") else {
         return Vec::new();
     };
-    let mut child = match Command::new(path)
+    let mut child = match agent_command(&path)
         .arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -510,7 +534,7 @@ fn list_command_models(agent_id: &str, args: &[&str]) -> Vec<String> {
     let Some(path) = find_agent_path(agent_id) else {
         return Vec::new();
     };
-    let Ok(output) = Command::new(path).args(args).output() else {
+    let Ok(output) = agent_command(&path).args(args).output() else {
         return Vec::new();
     };
     String::from_utf8_lossy(&output.stdout)
@@ -878,7 +902,7 @@ fn execute_agent(
     timeout: Duration,
     cwd: &Path,
 ) -> CommandOutcome {
-    let mut command = Command::new(&agent.path);
+    let mut command = agent_command(&agent.path);
     let model = model.trim();
     let uses_stdin = match agent.kind {
         AgentKind::Codex => {
