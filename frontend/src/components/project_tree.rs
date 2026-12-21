@@ -358,13 +358,6 @@ struct PendingDrag {
     start: (f64, f64),
 }
 
-#[derive(Clone)]
-struct ProjectMenuState {
-    list: TodoList,
-    client_x: f64,
-    client_y: f64,
-}
-
 fn drop_target_at(
     row_scopes: &Rc<RefCell<Vec<DragScope>>>,
     source: &DragScope,
@@ -413,7 +406,6 @@ pub fn ProjectList(
     on_select: EventHandler<i64>,
     on_open_tasks: EventHandler<i64>,
     on_edit_list: EventHandler<TodoList>,
-    on_view_project: EventHandler<TodoList>,
     on_delete_list: EventHandler<TodoList>,
     on_reorder_lists: EventHandler<Vec<i64>>,
 ) -> Element {
@@ -422,7 +414,6 @@ pub fn ProjectList(
     let mut drag_source = use_signal(|| None::<DragScope>);
     let mut drop_target = use_signal(|| None::<DropTarget>);
     let mut suppress_click = use_signal(|| false);
-    let mut project_menu = use_signal(|| None::<ProjectMenuState>);
 
     let active_group = lists
         .iter()
@@ -568,27 +559,11 @@ pub fn ProjectList(
                         Some(color) => format!("background: {color};"),
                         None => String::new(),
                     };
-                    let menu_list = row.list.clone();
-                    let mut pending_for_menu = pending_drag;
                     rsx! {
                         div {
                             key: "{row_key}",
                             class: "{row_class}",
                             "data-row-index": "{row_index}",
-                            oncontextmenu: move |event| {
-                                let Some(list) = menu_list.clone() else {
-                                    return;
-                                };
-                                event.stop_propagation();
-                                event.prevent_default();
-                                pending_for_menu.set(None);
-                                let point = event.client_coordinates();
-                                project_menu.set(Some(ProjectMenuState {
-                                    list,
-                                    client_x: point.x,
-                                    client_y: point.y,
-                                }));
-                            },
                             if row.kind == RowKind::GroupParent {
                                 button {
                                     class: if toggle_expanded { "project-toggle" } else { "project-toggle collapsed" },
@@ -719,40 +694,6 @@ pub fn ProjectList(
                 }
             }
 
-            if let Some(menu) = project_menu() {
-                div {
-                    class: "graph-edge-menu-layer",
-                    onpointerdown: move |_| project_menu.set(None),
-                    oncontextmenu: move |event| {
-                        event.stop_propagation();
-                        event.prevent_default();
-                        project_menu.set(None);
-                    },
-                    div {
-                        class: "graph-edge-menu graph-context-menu",
-                        role: "menu",
-                        aria_label: tr("项目操作", "Project actions"),
-                        style: format!(
-                            "left: min({:.1}px, calc(100vw - 196px)); top: min({:.1}px, calc(100vh - 96px));",
-                            menu.client_x, menu.client_y
-                        ),
-                        onpointerdown: move |event| event.stop_propagation(),
-                        button {
-                            id: "project-menu-overview",
-                            class: "graph-edge-menu-item graph-context-menu-item",
-                            r#type: "button",
-                            role: "menuitem",
-                            onmounted: move |_| crate::focus_selector("#project-menu-overview"),
-                            onclick: move |_| {
-                                project_menu.set(None);
-                                on_view_project.call(menu.list.clone());
-                            },
-                            Icon { name: "notes", size: 14 }
-                            span { {tr("项目概况", "Project overview")} }
-                        }
-                    }
-                }
-            }
         }
     }
 }

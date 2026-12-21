@@ -1342,6 +1342,20 @@ button:focus-visible {
     margin-bottom: 26px;
 }
 
+.topbar-page {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    column-gap: 24px;
+    row-gap: 0;
+    margin-bottom: 26px;
+}
+
+.topbar-page > .project-notes-panel,
+.topbar-page > .page-subtitle {
+    grid-column: 1 / -1;
+}
+
 .topbar-copy {
     min-width: 0;
 }
@@ -1457,6 +1471,80 @@ button:focus-visible {
 }
 
 /* Composer --------------------------------------------------------------- */
+
+.project-notes-panel {
+    --project-notes-bg: var(--paper, #f4efe6);
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 10px 0 0;
+    padding: 8px 0 10px;
+    border-bottom: 1px solid color-mix(in srgb, var(--ink, #211e1a) 8%, transparent);
+}
+
+.project-notes-panel > .icon {
+    flex: none;
+    width: 15px;
+    height: 15px;
+    color: var(--muted, #8a8175);
+    opacity: 0.72;
+}
+
+.project-notes-body {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+}
+
+.project-notes-text {
+    max-height: 1.6em;
+    overflow: hidden;
+    color: color-mix(in srgb, var(--ink-soft, #4a443c) 78%, var(--muted, #8a8175));
+    font-size: 13px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.project-notes-more-wrap {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    width: 104px;
+    padding-left: 24px;
+    background: linear-gradient(90deg, transparent 0, var(--project-notes-bg) 40%);
+}
+
+.project-notes-more {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    padding: 2px 0 2px 4px;
+    color: var(--coral-deep, #cf512b);
+    font-size: 12px;
+    font-weight: 650;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: color 0.15s ease;
+}
+
+.project-notes-more:hover {
+    color: var(--coral, #e8663d);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}
+
+.project-notes-more:focus-visible {
+    outline: 2px solid var(--coral, #e8663d);
+    outline-offset: 2px;
+    border-radius: 4px;
+}
 
 .composer-dock {
     position: sticky;
@@ -3611,9 +3699,24 @@ button:focus-visible {
         gap: 14px;
     }
 
+    .topbar-page {
+        display: flex;
+        flex-direction: column;
+        gap: 0;
+    }
+
+    .topbar-page > .topbar-copy { order: 1; }
+    .topbar-page > .project-notes-panel { order: 2; margin-top: 8px; }
+    .topbar-page > .page-subtitle { order: 3; margin-top: 9px; }
+
     .topbar-actions {
         width: 100%;
         padding-top: 0;
+    }
+
+    .topbar-page > .topbar-actions {
+        order: 4;
+        padding-top: 14px;
     }
 
     .search-box {
@@ -6085,6 +6188,13 @@ button:focus-visible {
         font-size: 12.5px;
         line-height: 1.55;
     }
+
+    .project-notes-panel {
+        margin-top: 8px;
+        padding: 7px 0 9px;
+        gap: 7px;
+    }
+
 
     .search-box {
         height: 42px;
@@ -9816,33 +9926,36 @@ button:focus-visible {
     color: var(--t-muted, #8a7e6f);
 }
 
+.project-notes-modal-card {
+    width: min(540px, 100%);
+}
+
+.project-notes-modal-project {
+    margin: 0 0 10px;
+    color: var(--muted, #8a8175);
+    font-size: 12.5px;
+    font-weight: 500;
+}
+
+.project-notes-modal-body {
+    max-height: min(56vh, 480px);
+    padding: 14px 16px;
+    overflow: auto;
+    border: 1px solid var(--t-border, #eadfd2);
+    border-radius: 14px;
+    background: var(--t-surface-2, #faf5ee);
+    color: var(--t-text, #3c342b);
+    font-size: 14px;
+    line-height: 1.7;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overscroll-behavior: contain;
+}
+
 .list-notes-input {
     min-height: 96px;
     line-height: 1.5;
     resize: vertical;
-}
-
-.project-overview-card {
-    width: min(520px, calc(100vw - 32px));
-}
-
-.project-overview-notes {
-    min-height: 96px;
-    padding: 12px 14px;
-    border: 1px solid var(--t-border, #eadfd2);
-    border-radius: 12px;
-    background: var(--t-surface-2, #faf5ee);
-    font-size: 14px;
-    line-height: 1.6;
-    color: var(--t-text, #3c342b);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    max-height: 42vh;
-    overflow: auto;
-}
-
-.project-overview-notes.is-empty {
-    color: var(--t-muted, #8a7e6f);
 }
 
 /* Resizable task cards and their enlarged-card notes preview. */

@@ -34,7 +34,7 @@ pub enum ModalState {
     TaskOverview(Todo),
     CreateList,
     EditList(TodoList),
-    ProjectOverview(TodoList),
+    ProjectNotes(TodoList),
     DeleteList(TodoList),
     CompleteList(TodoList),
     ClearCompleted(usize),
@@ -242,10 +242,10 @@ pub fn ModalHost(
                 }
             }
         }
-        ModalState::ProjectOverview(list) => {
-            let key = format!("project-overview-{}", list.id);
+        ModalState::ProjectNotes(list) => {
+            let key = format!("project-notes-{}", list.id);
             rsx! {
-                ProjectOverviewModal {
+                ProjectNotesModal {
                     key: "{key}",
                     list: list,
                     on_close: on_close,
@@ -2106,44 +2106,33 @@ fn CreateTaskModal(
 }
 
 #[component]
-fn ProjectOverviewModal(list: TodoList, on_close: EventHandler<()>) -> Element {
+fn ProjectNotesModal(list: TodoList, on_close: EventHandler<()>) -> Element {
     let notes = list.notes.trim().to_string();
-    let has_notes = !notes.is_empty();
     rsx! {
         div {
             class: "modal-overlay",
             div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
             div {
-                class: "modal-card notes-viewer-card task-overview-card project-overview-card",
+                class: "modal-card project-notes-modal-card",
                 role: "dialog",
-                aria_label: tr("项目概况", "Project overview"),
+                aria_modal: "true",
+                aria_label: tr("项目备注", "Project notes"),
                 div { class: "modal-head",
                     div {
-                        div { class: "modal-eyebrow", "OVERVIEW" }
-                        h2 { class: "modal-title", {tr("项目概况", "Project overview")} }
+                        div { class: "modal-eyebrow", "PROJECT NOTES" }
+                        h2 { class: "modal-title", {tr("项目备注", "Project notes")} }
                     }
                     button {
                         class: "icon-btn modal-close",
+                        r#type: "button",
                         title: tr("关闭", "Close"),
                         aria_label: tr("关闭", "Close"),
                         onclick: move |_| on_close.call(()),
                         Icon { name: "close", size: 18 }
                     }
                 }
-                div { class: "task-overview-fields",
-                    div { class: "task-overview-field",
-                        span { class: "task-overview-label", {tr("项目名称", "Project name")} }
-                        span { class: "task-overview-value", "{list.name}" }
-                    }
-                    div { class: "task-overview-field task-overview-notes",
-                        span { class: "task-overview-label", {tr("项目备注", "Project notes")} }
-                        if has_notes {
-                            div { class: "project-overview-notes", "{notes}" }
-                        } else {
-                            div { class: "project-overview-notes is-empty", {tr("暂无备注", "No notes yet")} }
-                        }
-                    }
-                }
+                div { class: "project-notes-modal-project", "{list.name}" }
+                div { class: "project-notes-modal-body", "{notes}" }
             }
         }
     }

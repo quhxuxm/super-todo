@@ -1313,16 +1313,6 @@ fn App() -> Element {
         View::List(id) => lists.iter().find(|list| list.id == *id).cloned(),
         _ => None,
     };
-    let active_project_open = active_project
-        .as_ref()
-        .map(|list| {
-            todos
-                .iter()
-                .filter(|todo| todo.list_id == list.id && !todo.completed)
-                .count()
-        })
-        .unwrap_or(0);
-
     rsx! {
         document::Stylesheet { href: MAIN_CSS }
 
@@ -1393,7 +1383,6 @@ fn App() -> Element {
                     on_select: move |view| select_view(view),
                     on_select_graph_project: move |id| select_graph_project(id),
                     on_edit_list: move |list| open_modal(ModalState::EditList(list)),
-                    on_view_project: move |list| open_modal(ModalState::ProjectOverview(list)),
                     on_delete_list: move |list| open_modal(ModalState::DeleteList(list)),
                     on_reorder_lists: move |ids| reorder_lists(ids),
                     on_open_sync: move |_| {
@@ -1431,7 +1420,8 @@ fn App() -> Element {
                         class: if in_graph { "main-scroll graph-scroll-mode" } else { "main-scroll" },
                         div {
                             class: if in_graph { "main-inner graph-mode" } else { "main-inner" },
-                            header { class: "topbar",
+                            header {
+                                class: if in_graph { "topbar" } else { "topbar topbar-page" },
                                 div { class: "topbar-copy",
                                     if in_graph {
                                         h1 { class: "page-title", title: "{page_title}",
@@ -1457,23 +1447,21 @@ fn App() -> Element {
                                             }
                                             span { class: "graph-title-text graph-title-label", "{page_title}" }
                                         }
+                                        p { class: "page-subtitle", "{page_subtitle}" }
                                     } else {
                                         div { class: "eyebrow", "{eyebrow}" }
                                         h1 { class: "page-title", "{page_title}" }
                                     }
-                                    p { class: "page-subtitle", "{page_subtitle}" }
                                 }
                                 div { class: "topbar-actions",
                                     if let Some(list) = active_project.clone() {
-                                        if active_project_open > 0 {
-                                            button {
-                                                r#type: "button",
-                                                class: "btn-secondary btn-small project-complete-btn",
-                                                title: tr("完成项目", "Finish project"),
-                                                onclick: move |_| open_modal(ModalState::CompleteList(list.clone())),
-                                                Icon { name: "check", size: 14 }
-                                                {tr("完成项目", "Finish project")}
-                                            }
+                                        button {
+                                            r#type: "button",
+                                            class: "btn-secondary btn-small project-complete-btn",
+                                            title: tr("完成项目", "Finish project"),
+                                            onclick: move |_| open_modal(ModalState::CompleteList(list.clone())),
+                                            Icon { name: "check", size: 14 }
+                                            {tr("完成项目", "Finish project")}
                                         }
                                     }
                                     div { class: if search_active { "search-box has-value" } else { "search-box" },
@@ -1502,6 +1490,18 @@ fn App() -> Element {
                                             kbd { class: "search-kbd", "/" }
                                         }
                                     }
+                                }
+                                if !in_graph {
+                                    if let Some(list) = active_project.as_ref() {
+                                        if !list.notes.trim().is_empty() {
+                                            ProjectNotesPanel {
+                                                key: "{list.id}",
+                                                list: list.clone(),
+                                                on_open: move |list| open_modal(ModalState::ProjectNotes(list)),
+                                            }
+                                        }
+                                    }
+                                    p { class: "page-subtitle", "{page_subtitle}" }
                                 }
                             }
 
@@ -1972,6 +1972,59 @@ fn App() -> Element {
             }
         }
     }
+}
+
+#[component]
+fn ProjectNotesPanel(list: TodoList, on_open: EventHandler<TodoList>) -> Element {
+    let notes = list.notes.trim().to_string();
+    let mut overflowing = use_signal(|| false);
+    let preview_key = format!("{}:{}", list.id, notes);
+    use_effect(use_reactive!(|preview_key| {
+        let _ = &preview_key;
+        spawn(async move {
+            TimeoutFuture::new(32).await;
+            overflowing.set(project_notes_preview_overflows());
+        });
+    }));
+
+    let is_overflowing = overflowing();
+    rsx! {
+        section { class: "project-notes-panel",
+            onresize: move |_| {
+                overflowing.set(project_notes_preview_overflows());
+            },
+            Icon { name: "notes", size: 15 }
+            div { class: "project-notes-body",
+                div {
+                    id: "project-notes-preview",
+                    class: if is_overflowing { "project-notes-text is-overflowing" } else { "project-notes-text" },
+                    "{notes}"
+                }
+                if is_overflowing {
+                    div { class: "project-notes-more-wrap",
+                        button {
+                            class: "project-notes-more",
+                            r#type: "button",
+                            aria_label: tr("查看更多项目备注", "Show more project notes"),
+                            onclick: {
+                                let list = list.clone();
+                                move |_| on_open.call(list.clone())
+                            },
+                            {tr("更多", "More")}
+                            Icon { name: "chevron-right", size: 14 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn project_notes_preview_overflows() -> bool {
+    web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.query_selector("#project-notes-preview").ok().flatten())
+        .is_some_and(|element| element.scroll_height() > element.client_height() + 1)
 }
 
 // ---------------------------------------------------------------- helpers
