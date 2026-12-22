@@ -92,10 +92,36 @@ struct ProjectDialogRow {
     member_ids: Vec<i64>,
 }
 
+fn prioritize_selected_unit(units: &mut Vec<ProjectUnit>, selected: Option<i64>) {
+    let Some(selected_id) = selected else {
+        return;
+    };
+    let Some(index) = units
+        .iter()
+        .position(|unit| unit.members().contains(&selected_id))
+    else {
+        return;
+    };
+    let mut unit = units.remove(index);
+    if let ProjectUnit::Group { parent, children, .. } = &mut unit {
+        if parent.as_ref().is_none_or(|list| list.id != selected_id) {
+            if let Some(child_index) = children
+                .iter()
+                .position(|child| child.list.id == selected_id)
+            {
+                let child = children.remove(child_index);
+                children.insert(0, child);
+            }
+        }
+    }
+    units.insert(0, unit);
+}
+
 fn project_dialog_rows(
     units: &[ProjectUnit],
     collapsed_groups: &HashSet<String>,
     filtering: bool,
+    selected: Option<i64>,
 ) -> Vec<ProjectDialogRow> {
     let mut rows = Vec::new();
     for unit in units {
@@ -119,12 +145,14 @@ fn project_dialog_rows(
                 if children.is_empty() {
                     continue;
                 }
-                let expanded = filtering || !collapsed_groups.contains(name);
                 let mut member_ids = Vec::new();
                 if let Some(parent) = parent {
                     member_ids.push(parent.id);
                 }
                 member_ids.extend(children.iter().map(|child| child.list.id));
+                let contains_selected = selected.is_some_and(|id| member_ids.contains(&id));
+                let expanded =
+                    filtering || contains_selected || !collapsed_groups.contains(name);
                 rows.push(ProjectDialogRow {
                     list: parent.clone(),
                     label: name.clone(),
@@ -224,8 +252,14 @@ pub fn ProjectListDialog(
             }
         });
     }
-    let units = build_project_units(&filtered);
-    let rows = project_dialog_rows(&units, &collapsed_groups(), filtering);
+    let mut units = build_project_units(&filtered);
+    let selected_for_order = if mode == ProjectDialogMode::Select {
+        selected
+    } else {
+        None
+    };
+    prioritize_selected_unit(&mut units, selected_for_order);
+    let rows = project_dialog_rows(&units, &collapsed_groups(), filtering, selected_for_order);
     let pinned_count = lists
         .iter()
         .filter(|list| pinned.contains(&list.id))

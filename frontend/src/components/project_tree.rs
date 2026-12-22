@@ -81,7 +81,7 @@ impl ProjectUnit {
         }
     }
 
-    fn members(&self) -> Vec<i64> {
+    pub(crate) fn members(&self) -> Vec<i64> {
         match self {
             Self::Leaf { list } => vec![list.id],
             Self::Group {
