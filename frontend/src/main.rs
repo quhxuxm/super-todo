@@ -1313,6 +1313,11 @@ fn App() -> Element {
         View::List(id) => lists.iter().find(|list| list.id == *id).cloned(),
         _ => None,
     };
+    let notes_project = match &normalized_view {
+        View::List(id) => lists.iter().find(|list| list.id == *id).cloned(),
+        View::Graph => lists.iter().find(|list| list.id == graph_project_value).cloned(),
+        _ => None,
+    };
     rsx! {
         document::Stylesheet { href: MAIN_CSS }
 
@@ -1420,8 +1425,7 @@ fn App() -> Element {
                         class: if in_graph { "main-scroll graph-scroll-mode" } else { "main-scroll" },
                         div {
                             class: if in_graph { "main-inner graph-mode" } else { "main-inner" },
-                            header {
-                                class: if in_graph { "topbar" } else { "topbar topbar-page" },
+                            header { class: "topbar topbar-page",
                                 div { class: "topbar-copy",
                                     if in_graph {
                                         h1 { class: "page-title", title: "{page_title}",
@@ -1447,7 +1451,6 @@ fn App() -> Element {
                                             }
                                             span { class: "graph-title-text graph-title-label", "{page_title}" }
                                         }
-                                        p { class: "page-subtitle", "{page_subtitle}" }
                                     } else {
                                         div { class: "eyebrow", "{eyebrow}" }
                                         h1 { class: "page-title", "{page_title}" }
@@ -1491,18 +1494,16 @@ fn App() -> Element {
                                         }
                                     }
                                 }
-                                if !in_graph {
-                                    if let Some(list) = active_project.as_ref() {
-                                        if !list.notes.trim().is_empty() {
-                                            ProjectNotesPanel {
-                                                key: "{list.id}",
-                                                list: list.clone(),
-                                                on_open: move |list| open_modal(ModalState::ProjectNotes(list)),
-                                            }
+                                if let Some(list) = notes_project.as_ref() {
+                                    if !list.notes.trim().is_empty() {
+                                        ProjectNotesPanel {
+                                            key: "{list.id}",
+                                            list: list.clone(),
+                                            on_open: move |list| open_modal(ModalState::ProjectNotes(list)),
                                         }
                                     }
-                                    p { class: "page-subtitle", "{page_subtitle}" }
                                 }
+                                p { class: "page-subtitle", "{page_subtitle}" }
                             }
 
                             if show_composer {

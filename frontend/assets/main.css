@@ -6705,8 +6705,8 @@ button:focus-visible {
 
 @media (min-width: 941px) {
     .graph-mode .topbar {
-        flex-direction: row;
-        gap: 16px;
+        column-gap: 16px;
+        row-gap: 0;
     }
 
     .graph-mode .topbar-copy {
