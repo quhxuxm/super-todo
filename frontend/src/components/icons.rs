@@ -108,6 +108,10 @@ pub fn Icon(name: &'static str, size: u32) -> Element {
                     path { d: "M8.1 6.6l7 4.6M8.1 17.4l7-4.6M6 8.2v7.6" }
                 },
                 "arrow-right" => rsx! { path { d: "M4.5 12h15M13.5 6l6 6-6 6" } },
+                "user" => rsx! {
+                    circle { cx: "12", cy: "8", r: "3.6" }
+                    path { d: "M4.5 20c1.2-3.6 4-5.4 7.5-5.4s6.3 1.8 7.5 5.4" }
+                },
                 "arrow-left" => rsx! { path { d: "M19.5 12h-15M10.5 6l-6 6 6 6" } },
                 "language" => rsx! {
                     circle { cx: "12", cy: "12", r: "8.5" }

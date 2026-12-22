@@ -6,7 +6,7 @@ use super_todo_core::{Todo, TodoList};
 use crate::components::icons::Icon;
 use crate::components::project_tree::{build_project_units, ProjectUnit};
 use crate::date;
-use crate::focus_selector;
+use crate::focus_selector_if_desktop;
 use crate::i18n::{tf, tr};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -302,11 +302,13 @@ pub fn ProjectListDialog(
                         placeholder: "{placeholder}",
                         aria_label: tr("搜索项目", "Search projects"),
                         value: "{query}",
-                        onmounted: move |_| focus_selector("#project-list-search"),
+                        onmounted: move |_| focus_selector_if_desktop("#project-list-search"),
                         oninput: move |event| query.set(event.value()),
                     }
                 }
 
+                div { class: "project-dialog-table-scroll",
+                div { class: "project-dialog-table",
                 div { class: "project-dialog-table-head",
                     {project_sort_header(
                         ProjectSortColumn::Name,
@@ -702,6 +704,8 @@ pub fn ProjectListDialog(
                             }
                         }
                     }
+                }
+                }
                 }
 
                 if is_pin {

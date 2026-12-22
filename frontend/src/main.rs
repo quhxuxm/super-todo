@@ -18,6 +18,7 @@ use super_todo_core::{
 };
 
 use components::ai_action_modal::{latest_ai_run, latest_run_for_task};
+use components::android::AndroidShell;
 use components::composer::Composer;
 use components::graph::{
     store_graph_node_position, DependencyChange, GraphHistoryChange, GraphView,
@@ -40,6 +41,7 @@ use components::update_modal::UpdateModal;
 use i18n::{current_lang, t, tf, tr};
 
 static MAIN_CSS: Asset = asset!("/assets/main.css");
+static ANDROID_CSS: Asset = asset!("/assets/android.css");
 
 /// Graph changes that were undone and can be redone. Kept globally so every
 /// entry point that records an undo can invalidate stale redo states.
@@ -1187,10 +1189,33 @@ fn App() -> Element {
         });
     };
 
+    let mut android_apply_theme = move |next: Theme| {
+        apply_theme(next);
+        toast_now(
+            toast,
+            tf(
+                format!("已切换为「{}」", next.label()),
+                format!("Switched to \"{}\"", next.label()),
+            ),
+            ToastTone::Info,
+        );
+    };
+
+    let android_create_todo = move |input: CreateTodoInput| {
+        spawn(async move {
+            let result = api::create_todo(input).await;
+            if apply_result(snapshot, toast, result) {
+                toast_now(toast, tr("已添加任务", "Task added"), ToastTone::Success);
+                auto_sync();
+            }
+        });
+    };
+
     // ---------------------------------------------------------- derived view
 
     let today = date::today_iso();
     let today_text = date::today_label();
+    let android = api::is_android();
     let active = active_view();
     let search_value = search();
     let snapshot_value = snapshot();
@@ -1320,6 +1345,9 @@ fn App() -> Element {
     };
     rsx! {
         document::Stylesheet { href: MAIN_CSS }
+        if android {
+            document::Stylesheet { href: ANDROID_CSS }
+        }
 
         if let Some(message) = load_error_value {
             div { class: "startup-screen",
@@ -1360,7 +1388,53 @@ fn App() -> Element {
                 }
             }
         } else {
-            div { class: "app-shell",
+            div { class: if android { "app-shell android-app" } else { "app-shell" },
+                if android {
+                    AndroidShell {
+                        lists: lists.clone(),
+                        todos: todos.clone(),
+                        dependencies: dependencies.clone(),
+                        ai_actions: ai_actions.clone(),
+                        ai_runs: ai_runs.clone(),
+                        today: today.clone(),
+                        today_label: today_text.clone(),
+                        theme: theme(),
+                        sync_config: sync_config(),
+                        pinned_projects: pinned_projects(),
+                        search: search_value.clone(),
+                        on_search: move |value| search.set(value),
+                        on_toggle: move |id| toggle_todo(id),
+                        on_delete: move |id| delete_todo(id),
+                        on_edit: move |todo| open_modal(ModalState::EditTodo { todo, ai_tab: false }),
+                        on_create: move |input| android_create_todo(input),
+                        on_new_project: move |_| open_modal(ModalState::CreateList),
+                        on_edit_project: move |list| open_modal(ModalState::EditList(list)),
+                        on_delete_project: move |list| open_modal(ModalState::DeleteList(list)),
+                        on_clear_completed: move |count| open_modal(ModalState::ClearCompleted(count)),
+                        on_theme: move |next| android_apply_theme(next),
+                        on_open_language: move |_| language_modal_open.set(true),
+                        on_open_sync: move |_| {
+                            sync_modal_error.set(None);
+                            sync_modal_open.set(true);
+                        },
+                        on_sync_now: move |_| {
+                            if sync_config.peek().enabled {
+                                run_sync_worker(
+                                    true,
+                                    sync_config,
+                                    sync_running,
+                                    sync_dirty,
+                                    toast,
+                                    snapshot,
+                                );
+                            } else {
+                                sync_modal_error.set(None);
+                                sync_modal_open.set(true);
+                            }
+                        },
+                        on_manage_projects: move |_| projects_dialog_open.set(true),
+                    }
+                } else {
                 Sidebar {
                     lists: lists.clone(),
                     todos: todos.clone(),
@@ -1749,6 +1823,8 @@ fn App() -> Element {
                             }
                         }
                     }
+                }
+
                 }
 
                 if let Some(current_modal) = modal_value {

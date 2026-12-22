@@ -9373,6 +9373,15 @@ button:focus-visible {
     box-shadow: 0 0 0 3px var(--t-accent-ring, var(--coral-soft));
 }
 
+.project-dialog-table-scroll,
+.project-dialog-table {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+}
+
 .project-dialog-table-head {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 104px 66px 20px;
