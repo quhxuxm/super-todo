@@ -2143,4 +2143,15 @@
   window.__superTodoIsAndroid = function () {
     return /Android/i.test((navigator && navigator.userAgent) || "");
   };
+
+  // The desktop shell is a native WebView, but right-click still brings up
+  // the browser's own context menu. The app already renders custom menus for
+  // graph nodes/edges/canvas (those handlers call preventDefault themselves);
+  // this listener removes the leftover native menu everywhere else. Android
+  // WebView and plain browser previews keep their native menu.
+  if (hasTauri() && !window.__superTodoIsAndroid()) {
+    document.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+    });
+  }
 })();
