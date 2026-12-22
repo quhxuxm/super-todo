@@ -56,13 +56,13 @@ struct DropTarget {
 }
 
 #[derive(Clone, PartialEq)]
-struct ProjectChild {
-    list: TodoList,
-    label: String,
+pub(crate) struct ProjectChild {
+    pub(crate) list: TodoList,
+    pub(crate) label: String,
 }
 
 #[derive(Clone, PartialEq)]
-enum ProjectUnit {
+pub(crate) enum ProjectUnit {
     Leaf {
         list: TodoList,
     },
@@ -146,7 +146,7 @@ fn ensure_group<'a>(units: &'a mut Vec<ProjectUnit>, name: &str) -> usize {
     units.len() - 1
 }
 
-fn build_project_units(lists: &[TodoList]) -> Vec<ProjectUnit> {
+pub(crate) fn build_project_units(lists: &[TodoList]) -> Vec<ProjectUnit> {
     let grouped_prefixes: Vec<String> = lists
         .iter()
         .filter_map(|list| split_project_name(&list.name).map(|(parent, _)| parent.to_string()))

@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dioxus::prelude::*;
 use super_todo_core::{Todo, TodoList};
 
 use crate::components::icons::Icon;
+use crate::components::project_tree::{build_project_units, ProjectUnit};
 use crate::date;
 use crate::focus_selector;
 use crate::i18n::{tf, tr};
@@ -77,6 +78,85 @@ fn project_sort_header(
     }
 }
 
+
+#[derive(Clone)]
+struct ProjectDialogRow {
+    list: Option<TodoList>,
+    label: String,
+    full_name: String,
+    is_group_parent: bool,
+    is_child: bool,
+    synthetic: bool,
+    group_name: Option<String>,
+    expanded: bool,
+    member_ids: Vec<i64>,
+}
+
+fn project_dialog_rows(
+    units: &[ProjectUnit],
+    collapsed_groups: &HashSet<String>,
+    filtering: bool,
+) -> Vec<ProjectDialogRow> {
+    let mut rows = Vec::new();
+    for unit in units {
+        match unit {
+            ProjectUnit::Leaf { list } => rows.push(ProjectDialogRow {
+                list: Some(list.clone()),
+                label: list.name.clone(),
+                full_name: list.name.clone(),
+                is_group_parent: false,
+                is_child: false,
+                synthetic: false,
+                group_name: None,
+                expanded: false,
+                member_ids: vec![list.id],
+            }),
+            ProjectUnit::Group {
+                name,
+                parent,
+                children,
+            } => {
+                if children.is_empty() {
+                    continue;
+                }
+                let expanded = filtering || !collapsed_groups.contains(name);
+                let mut member_ids = Vec::new();
+                if let Some(parent) = parent {
+                    member_ids.push(parent.id);
+                }
+                member_ids.extend(children.iter().map(|child| child.list.id));
+                rows.push(ProjectDialogRow {
+                    list: parent.clone(),
+                    label: name.clone(),
+                    full_name: name.clone(),
+                    is_group_parent: true,
+                    is_child: false,
+                    synthetic: parent.is_none(),
+                    group_name: Some(name.clone()),
+                    expanded,
+                    member_ids,
+                });
+                if expanded {
+                    for child in children {
+                        rows.push(ProjectDialogRow {
+                            list: Some(child.list.clone()),
+                            label: child.label.clone(),
+                            full_name: child.list.name.clone(),
+                            is_group_parent: false,
+                            is_child: true,
+                            synthetic: false,
+                            group_name: Some(name.clone()),
+                            expanded: false,
+                            member_ids: vec![child.list.id],
+                        });
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
 /// A pending single-project pick requested by one `ProjectField`. The app
 /// renders the dialog at the root so it centers on the viewport and its
 /// backdrop is never clipped by ancestors such as the sticky composer.
@@ -107,7 +187,13 @@ pub fn ProjectListDialog(
     on_close: EventHandler<()>,
 ) -> Element {
     let mut query = use_signal(String::new);
-    let sort = use_signal(|| None::<ProjectSort>);
+    let mut collapsed_groups = use_signal(HashSet::<String>::new);
+    let sort = use_signal(|| {
+        Some(ProjectSort {
+            column: ProjectSortColumn::CreatedAt,
+            descending: true,
+        })
+    });
     let needle = query().trim().to_lowercase();
     let filtering = !needle.is_empty();
     let task_counts: HashMap<i64, usize> = todos.iter().fold(HashMap::new(), |mut counts, todo| {
@@ -138,6 +224,8 @@ pub fn ProjectListDialog(
             }
         });
     }
+    let units = build_project_units(&filtered);
+    let rows = project_dialog_rows(&units, &collapsed_groups(), filtering);
     let pinned_count = lists
         .iter()
         .filter(|list| pinned.contains(&list.id))
@@ -146,8 +234,6 @@ pub fn ProjectListDialog(
     let eyebrow = if is_pin { "PROJECTS" } else { "CHOOSE PROJECT" };
     let placeholder = tr("搜索项目…", "Search projects…");
     let empty_text = tr("没有匹配的项目", "No matching projects");
-
-    use_effect(move || focus_selector("#project-list-search"));
 
     rsx! {
         div { class: "modal-overlay modal-overlay-top project-dialog-overlay",
@@ -172,17 +258,17 @@ pub fn ProjectListDialog(
                     }
                 }
 
-                label { class: "project-dialog-search",
+                div { class: "project-dialog-search",
                     Icon { name: "search", size: 16 }
                     input {
                         id: "project-list-search",
                         r#type: "text",
-                        autofocus: true,
                         autocomplete: "off",
                         spellcheck: "false",
                         placeholder: "{placeholder}",
                         aria_label: tr("搜索项目", "Search projects"),
                         value: "{query}",
+                        onmounted: move |_| focus_selector("#project-list-search"),
                         oninput: move |event| query.set(event.value()),
                     }
                 }
@@ -253,63 +339,331 @@ pub fn ProjectListDialog(
                             }
                         }
                     }
-                    if filtered.is_empty() {
+                    if rows.is_empty() {
                         div { class: "project-dialog-empty", "{empty_text}" }
                     }
-                    for list in filtered {
+                    for row in rows {
                         {
-                            let id = list.id;
-                            let is_selected = selected == Some(id);
-                            let is_pinned = pinned.contains(&id);
-                            let mut class = String::from("project-dialog-row");
-                            if is_pin {
-                                if is_pinned {
-                                    class.push_str(" pinned");
+                            let row_label = row.label.clone();
+                            let row_full_name = row.full_name.clone();
+                            let is_child = row.is_child;
+                            let is_group_parent = row.is_group_parent;
+                            let synthetic = row.synthetic;
+                            let expanded = row.expanded;
+                            let group_for_toggle = row.group_name.clone();
+                            let group_for_main = row.group_name.clone();
+                            let row_key = match row.list.as_ref() {
+                                Some(list) if !is_group_parent || !synthetic => format!("list:{}", list.id),
+                                _ => format!("group:{}", row.full_name),
+                            };
+                            if is_group_parent {
+                                let parent_list = row.list.clone();
+                                let group_member_ids = row.member_ids.clone();
+                                let active = parent_list
+                                    .as_ref()
+                                    .is_some_and(|list| selected == Some(list.id));
+                                let pinned_members = group_member_ids
+                                    .iter()
+                                    .filter(|id| pinned.contains(id))
+                                    .count();
+                                let group_pinned = !group_member_ids.is_empty()
+                                    && pinned_members == group_member_ids.len();
+                                let group_partial = pinned_members > 0 && !group_pinned;
+                                let aria_checked = if group_pinned {
+                                    "true"
+                                } else if group_partial {
+                                    "mixed"
+                                } else {
+                                    "false"
+                                };
+                                let mut class =
+                                    String::from("project-dialog-row project-dialog-parent");
+                                if is_pin {
+                                    if group_pinned {
+                                        class.push_str(" pinned");
+                                    } else if group_partial {
+                                        class.push_str(" partial");
+                                    }
+                                } else if !synthetic && active {
+                                    class.push_str(" active");
                                 }
-                            } else if is_selected {
-                                class.push_str(" active");
-                            }
-                            rsx! {
-                                button {
-                                    key: "{id}",
-                                    class: "{class}",
-                                    r#type: "button",
-                                    role: if is_pin { "checkbox" } else { "option" },
-                                    aria_checked: is_pinned,
-                                    aria_selected: is_selected,
-                                    title: "{list.name}",
-                                    onclick: move |_| {
-                                        if is_pin {
-                                            on_toggle_pin.call(id);
-                                        } else {
-                                            on_pick.call(Some(id));
-                                            on_close.call(());
-                                        }
-                                    },
-                                    span { class: "project-dialog-main",
-                                        span { class: "project-dialog-dot", aria_hidden: "true", style: "background: {list.color};" }
-                                        span { class: "project-dialog-name", "{list.name}" }
-                                        if is_pin && is_pinned {
-                                            span { class: "project-dialog-tag", {tr("已固定", "Pinned")} }
-                                        }
-                                    }
-                                    span { class: "project-dialog-date",
-                                        {date::format_date(list.created_at)}
-                                    }
-                                    span { class: "project-dialog-count",
-                                        {task_counts.get(&id).copied().unwrap_or(0).to_string()}
-                                    }
-                                    if is_pin {
-                                        span { class: "project-dialog-check", aria_hidden: "true",
-                                            if is_pinned {
-                                                Icon { name: "check", size: 13 }
+                                let toggle_label = if expanded {
+                                    tr("折叠项目组", "Collapse group")
+                                } else {
+                                    tr("展开项目组", "Expand group")
+                                };
+                                let toggle_icon = if expanded {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                };
+                                let ids_to_toggle: Vec<i64> = if group_pinned {
+                                    group_member_ids.clone()
+                                } else {
+                                    group_member_ids
+                                        .iter()
+                                        .copied()
+                                        .filter(|id| !pinned.contains(id))
+                                        .collect()
+                                };
+                                let ids_main = ids_to_toggle.clone();
+                                let ids_check = ids_to_toggle.clone();
+                                rsx! {
+                                    div { key: "{row_key}", class: "{class}",
+                                        div { class: "project-dialog-main",
+                                            button {
+                                                class: if expanded { "project-dialog-toggle" } else { "project-dialog-toggle collapsed" },
+                                                r#type: "button",
+                                                title: "{toggle_label}",
+                                                aria_label: "{toggle_label}",
+                                                aria_expanded: if expanded { "true" } else { "false" },
+                                                onclick: move |event| {
+                                                    event.stop_propagation();
+                                                    if let Some(group) = group_for_toggle.clone() {
+                                                        let mut groups = collapsed_groups();
+                                                        if groups.contains(&group) {
+                                                            groups.remove(&group);
+                                                        } else {
+                                                            groups.insert(group);
+                                                        }
+                                                        collapsed_groups.set(groups);
+                                                    }
+                                                },
+                                                Icon { name: toggle_icon, size: 13 }
+                                            }
+                                            if let Some(list) = parent_list.clone() {
+                                                {
+                                                    let id = list.id;
+                                                    let is_selected = selected == Some(id);
+                                                    let pick_ids = ids_main.clone();
+                                                    rsx! {
+                                                        button {
+                                                            class: "project-dialog-parent-main",
+                                                            r#type: "button",
+                                                            role: if is_pin { "checkbox" } else { "option" },
+                                                            aria_checked: aria_checked,
+                                                            aria_selected: is_selected,
+                                                            title: "{list.name}",
+                                                            onclick: move |_| {
+                                                                if is_pin {
+                                                                    for member_id in pick_ids.clone() {
+                                                                        on_toggle_pin.call(member_id);
+                                                                    }
+                                                                } else {
+                                                                    on_pick.call(Some(id));
+                                                                    on_close.call(());
+                                                                }
+                                                            },
+                                                            span { class: "project-dialog-dot", aria_hidden: "true", style: "background: {list.color};" }
+                                                            span { class: "project-dialog-name", "{row_label}" }
+                                                            if is_pin && group_pinned {
+                                                                span { class: "project-dialog-tag", {tr("已固定", "Pinned")} }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else if is_pin {
+                                                {
+                                                    let pick_ids = ids_main.clone();
+                                                    rsx! {
+                                                        button {
+                                                            class: "project-dialog-parent-main project-dialog-synthetic-main",
+                                                            r#type: "button",
+                                                            role: "checkbox",
+                                                            aria_checked: aria_checked,
+                                                            title: "{row_full_name}",
+                                                            onclick: move |_| {
+                                                                for member_id in pick_ids.clone() {
+                                                                    on_toggle_pin.call(member_id);
+                                                                }
+                                                            },
+                                                            span { class: "project-dialog-dot project-dialog-group-dot", aria_hidden: "true" }
+                                                            span { class: "project-dialog-name", "{row_label}" }
+                                                            if group_pinned {
+                                                                span { class: "project-dialog-tag", {tr("已固定", "Pinned")} }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                {
+                                                    let main_toggle_group = group_for_main.clone();
+                                                    rsx! {
+                                                        button {
+                                                            class: "project-dialog-parent-main project-dialog-synthetic-main",
+                                                            r#type: "button",
+                                                            title: "{row_full_name}",
+                                                            aria_expanded: if expanded { "true" } else { "false" },
+                                                            onclick: move |_| {
+                                                                if let Some(group) = main_toggle_group.clone() {
+                                                                    let mut groups = collapsed_groups();
+                                                                    if groups.contains(&group) {
+                                                                        groups.remove(&group);
+                                                                    } else {
+                                                                        groups.insert(group);
+                                                                    }
+                                                                    collapsed_groups.set(groups);
+                                                                }
+                                                            },
+                                                            span { class: "project-dialog-dot project-dialog-group-dot", aria_hidden: "true" }
+                                                            span { class: "project-dialog-name", "{row_label}" }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
-                                    } else if is_selected {
-                                        span { class: "project-dialog-selected-check", aria_hidden: "true",
-                                            Icon { name: "check", size: 15 }
+                                        if let Some(list) = parent_list.as_ref() {
+                                            {
+                                                let id = list.id;
+                                                let is_selected = selected == Some(id);
+                                                let check_ids = ids_check.clone();
+                                                rsx! {
+                                                    span { class: "project-dialog-date",
+                                                        {date::format_date(list.created_at)}
+                                                    }
+                                                    span { class: "project-dialog-count",
+                                                        {task_counts.get(&id).copied().unwrap_or(0).to_string()}
+                                                    }
+                                                    if is_pin {
+                                                        button {
+                                                            class: "project-dialog-check-button",
+                                                            r#type: "button",
+                                                            title: if group_pinned {
+                                                                tr("取消固定", "Unpin").to_string()
+                                                            } else {
+                                                                tr("固定项目", "Pin project").to_string()
+                                                            },
+                                                            aria_label: if group_pinned {
+                                                                tr("取消固定", "Unpin").to_string()
+                                                            } else {
+                                                                tr("固定项目", "Pin project").to_string()
+                                                            },
+                                                            aria_pressed: group_pinned,
+                                                            onclick: move |_| {
+                                                                for member_id in check_ids.clone() {
+                                                                    on_toggle_pin.call(member_id);
+                                                                }
+                                                            },
+                                                            span { class: "project-dialog-check", aria_hidden: "true",
+                                                                if group_pinned {
+                                                                    Icon { name: "check", size: 13 }
+                                                                } else if group_partial {
+                                                                    Icon { name: "minus", size: 13 }
+                                                                }
+                                                            }
+                                                        }
+                                                    } else if is_selected {
+                                                        span { class: "project-dialog-selected-check", aria_hidden: "true",
+                                                            Icon { name: "check", size: 15 }
+                                                        }
+                                                    } else {
+                                                        span { class: "project-dialog-head-slot", aria_hidden: "true" }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            span { class: "project-dialog-date", aria_hidden: "true", "—" }
+                                            span { class: "project-dialog-count", aria_hidden: "true", "—" }
+                                            if is_pin {
+                                                {
+                                                    let check_ids = ids_check.clone();
+                                                    rsx! {
+                                                        button {
+                                                            class: "project-dialog-check-button",
+                                                            r#type: "button",
+                                                            title: if group_pinned {
+                                                                tr("取消固定", "Unpin").to_string()
+                                                            } else {
+                                                                tr("固定项目", "Pin project").to_string()
+                                                            },
+                                                            aria_label: if group_pinned {
+                                                                tr("取消固定", "Unpin").to_string()
+                                                            } else {
+                                                                tr("固定项目", "Pin project").to_string()
+                                                            },
+                                                            aria_pressed: group_pinned,
+                                                            onclick: move |_| {
+                                                                for member_id in check_ids.clone() {
+                                                                    on_toggle_pin.call(member_id);
+                                                                }
+                                                            },
+                                                            span { class: "project-dialog-check", aria_hidden: "true",
+                                                                if group_pinned {
+                                                                    Icon { name: "check", size: 13 }
+                                                                } else if group_partial {
+                                                                    Icon { name: "minus", size: 13 }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                span { class: "project-dialog-head-slot", aria_hidden: "true" }
+                                            }
                                         }
                                     }
+                                }
+                            } else {
+                                if let Some(list) = row.list.clone() {
+                                let id = list.id;
+                                let is_selected = selected == Some(id);
+                                let is_pinned = pinned.contains(&id);
+                                let mut class = String::from("project-dialog-row");
+                                if is_child {
+                                    class.push_str(" project-dialog-child");
+                                }
+                                if is_pin {
+                                    if is_pinned {
+                                        class.push_str(" pinned");
+                                    }
+                                } else if is_selected {
+                                    class.push_str(" active");
+                                }
+                                rsx! {
+                                    button {
+                                        key: "{row_key}",
+                                        class: "{class}",
+                                        r#type: "button",
+                                        role: if is_pin { "checkbox" } else { "option" },
+                                        aria_checked: is_pinned,
+                                        aria_selected: is_selected,
+                                        title: "{row_full_name}",
+                                        onclick: move |_| {
+                                            if is_pin {
+                                                on_toggle_pin.call(id);
+                                            } else {
+                                                on_pick.call(Some(id));
+                                                on_close.call(());
+                                            }
+                                        },
+                                        span { class: "project-dialog-main",
+                                            span { class: "project-dialog-dot", aria_hidden: "true", style: "background: {list.color};" }
+                                            span { class: "project-dialog-name", "{row_label}" }
+                                            if is_pin && is_pinned {
+                                                span { class: "project-dialog-tag", {tr("已固定", "Pinned")} }
+                                            }
+                                        }
+                                        span { class: "project-dialog-date",
+                                            {date::format_date(list.created_at)}
+                                        }
+                                        span { class: "project-dialog-count",
+                                            {task_counts.get(&id).copied().unwrap_or(0).to_string()}
+                                        }
+                                        if is_pin {
+                                            span { class: "project-dialog-check", aria_hidden: "true",
+                                                if is_pinned {
+                                                    Icon { name: "check", size: 13 }
+                                                }
+                                            }
+                                        } else if is_selected {
+                                            span { class: "project-dialog-selected-check", aria_hidden: "true",
+                                                Icon { name: "check", size: 15 }
+                                            }
+                                        }
+                                    }
+                                }
+                                } else {
+                                    {rsx! {}}
                                 }
                             }
                         }
@@ -382,10 +736,8 @@ pub fn ProjectField(
                 ),
                 aria_haspopup: "dialog",
                 aria_expanded: is_open,
-                "data-project-menu-trigger": "",
                 disabled: lists.is_empty(),
                 onclick: move |_| {
-                    crate::blur_active_element();
                     picker.set(Some(ProjectPicker {
                         trigger_id: trigger_id.clone(),
                         title: tr("所属项目", "Project").to_string(),
@@ -431,9 +783,7 @@ pub fn ProjectFilter(
                 ),
                 aria_haspopup: "dialog",
                 aria_expanded: is_open,
-                "data-project-menu-trigger": "",
                 onclick: move |_| {
-                    crate::blur_active_element();
                     picker.set(Some(ProjectPicker {
                         trigger_id: trigger_id.clone(),
                         title: tr("按项目筛选", "Filter by project").to_string(),

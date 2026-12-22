@@ -9504,6 +9504,91 @@ button:focus-visible {
     min-width: 0;
 }
 
+.project-dialog-toggle {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 28px;
+    margin-left: -2px;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    color: var(--t-muted, #8c8275);
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+}
+
+.project-dialog-toggle:hover {
+    color: var(--t-text, var(--ink));
+    background: var(--t-surface-3, #f5efe7);
+}
+
+.project-dialog-toggle:focus-visible {
+    outline: 2px solid var(--t-accent, var(--coral));
+    outline-offset: 1px;
+}
+
+.project-dialog-parent-main {
+    display: flex;
+    flex: 1 1 auto;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.project-dialog-parent-main:focus-visible {
+    outline: 2px solid var(--t-accent, var(--coral));
+    outline-offset: 2px;
+    border-radius: 6px;
+}
+
+.project-dialog-group-dot {
+    background: var(--t-muted, #8c8275);
+    box-shadow: none;
+    opacity: 0.55;
+}
+
+.project-dialog-row.project-dialog-parent {
+    padding-left: 8px;
+}
+
+.project-dialog-child .project-dialog-main {
+    padding-left: 30px;
+}
+
+.project-dialog-child .project-dialog-dot {
+    width: 7px;
+    height: 7px;
+    box-shadow: none;
+}
+
+.project-dialog-check-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    cursor: pointer;
+}
+
+.project-dialog-check-button:focus-visible {
+    outline: 2px solid var(--t-accent, var(--coral));
+    outline-offset: 2px;
+}
+
 .project-dialog-name {
     flex: 1;
     min-width: 0;
@@ -9550,6 +9635,15 @@ button:focus-visible {
     border-color: var(--t-accent, var(--coral));
     background: var(--t-accent, var(--coral));
     color: #fff9f0;
+}
+
+.project-dialog-row.partial {
+    background: color-mix(in srgb, var(--t-accent-soft, var(--coral-soft)) 55%, transparent);
+}
+
+.project-dialog-row.partial .project-dialog-check {
+    border-color: var(--t-accent, var(--coral));
+    color: var(--t-accent-hover, var(--coral-deep));
 }
 
 .project-dialog-selected-check {
@@ -9781,6 +9875,10 @@ button:focus-visible {
 
     .project-dialog-row {
         min-height: 46px;
+    }
+
+    .project-dialog-child .project-dialog-main {
+        padding-left: 24px;
     }
 
     .project-dialog-table-head,
