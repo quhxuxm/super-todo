@@ -22,7 +22,7 @@ pub const TITLE_MAX_CHARS: usize = 200;
 /// than the visible text alone would suggest.
 pub const NOTES_MAX_CHARS: usize = 20000;
 pub const LIST_NAME_MAX_CHARS: usize = 48;
-pub const LIST_NOTES_MAX_CHARS: usize = 2000;
+pub const LIST_NOTES_MAX_CHARS: usize = 20000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -574,7 +574,7 @@ pub fn clean_list_name(raw: &str) -> Result<String, String> {
 /// Trim and validate project notes.
 pub fn clean_list_notes(raw: &str) -> Result<String, String> {
     let notes = raw.trim();
-    if notes.chars().count() > LIST_NOTES_MAX_CHARS {
+    if notes_char_count(notes) > LIST_NOTES_MAX_CHARS {
         return Err(crate::t_args(
             "error.project.notes_too_long",
             &[LIST_NOTES_MAX_CHARS.to_string()],
@@ -862,6 +862,14 @@ mod tests {
             LIST_NAME_MAX_CHARS
         );
         assert!(clean_list_name(&"字".repeat(LIST_NAME_MAX_CHARS + 1)).is_err());
+
+        assert_eq!(clean_list_notes("  每周读完一本  ").unwrap(), "每周读完一本");
+        assert!(clean_list_notes(&"字".repeat(LIST_NOTES_MAX_CHARS + 1)).is_err());
+        let image = format!(
+            "<p>封面</p><img src=\"data:image/png;base64,{}\">",
+            "A".repeat(LIST_NOTES_MAX_CHARS * 2)
+        );
+        assert!(clean_list_notes(&image).is_ok());
 
         assert_eq!(clean_color(" #4c7df0 ").unwrap(), "#4C7DF0");
         assert!(clean_color("4c7df0").is_err());

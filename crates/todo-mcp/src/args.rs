@@ -38,7 +38,7 @@ pub struct QueryArgs {
 pub struct CreateProjectArgs {
     /// Display name of the new project (max 48 chars, unique).
     pub name: String,
-    /// Optional project notes (max 2000 chars).
+    /// Optional rich-text project notes as HTML (max 20000 visible chars, excluding embedded images).
     #[serde(default)]
     pub notes: Option<String>,
     /// Hex color such as #5B7CFA. Empty uses the default.
@@ -53,7 +53,7 @@ pub struct UpdateProjectArgs {
     pub id: i64,
     /// New display name (max 48 chars, unique).
     pub name: String,
-    /// New project notes (max 2000 chars). Omit to keep existing notes.
+    /// New rich-text project notes as HTML (max 20000 visible chars, excluding embedded images). Omit to keep existing notes.
     #[serde(default)]
     pub notes: Option<String>,
     /// New hex color such as #5B7CFA.

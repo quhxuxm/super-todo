@@ -1507,6 +1507,70 @@ button:focus-visible {
     overflow-wrap: anywhere;
 }
 
+.project-notes-text.notes-rich {
+    max-height: 3.2em;
+    white-space: normal;
+}
+
+.project-notes-text.notes-rich > :first-child {
+    margin-top: 0;
+}
+
+.project-notes-text.notes-rich > :last-child {
+    margin-bottom: 0;
+}
+
+.project-notes-text.notes-rich p,
+.project-notes-text.notes-rich div,
+.project-notes-text.notes-rich h1,
+.project-notes-text.notes-rich h2,
+.project-notes-text.notes-rich h3,
+.project-notes-text.notes-rich ul,
+.project-notes-text.notes-rich ol,
+.project-notes-text.notes-rich blockquote,
+.project-notes-text.notes-rich pre {
+    margin: 0;
+}
+
+.project-notes-text.notes-rich h1,
+.project-notes-text.notes-rich h2,
+.project-notes-text.notes-rich h3 {
+    font-size: inherit;
+    font-weight: 700;
+    line-height: inherit;
+}
+
+.project-notes-text.notes-rich ul,
+.project-notes-text.notes-rich ol {
+    padding-left: 16px;
+}
+
+.project-notes-text.notes-rich li {
+    margin: 0;
+}
+
+.project-notes-text.notes-rich blockquote {
+    padding-left: 8px;
+    border-left-width: 2px;
+}
+
+.project-notes-text.notes-rich pre {
+    display: inline;
+    overflow: hidden;
+    padding: 0;
+    background: transparent;
+    font-size: inherit;
+}
+
+.project-notes-text.notes-rich img {
+    display: inline-block;
+    max-height: 1.5em;
+    width: auto;
+    margin: 0 4px 0 0;
+    vertical-align: middle;
+    border-radius: 4px;
+}
+
 .project-notes-more-wrap {
     position: absolute;
     top: 0;
@@ -10114,9 +10178,22 @@ button:focus-visible {
     color: var(--t-text, #3c342b);
     font-size: 14px;
     line-height: 1.7;
-    white-space: pre-wrap;
+    white-space: normal;
     overflow-wrap: anywhere;
     overscroll-behavior: contain;
+}
+
+.project-notes-modal-body > :first-child {
+    margin-top: 0;
+}
+
+.project-notes-modal-body > :last-child {
+    margin-bottom: 0;
+}
+
+.project-notes-modal-body img {
+    max-height: 360px;
+    width: auto;
 }
 
 .list-notes-input {

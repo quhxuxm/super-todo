@@ -21,7 +21,7 @@ use components::ai_action_modal::{latest_ai_run, latest_run_for_task};
 use components::android::AndroidShell;
 use components::composer::Composer;
 use components::graph::{
-    store_graph_node_position, DependencyChange, GraphHistoryChange, GraphView,
+    store_graph_node_at, DependencyChange, GraphHistoryChange, GraphView,
 };
 use components::icons::Icon;
 use components::language_modal::LanguageModal;
@@ -1569,7 +1569,7 @@ fn App() -> Element {
                                     }
                                 }
                                 if let Some(list) = notes_project.as_ref() {
-                                    if !list.notes.trim().is_empty() {
+                                    if !richtext::plain_text(&list.notes).trim().is_empty() {
                                         ProjectNotesPanel {
                                             key: "{list.id}",
                                             list: list.clone(),
@@ -1871,7 +1871,7 @@ fn App() -> Element {
                             if let Some((project_id, x, y)) = graph_create_position() {
                                 graph_create_position.set(None);
                                 if project_id == graph_project_value {
-                                    store_graph_node_position(project_id, new_id, x, y);
+                                    store_graph_node_at(project_id, new_id, x, y);
                                     graph_history_version.set(graph_history_version() + 1);
                                 }
                             }
@@ -2053,9 +2053,9 @@ fn App() -> Element {
 
 #[component]
 fn ProjectNotesPanel(list: TodoList, on_open: EventHandler<TodoList>) -> Element {
-    let notes = list.notes.trim().to_string();
+    let html = richtext::to_html(&list.notes);
     let mut overflowing = use_signal(|| false);
-    let preview_key = format!("{}:{}", list.id, notes);
+    let preview_key = format!("{}:{}", list.id, html);
     use_effect(use_reactive!(|preview_key| {
         let _ = &preview_key;
         spawn(async move {
@@ -2074,8 +2074,8 @@ fn ProjectNotesPanel(list: TodoList, on_open: EventHandler<TodoList>) -> Element
             div { class: "project-notes-body",
                 div {
                     id: "project-notes-preview",
-                    class: if is_overflowing { "project-notes-text is-overflowing" } else { "project-notes-text" },
-                    "{notes}"
+                    class: if is_overflowing { "project-notes-text notes-rich is-overflowing" } else { "project-notes-text notes-rich" },
+                    dangerous_inner_html: "{html}"
                 }
                 if is_overflowing {
                     div { class: "project-notes-more-wrap",

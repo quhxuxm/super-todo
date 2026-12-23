@@ -410,9 +410,9 @@
         nextTodoId: 1,
         nextListId: 4,
         lists: [
-          { id: 1, name: "默认项目", color: "#E8663D", position: 0, createdAt: ts },
-          { id: 2, name: "工作", color: "#5B7CFA", position: 1, createdAt: ts },
-          { id: 3, name: "生活", color: "#3F9B72", position: 2, createdAt: ts },
+          { id: 1, name: "默认项目", notes: "", color: "#E8663D", position: 0, createdAt: ts },
+          { id: 2, name: "工作", notes: "", color: "#5B7CFA", position: 1, createdAt: ts },
+          { id: 3, name: "生活", notes: "", color: "#3F9B72", position: 2, createdAt: ts },
         ],
         todos: [],
         dependencies: [],
@@ -432,6 +432,12 @@
               parsed.arrowDirection = "forward";
               changed = true;
             }
+            parsed.lists.forEach((list) => {
+              if (typeof list.notes !== "string") {
+                list.notes = "";
+                changed = true;
+              }
+            });
             parsed.todos.forEach((todo) => {
               if (todo.riskDate === undefined && todo.dueDate) {
                 todo.riskDate = todo.dueDate;
@@ -515,10 +521,16 @@
       if ([...name].length > 48) throw "项目名称不能超过 48 个字符";
       const color = String(input.color || "").trim().toUpperCase();
       if (!/^#[0-9A-F]{6}$/.test(color)) throw "项目颜色应为 #RRGGBB 格式";
+      let notes;
+      if (input.notes !== undefined && input.notes !== null) {
+        notes = String(input.notes).trim();
+        const notesText = notes.replace(/\bsrc\s*=\s*(["'])data:image\/[^"']*\1/gi, "");
+        if ([...notesText].length > 20000) throw "项目备注不能超过 20000 个字符";
+      }
       if (dbHasName(name, excludingId)) {
         throw `已存在名为「${name}」的项目`;
       }
-      return { name, color };
+      return { name, color, notes };
     }
 
     let currentDb = null;
@@ -1046,6 +1058,7 @@
           db.lists.push({
             id: db.nextListId++,
             name: clean.name,
+            notes: clean.notes || "",
             color: clean.color,
             position: Math.max(-1, ...db.lists.map((list) => list.position)) + 1,
             createdAt: ts,
@@ -1058,6 +1071,7 @@
           if (!list) throw "所选项目不存在";
           const clean = cleanList(input, input.id);
           list.name = clean.name;
+          if (clean.notes !== undefined) list.notes = clean.notes;
           list.color = clean.color;
           break;
         }

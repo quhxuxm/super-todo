@@ -676,11 +676,15 @@ pub fn store_graph_positions(project_id: i64, positions: &HashMap<i64, (f32, f32
     persist_graph_state();
 }
 
-/// Stores one task's manual canvas position. Used after creating a task from
-/// the canvas context menu so its card appears where the user right-clicked.
-pub fn store_graph_node_position(project_id: i64, todo_id: i64, x: f32, y: f32) {
+/// Stores one task's manual canvas position centered on the point where the
+/// user opened the canvas context menu, so a newly created card appears under
+/// the cursor instead of hanging from its top-left corner.
+pub fn store_graph_node_at(project_id: i64, todo_id: i64, center_x: f32, center_y: f32) {
     let mut positions = load_stored_positions(project_id);
-    positions.insert(todo_id, (x, y));
+    positions.insert(
+        todo_id,
+        (center_x - NODE_WIDTH / 2.0, center_y - NODE_HEIGHT / 2.0),
+    );
     store_graph_positions(project_id, &positions);
 }
 

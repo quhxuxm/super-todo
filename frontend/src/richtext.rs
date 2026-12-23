@@ -292,6 +292,61 @@ fn decode_entity(entity: &str) -> Option<char> {
     }
 }
 
+fn has_rich_markup(clean: &str) -> bool {
+    const OPENERS: [&str; 24] = [
+        "<p>",
+        "<div>",
+        "<span>",
+        "<br>",
+        "<hr>",
+        "<strong>",
+        "<b>",
+        "<em>",
+        "<i>",
+        "<u>",
+        "<s>",
+        "<strike>",
+        "<del>",
+        "<ul>",
+        "<ol>",
+        "<li>",
+        "<blockquote>",
+        "<code>",
+        "<pre>",
+        "<h1>",
+        "<h2>",
+        "<h3>",
+        "<img ",
+        "<a ",
+    ];
+    OPENERS.iter().any(|tag| clean.contains(tag))
+}
+
+/// Returns notes as safe HTML ready for `dangerous_inner_html`. Notes written
+/// before the rich-text editor are plain text; those are wrapped into
+/// paragraphs so line breaks survive instead of collapsing in HTML.
+pub fn to_html(input: &str) -> String {
+    let clean = sanitize(input.trim());
+    if clean.trim().is_empty() {
+        return String::new();
+    }
+    if has_rich_markup(&clean) {
+        return clean;
+    }
+    let mut out = String::with_capacity(clean.len() + 16);
+    for line in clean.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() {
+            out.push_str("<p><br></p>");
+        } else {
+            out.push_str("<p>");
+            out.push_str(line);
+            out.push_str("</p>");
+        }
+    }
+    out
+}
+
 /// Flattens a note to plain text, e.g. to check whether it has visible
 /// content.
 pub fn plain_text(input: &str) -> String {
@@ -416,5 +471,17 @@ mod tests {
     fn plain_text_decodes_entities_and_strips_tags() {
         assert_eq!(plain_text("<p>A &amp; <b>B</b><br>C</p>"), "A & B C");
         assert_eq!(plain_text("already plain"), "already plain");
+    }
+
+    #[test]
+    fn to_html_wraps_legacy_plain_notes_and_keeps_rich_html() {
+        assert_eq!(
+            to_html("第一行\n第二行"),
+            "<p>第一行</p><p>第二行</p>"
+        );
+        assert_eq!(to_html("a < b"), "<p>a &lt; b</p>");
+        assert_eq!(to_html("<p>已有 <b>格式</b></p>"), "<p>已有 <b>格式</b></p>");
+        assert_eq!(to_html("<script>alert(1)</script>"), "");
+        assert_eq!(to_html("   "), "");
     }
 }

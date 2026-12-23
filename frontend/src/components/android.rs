@@ -1202,7 +1202,7 @@ pub fn AndroidShell(
                         None => (tr("未设置", "Not set").to_string(), "normal"),
                     };
                     let notes_plain = richtext::plain_text(&todo.notes).trim().to_string();
-                    let notes_html = richtext::sanitize(&todo.notes);
+                    let notes_html = richtext::to_html(&todo.notes);
                     let edit_todo = todo.clone();
                     let dep_todo = todo.clone();
                     let check_class = if completed {

@@ -6,7 +6,7 @@ use super_todo_core::{
     direct_dependents, is_at_risk, would_create_cycle, AiTrigger, AppSnapshot, CreateTodoInput,
     GraphArrowDirection, Priority, RestoreTodoInput, SaveTaskAiActionsInput, TaskAiAction,
     TaskAiRun, Todo, TodoCompletionState, TodoDependency, TodoList, UpdateTodoInput,
-    LIST_NAME_MAX_CHARS, LIST_NOTES_MAX_CHARS, NOTES_MAX_CHARS, TITLE_MAX_CHARS,
+    LIST_NAME_MAX_CHARS, NOTES_MAX_CHARS, TITLE_MAX_CHARS,
 };
 
 use crate::api;
@@ -333,7 +333,7 @@ fn RichTextEditorModal(
         "Write notes here — bold, lists, links and images…",
     );
     use_effect(move || {
-        let html = crate::richtext::sanitize(&initial);
+        let html = crate::richtext::to_html(&initial);
         let script = format!(
             "if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); window.__superTodoRichText(\"mount\", {}, {}, {});",
             js_string(RICH_EDITOR_ID),
@@ -536,6 +536,8 @@ fn RichTextEditorModal(
 
 /// Preview of a task's rich-text notes. Clicking the text opens a read-only
 /// viewer when there is content; the explicit action opens the editor.
+/// Preview of a note's rich-text content. Clicking the text opens a read-only
+/// viewer when there is content; the explicit action opens the editor.
 #[component]
 fn NotesField(
     id: String,
@@ -543,8 +545,8 @@ fn NotesField(
     on_edit: EventHandler<()>,
     on_view: EventHandler<()>,
 ) -> Element {
-    let empty = notes.trim().is_empty();
-    let html = crate::richtext::sanitize(&notes);
+    let empty = crate::richtext::plain_text(&notes).trim().is_empty();
+    let html = crate::richtext::to_html(&notes);
     let preview_label = if empty {
         tr("编辑富文本备注", "Edit rich-text notes").to_string()
     } else {
@@ -601,8 +603,6 @@ fn NotesField(
     }
 }
 
-/// Read-only rich-text view of the full notes, opened when the inline preview
-/// in the task dialog is too small to show everything comfortably.
 #[component]
 fn NotesViewerModal(
     html: String,
@@ -610,7 +610,7 @@ fn NotesViewerModal(
     on_close: EventHandler<()>,
     on_edit: EventHandler<()>,
 ) -> Element {
-    let clean = crate::richtext::sanitize(&html);
+    let clean = crate::richtext::to_html(&html);
     let close = move |_| on_close.call(());
     rsx! {
         div { class: "modal-overlay notes-editor-overlay",
@@ -665,8 +665,8 @@ fn TaskOverviewModal(
     on_open_todo: EventHandler<Todo>,
 ) -> Element {
     let todo_id = todo.id;
-    let clean = crate::richtext::sanitize(&todo.notes);
-    let has_notes = !clean.trim().is_empty();
+    let clean = crate::richtext::to_html(&todo.notes);
+    let has_notes = !crate::richtext::plain_text(&todo.notes).trim().is_empty();
     let mut active_tab = use_signal(|| 0u8);
 
     let prerequisites: Vec<Todo> = direct_dependencies(todo_id, &dependencies)
@@ -2107,7 +2107,7 @@ fn CreateTaskModal(
 
 #[component]
 fn ProjectNotesModal(list: TodoList, on_close: EventHandler<()>) -> Element {
-    let notes = list.notes.trim().to_string();
+    let html = crate::richtext::to_html(&list.notes);
     rsx! {
         div {
             class: "modal-overlay",
@@ -2132,7 +2132,7 @@ fn ProjectNotesModal(list: TodoList, on_close: EventHandler<()>) -> Element {
                     }
                 }
                 div { class: "project-notes-modal-project", "{list.name}" }
-                div { class: "project-notes-modal-body", "{notes}" }
+                div { class: "project-notes-modal-body notes-rich", dangerous_inner_html: "{html}" }
             }
         }
     }
@@ -2163,6 +2163,8 @@ fn ListFormModal(
     let mut notes = use_signal(|| initial_notes);
     let mut color = use_signal(|| initial_color);
     let mut form_error = use_signal(|| None::<String>);
+    let mut editing_notes = use_signal(|| false);
+    let mut viewing_notes = use_signal(|| false);
 
     use_effect(move || focus_selector("#list-name"));
 
@@ -2251,17 +2253,11 @@ fn ListFormModal(
 
                     div { class: "field",
                         label { class: "field-label", r#for: "list-notes", {tr("项目备注", "Project notes")} }
-                        textarea {
-                            id: "list-notes",
-                            class: "text-input list-notes-input",
-                            rows: "4",
-                            maxlength: "{LIST_NOTES_MAX_CHARS}",
-                            placeholder: tr("补充项目目标、范围或背景说明…", "Add goals, scope or background for this project…"),
-                            value: "{current_notes}",
-                            oninput: move |event| {
-                                notes.set(event.value());
-                                form_error.set(None);
-                            },
+                        NotesField {
+                            id: "list-notes".to_string(),
+                            notes: current_notes.clone(),
+                            on_edit: move |_| editing_notes.set(true),
+                            on_view: move |_| viewing_notes.set(true),
                         }
                     }
 
@@ -2324,6 +2320,28 @@ fn ListFormModal(
                         }
                     }
                 }
+            }
+        }
+        if editing_notes() {
+            RichTextEditorModal {
+                initial: notes(),
+                on_done: move |html| {
+                    notes.set(html);
+                    form_error.set(None);
+                    editing_notes.set(false);
+                },
+                on_cancel: move |_| editing_notes.set(false),
+            }
+        }
+        if viewing_notes() {
+            NotesViewerModal {
+                html: notes(),
+                edit_label: tr("编辑备注", "Edit notes").to_string(),
+                on_close: move |_| viewing_notes.set(false),
+                on_edit: move |_| {
+                    viewing_notes.set(false);
+                    editing_notes.set(true);
+                },
             }
         }
     }
