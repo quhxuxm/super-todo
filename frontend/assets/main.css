@@ -1639,9 +1639,13 @@ button:focus-visible {
 
 .composer-hint {
     margin-left: auto;
+    padding: 5px 9px;
+    border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--paper) 55%, transparent);
     font-size: 11.5px;
     letter-spacing: 0.02em;
-    color: #b1a79a;
+    color: #a09587;
 }
 
 .composer-error {
@@ -1970,7 +1974,7 @@ button:focus-visible {
     display: inline-flex;
     flex: none;
     color: #948a7c;
-    opacity: 0.65;
+    opacity: 0.85;
     transition: transform 0.16s ease, opacity 0.16s ease;
 }
 
@@ -2166,7 +2170,9 @@ button:focus-visible {
 }
 
 .task-notes {
-    margin: 3px 0 0;
+    margin: 6px 0 0;
+    padding-left: 9px;
+    border-left: 2px solid color-mix(in srgb, var(--line) 85%, var(--muted));
     overflow: hidden;
     max-height: calc(2 * 1.55em);
     font-size: 12.5px;
@@ -6963,7 +6969,7 @@ button:focus-visible {
 }
 
 .date-field-card.compact .date-field-hint {
-    font-size: 11px;
+    display: none;
 }
 
 .date-field-card.compact .date-field-clear {
@@ -7870,6 +7876,42 @@ button:focus-visible {
     --t-dot: rgba(255, 255, 255, 0.12);
 }
 
+:root[data-theme="nord-dark"] {
+    --t-bg: #2e3440;
+    --t-surface: #3b4252;
+    --t-surface-2: #434c5e;
+    --t-surface-3: #4c566a;
+    --t-input: #2e3440;
+    --t-border: #4c566a;
+    --t-border-strong: #5e6a82;
+    --t-text: #eceff4;
+    --t-text-soft: #d8dee9;
+    --t-muted: #a3adc2;
+    --t-accent: #88c0d0;
+    --t-accent-hover: #9fd3e0;
+    --t-accent-soft: rgba(136, 192, 208, 0.16);
+    --t-accent-ring: rgba(136, 192, 208, 0.28);
+    --t-primary: #5e81ac;
+    --t-primary-hover: #81a1c1;
+    --t-sidebar: #272c36;
+    --t-sidebar-2: #3b4252;
+    --t-sidebar-hover: #343b49;
+    --t-sidebar-active: #434c5e;
+    --t-sidebar-active-text: #eceff4;
+    --t-sidebar-text: #e5e9f0;
+    --t-sidebar-muted: #a0aabb;
+    --t-sidebar-chip: #434c5e;
+    --t-danger: #bf616a;
+    --t-danger-soft: rgba(191, 97, 106, 0.18);
+    --t-success: #a3be8c;
+    --t-success-soft: rgba(163, 190, 140, 0.16);
+    --t-warning: #ebcb8b;
+    --t-warning-soft: rgba(235, 203, 139, 0.16);
+    --t-overlay: rgba(20, 24, 32, 0.7);
+    --t-shadow: 0 8px 24px rgba(10, 13, 18, 0.55);
+    --t-dot: rgba(236, 239, 244, 0.12);
+}
+
 :root[data-theme]:not([data-theme="paper"]) {
     --ink: var(--t-text);
     --ink-soft: var(--t-text-soft);
@@ -8676,7 +8718,7 @@ button:focus-visible {
     --graph-critical-soft: #f0eafa;
 }
 
-:root[data-theme]:is([data-theme="github-dark"], [data-theme="vscode-dark"]) {
+:root[data-theme]:is([data-theme="github-dark"], [data-theme="vscode-dark"], [data-theme="nord-dark"]) {
     --graph-critical: #b59bf4;
     --graph-critical-soft: rgba(181, 155, 244, 0.16);
 }
@@ -9162,6 +9204,11 @@ button:focus-visible {
     box-shadow: 0 0 0 3px rgba(232, 102, 61, 0.11);
 }
 
+.theme-grid .theme-option:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+    justify-content: center;
+}
+
 .theme-preview {
     --p-bg: #f4efe6;
     --p-sidebar: #1f1d1a;
@@ -9213,6 +9260,15 @@ button:focus-visible {
     --p-card: #2d2d30;
     --p-border: #3c3c3c;
     --p-accent: #007acc;
+}
+
+.preview-nord-dark {
+    --p-bg: #2e3440;
+    --p-sidebar: #272c36;
+    --p-title: #eceff4;
+    --p-card: #3b4252;
+    --p-border: #4c566a;
+    --p-accent: #88c0d0;
 }
 
 .theme-preview-sidebar {
@@ -9310,6 +9366,10 @@ button:focus-visible {
 @media (max-width: 760px) {
     .theme-grid {
         grid-template-columns: 1fr;
+    }
+
+    .theme-grid .theme-option:last-child:nth-child(odd) {
+        justify-content: flex-start;
     }
 
     .theme-preview {
