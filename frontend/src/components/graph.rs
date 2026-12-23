@@ -197,14 +197,32 @@ struct BendDrag {
     point: (f32, f32),
 }
 
-/// Remembers the last rendered graph positions so dependency changes can keep
-/// every existing node where it was instead of jumping to a new auto layout.
+/// Remembers the full layout snapshot waiting to be persisted after a render.
+/// Once every visible node has a stored position, task edits, dependency
+/// changes, resizes and viewport changes keep cards exactly where they are;
+/// only an explicit layout switch or "Re-arrange tasks" clears the snapshot.
 #[derive(Default)]
 struct GraphLiveCache {
-    project_id: i64,
-    edges: BTreeSet<(i64, i64)>,
-    positions: HashMap<i64, (f32, f32)>,
-    pending_freeze: Option<HashMap<i64, (f32, f32)>>,
+    pending_positions: Option<HashMap<i64, (f32, f32)>>,
+}
+
+fn node_rects_overlap(
+    candidate: (f32, f32),
+    candidate_size: (f32, f32),
+    existing: &HashMap<i64, (f32, f32)>,
+    node_sizes: &HashMap<i64, (f32, f32)>,
+) -> bool {
+    let gap = ROW_GAP * 0.5;
+    existing.iter().any(|(id, &(x, y))| {
+        let (width, height) = node_sizes
+            .get(id)
+            .copied()
+            .unwrap_or((NODE_WIDTH, NODE_HEIGHT));
+        candidate.0 < x + width + gap
+            && candidate.0 + candidate_size.0 + gap > x
+            && candidate.1 < y + height + gap
+            && candidate.1 + candidate_size.1 + gap > y
+    })
 }
 
 fn freeze_graph_positions(
@@ -2191,8 +2209,10 @@ fn GraphCanvasView(
     let mut graph_mode =
         use_signal(|| GraphMode::from_str(&graph_layout_mode()).unwrap_or_default());
     let mut critical_mode = use_signal(|| false);
-    // Node positions the user has dragged, persisted per project in the browser.
-    let mut manual_positions = use_signal(|| HashMap::<i64, (f32, f32)>::new());
+    // Every visible node's stored position, persisted per project in the
+    // browser. Existing nodes keep these coordinates until an explicit
+    // re-arrange; only newly appearing nodes are laid out automatically.
+    let mut manual_positions = use_signal(|| load_stored_positions(project_id));
     // Per-task card sizes. Cards grow on demand to show a notes preview.
     let mut node_sizes = use_signal(|| load_stored_node_sizes(project_id));
     // Which AI result sections on enlarged cards are expanded.
@@ -2390,13 +2410,7 @@ fn GraphCanvasView(
             return;
         }
         applied_graph_state_version.set(version);
-        {
-            let mut cache = live_cache_for_state.borrow_mut();
-            cache.project_id = 0;
-            cache.edges.clear();
-            cache.positions.clear();
-            cache.pending_freeze = None;
-        }
+        live_cache_for_state.borrow_mut().pending_positions = None;
         let (saved_zoom, left, top) = load_stored_viewport(project_id);
         zoom.set(saved_zoom.clamp(MIN_ZOOM, MAX_ZOOM));
         zoom_pending.set(1.0);
@@ -2462,15 +2476,6 @@ fn GraphCanvasView(
     // A prerequisite that lives in another project is drawn as a node for
     // that project, labelled with its name, with an edge to the task waiting
     // on it. One node covers every link to the same project.
-    let edge_signature: BTreeSet<(i64, i64)> = dependencies
-        .iter()
-        .filter(|edge| {
-            edge.todo_id != edge.depends_on_id
-                && (visible_ids.contains(&edge.todo_id)
-                    || visible_ids.contains(&edge.depends_on_id))
-        })
-        .map(|edge| (edge.todo_id, edge.depends_on_id))
-        .collect();
     let external_projects =
         external_project_links(&scoped_todos, &all_todos, &dependencies, project_id);
     let mut involved: BTreeSet<i64> = visible_deps
@@ -2723,7 +2728,7 @@ fn GraphCanvasView(
     let base_h = (viewport_h / zoom_value).max(1.0);
     let offset_x = ((base_w - (CANVAS_PAD * 2.0 + ref_width)) * 0.5).max(0.0);
     let offset_y = ((base_h - (CANVAS_PAD * 2.0 + ref_height)) * 0.5).max(0.0);
-    let mut positions: HashMap<i64, (f32, f32)> = layout
+    let auto_positions: HashMap<i64, (f32, f32)> = layout
         .points
         .iter()
         .map(|point| {
@@ -2732,36 +2737,70 @@ fn GraphCanvasView(
             (point.todo_id, (x, y))
         })
         .collect();
+    let mut ordered_ids = Vec::with_capacity(auto_positions.len());
+    let mut ordered_seen = HashSet::new();
+    for point in &layout.points {
+        if ordered_seen.insert(point.todo_id) {
+            ordered_ids.push(point.todo_id);
+        }
+    }
 
-    for (id, &point) in manual_positions().iter() {
-        if let Some(position) = positions.get_mut(id) {
-            *position = point;
-        }
-    }
-    // Dependency changes should not teleport existing cards. If the edge set
-    // changed while this project stayed mounted, keep every node at the
-    // position it had in the previous render and remember those positions as
-    // the new frozen layout. Explicit layout switches and "re-arrange" still
-    // clear manual positions and run the auto layout.
-    {
-        let mut cache = live_cache.borrow_mut();
-        if cache.project_id == project_id
-            && cache.edges != edge_signature
-            && !cache.positions.is_empty()
-            && graph_state_version() == applied_graph_state_version()
+    // A version bump means another path (for example the canvas "New task"
+    // handler or an undo) just saved coordinates before this render. Read the
+    // fresh stored map now so the new position takes effect without a flash
+    // at the automatic layout slot.
+    let stored_positions =
+        if history_version() != applied_history_version()
+            || graph_state_version() != applied_graph_state_version()
         {
-            let previous = cache.positions.clone();
-            for (id, point) in &previous {
-                if let Some(position) = positions.get_mut(id) {
-                    *position = *point;
+            load_stored_positions(project_id)
+        } else {
+            manual_positions()
+        };
+    let mut positions: HashMap<i64, (f32, f32)> = HashMap::with_capacity(auto_positions.len());
+    for id in ordered_ids {
+        let (width, height) = node_sizes_snapshot
+            .get(&id)
+            .copied()
+            .unwrap_or((NODE_WIDTH, NODE_HEIGHT));
+        let point = if let Some(&point) = stored_positions.get(&id) {
+            point
+        } else {
+            let mut candidate = auto_positions
+                .get(&id)
+                .copied()
+                .unwrap_or((CANVAS_PAD, CANVAS_PAD));
+            let step_y = height + ROW_GAP;
+            let max_tries = positions.len() + 1;
+            for _ in 0..max_tries {
+                if !node_rects_overlap(
+                    candidate,
+                    (width, height),
+                    &positions,
+                    &node_sizes_snapshot,
+                ) {
+                    break;
                 }
+                candidate.1 += step_y;
             }
-            cache.pending_freeze = Some(positions.clone());
-        }
-        cache.project_id = project_id;
-        cache.edges = edge_signature.clone();
-        cache.positions = positions.clone();
+            candidate
+        };
+        positions.insert(id, point);
     }
+
+    // Every visible node is pinned to its rendered position. A newly seen
+    // node (or a full layout switch/re-arrange) becomes the new baseline after
+    // this render, so later data changes never shuffle existing cards.
+    let mut persisted_positions = stored_positions;
+    let mut positions_changed = false;
+    for (&id, &point) in &positions {
+        if persisted_positions.get(&id).copied() != Some(point) {
+            persisted_positions.insert(id, point);
+            positions_changed = true;
+        }
+    }
+    live_cache.borrow_mut().pending_positions =
+        positions_changed.then_some(persisted_positions);
     *live_positions.borrow_mut() = positions.clone();
     // Size the canvas from the visible nodes, including any manually moved
     // nodes, while leaving the automatic nodes in their original positions.
@@ -2795,18 +2834,37 @@ fn GraphCanvasView(
     canvas_origin.set((left, top));
 
     let live_cache_for_effect = live_cache.clone();
-    let effect_edges = edge_signature.clone();
-    use_effect(use_reactive!(|(project_id, effect_edges, graph_state_version)| {
-        let _ = effect_edges;
+    let effect_positions = positions.clone();
+    let effect_manual_positions = manual_positions();
+    use_effect(use_reactive!(|(
+        project_id,
+        effect_positions,
+        effect_manual_positions,
+        graph_state_version
+    )| {
+        let _ = (&effect_positions, &effect_manual_positions);
         if graph_state_version() != applied_graph_state_version() {
-            live_cache_for_effect.borrow_mut().pending_freeze = None;
+            live_cache_for_effect.borrow_mut().pending_positions = None;
             return;
         }
-        let snapshot = live_cache_for_effect.borrow_mut().pending_freeze.take();
+        let snapshot = live_cache_for_effect.borrow_mut().pending_positions.take();
         if let Some(snapshot) = snapshot {
-            if manual_positions.peek().clone() != snapshot {
-                manual_positions.set(snapshot.clone());
-                store_graph_positions(project_id, &snapshot);
+            // Only fill nodes that are still missing from the stored map. A
+            // history/state reload may have already supplied an exact
+            // coordinate (such as the context-menu click point), so merge
+            // into the freshly persisted map rather than the possibly stale
+            // signal snapshot.
+            let mut merged = load_stored_positions(project_id);
+            let mut changed = false;
+            for (id, point) in snapshot {
+                if !merged.contains_key(&id) {
+                    merged.insert(id, point);
+                    changed = true;
+                }
+            }
+            if changed {
+                manual_positions.set(merged.clone());
+                store_graph_positions(project_id, &merged);
             }
         }
     }));
