@@ -4,7 +4,7 @@ use super_todo_core::{Priority, TodoList};
 use crate::components::date_field::DateField;
 use crate::components::icons::Icon;
 use crate::components::project_menu::ProjectField;
-use crate::i18n::{priority_label, tf, tr};
+use crate::i18n::{priority_label, t, tf, tr};
 
 #[component]
 pub fn Composer(
@@ -96,7 +96,7 @@ pub fn Composer(
                     on_change: move |value| due_date.set(value),
                 }
 
-                span { class: "composer-hint", {tr("Enter 快速添加", "Enter to add")} }
+                span { class: "composer-hint", {t("composer.hint")} }
             }
 
             if let Some(message) = error {

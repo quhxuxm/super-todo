@@ -45,7 +45,7 @@ html:has(.android-shell) {
     --a-blue: #4f78d8;
     --a-hero-bg: #25211d;
     --a-hero-ink: #f8f3ea;
-    --a-nav-bg: rgba(255, 253, 249, 0.96);
+    --a-nav-bg: rgb(255, 253, 249);
     --a-shadow-sm: 0 1px 2px rgba(40, 30, 20, 0.05), 0 4px 12px rgba(40, 30, 20, 0.05);
     --a-shadow-md: 0 10px 28px rgba(40, 30, 20, 0.1);
 }
@@ -88,7 +88,7 @@ html:has(.android-shell) {
     --a-blue: #0969da;
     --a-hero-bg: #1f2328;
     --a-hero-ink: #f0f6fc;
-    --a-nav-bg: rgba(255, 255, 255, 0.96);
+    --a-nav-bg: rgb(255, 255, 255);
 }
 
 :root[data-theme="github-dark"] .android-app {
@@ -112,7 +112,7 @@ html:has(.android-shell) {
     --a-blue: #58a6ff;
     --a-hero-bg: #161b22;
     --a-hero-ink: #e6edf3;
-    --a-nav-bg: rgba(13, 17, 23, 0.96);
+    --a-nav-bg: rgb(13, 17, 23);
     --a-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
 }
 
@@ -137,7 +137,7 @@ html:has(.android-shell) {
     --a-blue: #007acc;
     --a-hero-bg: #1e1e1e;
     --a-hero-ink: #f0f0f0;
-    --a-nav-bg: rgba(255, 255, 255, 0.96);
+    --a-nav-bg: rgb(255, 255, 255);
 }
 
 :root[data-theme="vscode-dark"] .android-app {
@@ -161,8 +161,33 @@ html:has(.android-shell) {
     --a-blue: #3794ff;
     --a-hero-bg: #0e0e0e;
     --a-hero-ink: #ececec;
-    --a-nav-bg: rgba(24, 24, 24, 0.96);
+    --a-nav-bg: rgb(24, 24, 24);
     --a-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+}
+
+:root[data-theme="nord-dark"] .android-app {
+    --a-bg: #2e3440;
+    --a-bg-2: #272c36;
+    --a-surface: #3b4252;
+    --a-surface-2: #434c5e;
+    --a-ink: #eceff4;
+    --a-ink-2: #d8dee9;
+    --a-muted: #a3adc2;
+    --a-line: #4c566a;
+    --a-accent: #88c0d0;
+    --a-accent-2: #9fd3e0;
+    --a-accent-soft: rgba(136, 192, 208, 0.18);
+    --a-green: #a3be8c;
+    --a-green-soft: rgba(163, 190, 140, 0.16);
+    --a-amber: #ebcb8b;
+    --a-amber-soft: rgba(235, 203, 139, 0.16);
+    --a-red: #bf616a;
+    --a-red-soft: rgba(191, 97, 106, 0.18);
+    --a-blue: #81a1c1;
+    --a-hero-bg: #3b4252;
+    --a-hero-ink: #eceff4;
+    --a-nav-bg: rgb(46, 52, 64);
+    --a-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
 }
 
 .android-shell::before {
@@ -527,8 +552,7 @@ html:has(.android-shell) {
     font-size: 13.5px;
     font-weight: 600;
     white-space: nowrap;
-    box-shadow: var(--a-shadow-sm);
-    transition: transform 0.12s, background 0.18s, color 0.18s;
+    transition: transform 0.12s, background 0.18s, color 0.18s, border-color 0.18s;
 }
 
 .a-chip:active {
@@ -546,7 +570,6 @@ html:has(.android-shell) {
     border-color: var(--a-ink);
     background: var(--a-ink);
     color: var(--a-bg);
-    box-shadow: 0 8px 18px rgba(0, 0, 0, 0.16);
 }
 
 .a-chip-count {
@@ -658,8 +681,8 @@ html:has(.android-shell) {
     flex: none;
     width: 26px;
     height: 26px;
-    margin-top: 1px;
-    border: 2px solid color-mix(in srgb, var(--a-ink) 22%, var(--a-line));
+    margin-top: 0;
+    border: 1.8px solid color-mix(in srgb, var(--a-ink) 20%, var(--a-line));
     border-radius: 50%;
     background: transparent;
     color: transparent;
@@ -694,6 +717,7 @@ html:has(.android-shell) {
     line-height: 1.42;
     letter-spacing: -0.01em;
     overflow-wrap: anywhere;
+    text-wrap: pretty;
 }
 
 .a-task-meta {
@@ -883,10 +907,10 @@ html:has(.android-shell) {
     align-items: center;
     height: 66px;
     padding: 0 6px;
-    border: 1px solid var(--a-line);
+    border: 1px solid color-mix(in srgb, var(--a-line) 88%, var(--a-ink));
     border-radius: 22px;
     background: var(--a-nav-bg);
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.18);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
 }
 
 .a-nav-item {
@@ -972,11 +996,14 @@ html:has(.android-shell) {
     max-height: 390px;
     overflow: auto;
     scrollbar-width: thin;
+    -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 18px), transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 calc(100% - 18px), transparent 100%);
 }
 
 .a-graph-canvas {
     position: relative;
     min-height: 300px;
+    padding-bottom: 18px;
     background-image: radial-gradient(
         color-mix(in srgb, var(--a-ink) 13%, transparent) 1px,
         transparent 1px
@@ -1400,6 +1427,12 @@ html:has(.android-shell) {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 10px;
+}
+
+.a-theme-grid .a-theme-card:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+    justify-self: center;
+    width: calc(50% - 5px);
 }
 
 .a-theme-card {

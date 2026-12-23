@@ -19,6 +19,7 @@
     "github-dark": "dark",
     "vscode-light": "light",
     "vscode-dark": "dark",
+    "nord-dark": "dark",
   };
 
   function applyTheme(value) {

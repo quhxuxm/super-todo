@@ -13,7 +13,7 @@ use crate::components::icons::Icon;
 use crate::components::project_menu::ProjectPicker;
 use crate::components::theme_modal::Theme;
 use crate::date;
-use crate::i18n::{current_lang, is_en, priority_label, tf, tr};
+use crate::i18n::{current_lang, is_en, priority_label, t, tf, tr};
 use crate::richtext;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,6 +118,7 @@ fn theme_palette(theme: Theme) -> (&'static str, &'static str, &'static str, &'s
         Theme::GithubDark => ("#0d1117", "#161b22", "#161b22", "#238636"),
         Theme::VscodeLight => ("#f3f3f3", "#1e1e1e", "#ffffff", "#007acc"),
         Theme::VscodeDark => ("#181818", "#0e0e0e", "#1f1f1f", "#0078d4"),
+        Theme::NordDark => ("#2e3440", "#272c36", "#3b4252", "#88c0d0"),
     }
 }
 
@@ -520,11 +521,7 @@ pub fn AndroidShell(
                             } else {
                                 AndroidEmpty {
                                     title: tr("这里还没有任务", "No tasks here yet").to_string(),
-                                    body: tr(
-                                        "点击右下角的加号，写下第一件想完成的事。",
-                                        "Tap the plus button to write down the first thing to get done.",
-                                    )
-                                    .to_string(),
+                                    body: t("android.empty.body").to_string(),
                                     action_label: tr("添加任务", "Add task").to_string(),
                                     action_icon: "plus",
                                     on_action: move |_| open_new(),

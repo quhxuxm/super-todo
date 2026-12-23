@@ -10,15 +10,17 @@ pub enum Theme {
     GithubDark,
     VscodeLight,
     VscodeDark,
+    NordDark,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 5] = [
+    pub const ALL: [Theme; 6] = [
         Theme::Paper,
         Theme::GithubLight,
         Theme::GithubDark,
         Theme::VscodeLight,
         Theme::VscodeDark,
+        Theme::NordDark,
     ];
 
     pub fn id(self) -> &'static str {
@@ -28,6 +30,7 @@ impl Theme {
             Theme::GithubDark => "github-dark",
             Theme::VscodeLight => "vscode-light",
             Theme::VscodeDark => "vscode-dark",
+            Theme::NordDark => "nord-dark",
         }
     }
 
@@ -38,6 +41,7 @@ impl Theme {
             Theme::GithubDark => tr("GitHub 深色", "GitHub Dark"),
             Theme::VscodeLight => tr("VS Code 浅色", "VS Code Light"),
             Theme::VscodeDark => tr("VS Code 深色", "VS Code Dark"),
+            Theme::NordDark => tr("Nord 深色", "Nord Dark"),
         }
     }
 
@@ -45,7 +49,7 @@ impl Theme {
         match self {
             Theme::Paper => tr("默认", "Default"),
             Theme::GithubLight | Theme::VscodeLight => tr("浅色", "Light"),
-            Theme::GithubDark | Theme::VscodeDark => tr("深色", "Dark"),
+            Theme::GithubDark | Theme::VscodeDark | Theme::NordDark => tr("深色", "Dark"),
         }
     }
 
@@ -71,6 +75,10 @@ impl Theme {
                 "经典编辑器深灰、蓝色强调与低对比边框",
                 "Classic dark editor grey, blue accents and subtle borders",
             ),
+            Theme::NordDark => tr(
+                "极地冷蓝底色、冰霜青强调与柔和对比",
+                "Polar night blue, frost cyan accents and soft contrast",
+            ),
         }
     }
 
@@ -80,6 +88,7 @@ impl Theme {
             "github-dark" => Theme::GithubDark,
             "vscode-light" => Theme::VscodeLight,
             "vscode-dark" => Theme::VscodeDark,
+            "nord-dark" => Theme::NordDark,
             _ => Theme::Paper,
         }
     }

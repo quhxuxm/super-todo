@@ -1753,7 +1753,7 @@ fn App() -> Element {
                                                                 set.insert(toggle_key.clone());
                                                             }
                                                         },
-                                                        span { class: "group-chevron", aria_hidden: "true", Icon { name: "chevron-down", size: 13 } }
+                                                        span { class: "group-chevron", aria_hidden: "true", Icon { name: "chevron-down", size: 14 } }
                                                         span { class: "group-label", "{group_label}" }
                                                         span { class: "group-count", "{group_todos.len()}" }
                                                         span { class: "group-rule", aria_hidden: "true" }

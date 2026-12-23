@@ -83,6 +83,7 @@ pub fn DateField(
             class: "{field_class}",
             role: "button",
             tabindex: "0",
+            title: if compact { hint.clone() } else { String::new() },
             aria_label: tf(format!("选择{label}"), format!("Pick {label}")),
             onclick: {
                 let source = open_source.clone();
