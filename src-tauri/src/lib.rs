@@ -600,6 +600,8 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
     let target = with_sync(&state, |sync| sync.sync_target())?;
     let transfer = async {
         let client = github::client()?;
+        let bytes = snapshot_for_sync(&state)?;
+        github::ensure_remote_ready(&client, &target, &bytes).await?;
         let mut remote = github::remote_sha(&client, &target).await?;
         // A concurrent writer can win between GET and PUT. Recompare with
         // that version before another attempt instead of reusing its new SHA.
@@ -623,7 +625,6 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
                 }
             }
 
-            let bytes = snapshot_for_sync(&state)?;
             match github::upload_snapshot(&client, &target, &bytes, remote.as_deref()).await {
                 Ok(outcome) => {
                     return Ok((outcome, bytes.len() as u64, None, SyncDirection::Uploaded))

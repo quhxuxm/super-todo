@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 use super_todo_core::{GithubSyncConfigView, GithubSyncSettingsInput};
 
 use crate::components::icons::Icon;
-use crate::i18n::{tf, tr};
+use crate::i18n::{t, tf, tr};
 use crate::{date, focus_selector_if_desktop};
 
 /// Configuration dialog for optional GitHub repository backups. The token field
@@ -261,10 +261,7 @@ pub fn SyncSettingsModal(
                         div { class: "field-note",
                             Icon { name: "shield", size: 13 }
                             span {
-                                {tr(
-                                    "令牌需要该仓库的 Contents 读写权限（classic token 勾选 repo）。令牌只保存在本机，不会写入 SQLite，也不会随备份上传。",
-                                    "The token needs Contents read/write access to the repo (tick repo on a classic token). It stays on this device and is never written to SQLite or uploaded."
-                                )}
+                                {t("github.ui.token_note")}
                             }
                         }
                     }
@@ -285,10 +282,7 @@ pub fn SyncSettingsModal(
                             },
                         }
                         div { class: "field-note",
-                            span { {tr(
-                                "支持私有仓库；可粘贴 https://github.com/owner/repo 地址。",
-                                "Private repositories work too; you can paste https://github.com/owner/repo."
-                            )} }
+                            span { {t("github.ui.repo_note")} }
                         }
                     }
 

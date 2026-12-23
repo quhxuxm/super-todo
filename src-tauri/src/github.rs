@@ -404,6 +404,267 @@ impl SyncTarget {
     }
 }
 
+// ------------------------------------------------------- remote bootstrap
+
+#[derive(Deserialize)]
+struct RepositoryInfo {
+    #[serde(default = "default_branch_name")]
+    default_branch: String,
+}
+
+fn default_branch_name() -> String {
+    DEFAULT_BRANCH.to_string()
+}
+
+#[derive(Deserialize)]
+struct GitRefResponse {
+    #[serde(default)]
+    object: Option<GitRefObject>,
+}
+
+#[derive(Deserialize)]
+struct GitRefObject {
+    #[serde(default)]
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct AuthenticatedUser {
+    #[serde(default)]
+    login: String,
+}
+
+#[derive(Serialize)]
+struct CreateRepoPayload<'a> {
+    name: &'a str,
+    private: bool,
+    description: &'a str,
+}
+
+#[derive(Serialize)]
+struct CreateRefPayload<'a> {
+    #[serde(rename = "ref")]
+    name: String,
+    sha: &'a str,
+}
+
+async fn github_request<B: Serialize>(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: String,
+    token: &str,
+    body: Option<&B>,
+) -> Result<(StatusCode, String), String> {
+    let mut request = client
+        .request(method, url)
+        .bearer_auth(token)
+        .header(ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let response = request.send().await.map_err(|error| network_error(&error))?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|error| t_args("github.response.read_failed", &[error.to_string()]))?;
+    Ok((status, body))
+}
+
+async fn repository_info(
+    client: &reqwest::Client,
+    target: &SyncTarget,
+) -> Result<Option<RepositoryInfo>, String> {
+    let (status, body) = github_request::<()>(
+        client,
+        reqwest::Method::GET,
+        format!("{API_BASE}/repos/{}", target.repository),
+        &target.token,
+        None,
+    )
+    .await?;
+    if status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(describe_github_error(status, &body));
+    }
+    serde_json::from_str(&body)
+        .map(Some)
+        .map_err(|error| t_args("github.response.parse_failed", &[error.to_string()]))
+}
+
+async fn branch_sha(
+    client: &reqwest::Client,
+    target: &SyncTarget,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    let (status, body) = github_request::<()>(
+        client,
+        reqwest::Method::GET,
+        format!(
+            "{API_BASE}/repos/{}/git/ref/heads/{branch}",
+            target.repository
+        ),
+        &target.token,
+        None,
+    )
+    .await?;
+    if status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(describe_github_error(status, &body));
+    }
+    let parsed: GitRefResponse = serde_json::from_str(&body)
+        .map_err(|error| t_args("github.response.parse_failed", &[error.to_string()]))?;
+    Ok(parsed
+        .object
+        .and_then(|object| (!object.sha.is_empty()).then_some(object.sha)))
+}
+
+async fn authenticated_login(client: &reqwest::Client, token: &str) -> Option<String> {
+    let (status, body) = github_request::<()>(
+        client,
+        reqwest::Method::GET,
+        format!("{API_BASE}/user"),
+        token,
+        None,
+    )
+    .await
+    .ok()?;
+    if !status.is_success() {
+        return None;
+    }
+    serde_json::from_str::<AuthenticatedUser>(&body)
+        .ok()
+        .map(|user| user.login)
+        .filter(|login| !login.is_empty())
+}
+
+fn repository_creation_urls(owner: &str, login: Option<&str>) -> Vec<String> {
+    match login {
+        Some(login) if login.eq_ignore_ascii_case(owner) => {
+            vec![format!("{API_BASE}/user/repos")]
+        }
+        Some(_) => vec![format!("{API_BASE}/orgs/{owner}/repos")],
+        None => vec![
+            format!("{API_BASE}/orgs/{owner}/repos"),
+            format!("{API_BASE}/user/repos"),
+        ],
+    }
+}
+
+async fn create_repository(
+    client: &reqwest::Client,
+    target: &SyncTarget,
+    owner: &str,
+    repo_name: &str,
+) -> Result<(), String> {
+    let payload = CreateRepoPayload {
+        name: repo_name,
+        private: true,
+        description: t("github.repo.description"),
+    };
+    let login = authenticated_login(client, &target.token).await;
+    // When /user cannot be read (some fine-grained tokens), try the org
+    // endpoint first: a 404 there has no side effects, unlike /user/repos.
+    let urls = repository_creation_urls(owner, login.as_deref());
+    let mut last_response = None;
+    for url in urls {
+        let (status, body) = github_request(
+            client,
+            reqwest::Method::POST,
+            url,
+            &target.token,
+            Some(&payload),
+        )
+        .await?;
+        if status.is_success() {
+            return Ok(());
+        }
+        if status == StatusCode::NOT_FOUND && last_response.is_none() {
+            last_response = Some((status, body));
+            continue;
+        }
+        return Err(describe_github_error(status, &body));
+    }
+    let (status, body) = last_response
+        .ok_or_else(|| t("github.repo.create_failed").to_string())?;
+    Err(describe_github_error(status, &body))
+}
+
+async fn create_branch(
+    client: &reqwest::Client,
+    target: &SyncTarget,
+    branch: &str,
+    sha: &str,
+) -> Result<(), String> {
+    let payload = CreateRefPayload {
+        name: format!("refs/heads/{branch}"),
+        sha,
+    };
+    let (status, body) = github_request(
+        client,
+        reqwest::Method::POST,
+        format!("{API_BASE}/repos/{}/git/refs", target.repository),
+        &target.token,
+        Some(&payload),
+    )
+    .await?;
+    if status.is_success() {
+        return Ok(());
+    }
+    // Another device may have created the branch concurrently.
+    if status == StatusCode::UNPROCESSABLE_ENTITY
+        && branch_sha(client, target, branch).await?.is_some()
+    {
+        return Ok(());
+    }
+    Err(describe_github_error(status, &body))
+}
+
+/// Creates the configured private repository and branch when missing, so a
+/// valid token is all that is required for the first sync.
+pub async fn ensure_remote_ready(
+    client: &reqwest::Client,
+    target: &SyncTarget,
+    database: &[u8],
+) -> Result<(), String> {
+    let Some((owner, repo_name)) = target.repository.split_once('/') else {
+        return Err(t("github.repo.invalid").to_string());
+    };
+    let info = match repository_info(client, target).await? {
+        Some(info) => info,
+        None => {
+            create_repository(client, target, owner, repo_name).await?;
+            repository_info(client, target)
+                .await?
+                .ok_or_else(|| t("github.repo.create_failed").to_string())?
+        }
+    };
+    let mut base_sha = branch_sha(client, target, &info.default_branch).await?;
+    if base_sha.is_none() {
+        // GitHub cannot create a branch in a repository with no commits. Seed
+        // the default branch with the first backup, then branch from it.
+        upload_to_branch(client, target, &info.default_branch, database, None).await?;
+        base_sha = branch_sha(client, target, &info.default_branch).await?;
+        if base_sha.is_none() {
+            return Err(t("github.branch.create_failed").to_string());
+        }
+        if target.branch == info.default_branch {
+            return Ok(());
+        }
+    }
+    if branch_sha(client, target, &target.branch).await?.is_none() {
+        if let Some(sha) = base_sha.as_deref() {
+            create_branch(client, target, &target.branch, sha).await?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn remote_sha(
     client: &reqwest::Client,
     target: &SyncTarget,
@@ -490,8 +751,18 @@ pub async fn upload_snapshot(
     database: &[u8],
     sha: Option<&str>,
 ) -> Result<SyncOutcome, String> {
+    upload_to_branch(client, target, &target.branch, database, sha).await
+}
+
+async fn upload_to_branch(
+    client: &reqwest::Client,
+    target: &SyncTarget,
+    branch: &str,
+    database: &[u8],
+    sha: Option<&str>,
+) -> Result<SyncOutcome, String> {
     let encoded = encode_backup(database);
-    let payload = repository_payload(&encoded, &target.branch, sha);
+    let payload = repository_payload(&encoded, branch, sha);
     let response = client
         .put(target.contents_url())
         .bearer_auth(&target.token)
@@ -788,6 +1059,44 @@ mod tests {
             serde_json::to_value(repository_payload(&encoded, "release", Some("abc123"))).unwrap();
         assert_eq!(update["sha"], "abc123");
         assert_eq!(update["branch"], "release");
+    }
+
+    #[test]
+    fn repository_creation_targets_the_requested_owner() {
+        assert_eq!(
+            repository_creation_urls("acme", Some("acme")),
+            vec![format!("{API_BASE}/user/repos")]
+        );
+        assert_eq!(
+            repository_creation_urls("acme", Some("ACME")),
+            vec![format!("{API_BASE}/user/repos")]
+        );
+        assert_eq!(
+            repository_creation_urls("team", Some("acme")),
+            vec![format!("{API_BASE}/orgs/team/repos")]
+        );
+        assert_eq!(
+            repository_creation_urls("acme", None),
+            vec![
+                format!("{API_BASE}/orgs/acme/repos"),
+                format!("{API_BASE}/user/repos")
+            ]
+        );
+    }
+
+    #[test]
+    fn repository_and_ref_responses_are_parsed() {
+        let info: RepositoryInfo =
+            serde_json::from_str(r#"{"default_branch":"trunk","private":true}"#).unwrap();
+        assert_eq!(info.default_branch, "trunk");
+        let empty: RepositoryInfo = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.default_branch, DEFAULT_BRANCH);
+
+        let parsed: GitRefResponse =
+            serde_json::from_str(r#"{"ref":"refs/heads/main","object":{"sha":"abc123"}}"#).unwrap();
+        assert_eq!(parsed.object.unwrap().sha, "abc123");
+        let missing: GitRefResponse = serde_json::from_str("{}").unwrap();
+        assert!(missing.object.is_none());
     }
 
     #[test]
