@@ -28,7 +28,7 @@ Options:
   -Help               Show this help
 
 Environment overrides:
-  ANDROID_HOME / ANDROID_SDK_ROOT, NDK_HOME / ANDROID_NDK_HOME, JAVA_HOME
+  ANDROID_HOME / ANDROID_SDK_ROOT, NDK_HOME / ANDROID_NDK_HOME, JAVA_HOME, DX_HOME
   ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
 "@ | Write-Host
 }
@@ -64,9 +64,14 @@ function Invoke-External {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
         [string[]]$Arguments = @(),
-        [switch]$Capture
+        [switch]$Capture,
+        [switch]$HideArguments
     )
-    Write-Host ("+ " + $FilePath + $(if ($Arguments.Count -gt 0) { " " + ($Arguments -join " ") } else { "" }))
+    $command = "+ " + $FilePath
+    if (-not $HideArguments -and $Arguments.Count -gt 0) {
+        $command += " " + ($Arguments -join " ")
+    }
+    Write-Host $command
     if ($Capture) {
         $previousErrorAction = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
@@ -393,7 +398,7 @@ function Ensure-Keystore {
             "-keypass", $password,
             "-dname", "CN=Super Todo, OU=Super Todo, O=Super Todo, L=Local, ST=Local, C=US",
             "-noprompt"
-        )
+        ) -HideArguments
     }
 
     $rootFull = [System.IO.Path]::GetFullPath($Root)
@@ -487,6 +492,12 @@ function Patch-GradleSigning {
 }
 
 function Build-Apk {
+    # Keep Dioxus helper executables in the workspace on Windows.
+    if (-not $env:DX_HOME) {
+        $env:DX_HOME = Join-Path $Root "frontend\target\dx-tools"
+    }
+    Write-Host ("Dioxus tool cache: " + $env:DX_HOME)
+
     $buildArguments = @("tauri", "android", "build", "--apk")
     if ($Aab) { $buildArguments += "--aab" }
     if ($SplitPerAbi) { $buildArguments += "--split-per-abi" }
