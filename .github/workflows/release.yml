@@ -339,6 +339,10 @@ jobs:
     if: needs.version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           name: macos-aarch64
@@ -358,6 +362,65 @@ jobs:
         with:
           name: android
           path: dist/android
+
+      - name: Generate release notes
+        id: notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          # Reuse hand-written notes when republishing an existing release.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            existing=$(gh release view "$TAG" --json body -q '.body // ""')
+            if [ -n "$(printf '%s' "$existing" | tr -d '[:space:]')" ]; then
+              printf '%s\n' "$existing" > release-notes.md
+              echo "Using existing release notes for $TAG"
+              exit 0
+            fi
+          fi
+
+          end="$TAG"
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            end="HEAD"
+          fi
+          prev=$(git tag --merged "$end" --sort=-v:refname | awk -v t="$TAG" '$0 != t { print; exit }')
+          if [ -n "$prev" ]; then
+            range="${prev}..${end}"
+            footer="完整变更：https://github.com/$GITHUB_REPOSITORY/compare/$prev...$TAG"
+          else
+            range="$end"
+            footer="https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+          fi
+
+          python3 - "$range" "$footer" <<'PY' > release-notes.md
+          import subprocess, sys
+          range_spec, footer = sys.argv[1], sys.argv[2]
+          lines = subprocess.check_output(
+              ["git", "log", "--no-merges", "--format=%h %s", range_spec], text=True
+          ).splitlines()
+          items = []
+          for line in lines:
+              _, _, subject = line.partition(" ")
+              if subject.startswith("chore: release v"):
+                  continue
+              items.append(f"- {subject}")
+          if items:
+              print("\n".join(items[:40]))
+              if len(items) > 40:
+                  print(f"- …及其他 {len(items) - 40} 项变更")
+          else:
+              print("- 常规维护与问题修复")
+          print()
+          print(footer)
+          PY
+          echo "Generated release notes for $TAG:"
+          cat release-notes.md
+          {
+            echo "RELEASE_NOTES<<EOF_RELEASE_NOTES"
+            cat release-notes.md
+            echo "EOF_RELEASE_NOTES"
+          } >> "$GITHUB_ENV"
 
       - name: Build latest.json and assemble release assets
         env:
@@ -447,5 +510,5 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
           else
-            gh release create "$TAG" release-assets/* --title "Super Todo $TAG" --generate-notes
+            gh release create "$TAG" release-assets/* --title "Super Todo $TAG" --notes-file release-notes.md
           fi

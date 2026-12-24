@@ -83,7 +83,21 @@ pub fn UpdateModal(
                             p { class: "update-date", "{date}" }
                         }
                         if let Some(body) = release.body.as_ref().filter(|body| !body.trim().is_empty()) {
-                            pre { class: "update-notes", "{body}" }
+                            div { class: "update-release-notes",
+                                div { class: "update-release-notes-title", {t("update.release_notes")} }
+                                div { class: "update-notes",
+                                    for (is_item, text) in parse_release_notes(body) {
+                                        if is_item {
+                                            div { class: "update-notes-item",
+                                                span { class: "update-notes-bullet", "•" }
+                                                span { "{text}" }
+                                            }
+                                        } else {
+                                            div { class: "update-notes-line", "{text}" }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if busy {
                             div { class: "update-progress",
@@ -152,6 +166,25 @@ pub fn UpdateModal(
             }
         }
     }
+}
+
+fn parse_release_notes(body: &str) -> Vec<(bool, String)> {
+    body.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let bullet = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "));
+            let text = match bullet {
+                Some(item) => item.trim().to_string(),
+                None => trimmed.trim_start_matches('#').trim().to_string(),
+            };
+            Some((bullet.is_some(), text))
+        })
+        .collect()
 }
 
 fn human_bytes(bytes: usize) -> String {

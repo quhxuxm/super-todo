@@ -10423,16 +10423,47 @@ html.graph-zen .graph-board:focus {
     font-size: 12px;
 }
 
+.update-release-notes {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: #faf8f2;
+}
+
+.update-release-notes-title {
+    color: var(--ink);
+    font-size: 12.5px;
+    font-weight: 650;
+}
+
 .update-notes {
-    margin: 0;
-    max-height: 160px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 220px;
     overflow: auto;
     color: var(--ink-soft);
     font-family: inherit;
     font-size: 12.5px;
     line-height: 1.6;
-    white-space: pre-wrap;
     word-break: break-word;
+}
+
+.update-notes-item {
+    display: flex;
+    gap: 7px;
+}
+
+.update-notes-bullet {
+    color: var(--coral-deep);
+    flex-shrink: 0;
+}
+
+.update-notes-line {
+    margin: 0;
 }
 
 .update-error {
