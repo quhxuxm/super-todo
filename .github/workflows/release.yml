@@ -223,6 +223,16 @@ jobs:
           if [ -d "$BASE/rpm" ]; then
             find "$BASE/rpm" -maxdepth 1 -type f \( -name "*.rpm" -o -name "*.rpm.sig" \) -exec cp {} "$DEST/" \;
           fi
+          # gh release upload replaces spaces with dots in asset names. Normalize
+          # here so the uploaded artifacts match the URLs written into latest.json.
+          for file in "$DEST"/*; do
+            [ -f "$file" ] || continue
+            base=$(basename "$file")
+            safe=${base// /\.}
+            if [ "$safe" != "$base" ]; then
+              mv "$file" "$DEST/$safe"
+            fi
+          done
           find "$DEST" -maxdepth 1 -type f -print
 
       - uses: actions/upload-artifact@v4
@@ -305,6 +315,16 @@ jobs:
           APK="src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk"
           [ -f "$APK" ] || { echo "::error::Release APK not found at $APK"; exit 1; }
           cp "$APK" "$DEST/Super.Todo_${VERSION}_android-universal.apk"
+          # gh release upload replaces spaces with dots in asset names. Normalize
+          # here so the uploaded artifacts match the URLs written into latest.json.
+          for file in "$DEST"/*; do
+            [ -f "$file" ] || continue
+            base=$(basename "$file")
+            safe=${base// /\.}
+            if [ "$safe" != "$base" ]; then
+              mv "$file" "$DEST/$safe"
+            fi
+          done
           find "$DEST" -maxdepth 1 -type f -print
 
       - uses: actions/upload-artifact@v4
@@ -351,7 +371,7 @@ jobs:
           root.mkdir(exist_ok=True)
           for path in pathlib.Path("dist").rglob("*"):
               if path.is_file():
-                  shutil.copy2(path, root / path.name)
+                  shutil.copy2(path, root / path.name.replace(" ", "."))
 
           def first(pattern, contains=None):
               matches = [
