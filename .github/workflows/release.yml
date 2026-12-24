@@ -64,10 +64,46 @@ jobs:
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version 2.13.0 --locked
 
+      - name: Prepare macOS signing and notarization
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ]; then
+            echo "::warning::APPLE_CERTIFICATE is not configured; the macOS bundle will only be ad-hoc signed and Gatekeeper will block it when downloaded. See README.md for setup."
+            echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+          else
+            if [ -z "$APPLE_CERTIFICATE_PASSWORD" ]; then
+              echo "::error::APPLE_CERTIFICATE is set but APPLE_CERTIFICATE_PASSWORD is missing."
+              exit 1
+            fi
+            if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+              echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
+            fi
+          fi
+
+          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_API_KEY" ] && [ -n "$APPLE_API_ISSUER" ] && [ -n "$APPLE_API_KEY_P8" ]; then
+            KEY_FILE="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
+            printf '%s\n' "$APPLE_API_KEY_P8" > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+            echo "APPLE_API_KEY=$APPLE_API_KEY" >> "$GITHUB_ENV"
+            echo "APPLE_API_ISSUER=$APPLE_API_ISSUER" >> "$GITHUB_ENV"
+            echo "APPLE_API_KEY_PATH=$KEY_FILE" >> "$GITHUB_ENV"
+          elif [ -n "$APPLE_CERTIFICATE" ]; then
+            echo "::warning::App Store Connect API secrets are incomplete; macOS notarization will be skipped."
+          fi
+
       - name: Build signed desktop bundles
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
         run: cargo tauri build --target ${{ matrix.target }}
 
       - name: Collect updater artifacts

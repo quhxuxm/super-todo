@@ -363,7 +363,30 @@ git tag v0.2.0 && git push && git push origin v0.2.0
 }
 ```
 
-macOS 上 updater 使用的是 `.app.tar.gz`（在 `bundle/macos/` 下），不是 `.dmg`；DMG 仍保留给用户手动下载。正式发版建议配置 `APPLE_SIGNING_IDENTITY`，否则自更新后的应用可能被 Gatekeeper 拦截。Linux 的 AppImage 支持就地自更新，deb / rpm 安装会调用系统包管理器并可能请求管理员权限；Windows 默认使用 NSIS 安装包升级。
+macOS 上 updater 使用的是 `.app.tar.gz`（在 `bundle/macos/` 下），不是 `.dmg`；DMG 仍保留给用户手动下载。Linux 的 AppImage 支持就地自更新，deb / rpm 安装会调用系统包管理器并可能请求管理员权限；Windows 默认使用 NSIS 安装包升级。
+
+**macOS 代码签名与公证**
+
+从浏览器下载 GitHub Release 的 DMG 会带上 `com.apple.quarantine` 属性。若应用没有 Apple Developer ID 签名和公证，Gatekeeper 会报「"Super Todo.app" 已损坏，无法打开。你应该将它移到废纸篓。」——文件本身并未损坏，而是签名校验失败。
+
+正式发版需在 GitHub 仓库 Settings → Secrets and variables → Actions 中配置以下 secrets，`.github/workflows/release.yml` 会自动完成签名与公证：
+
+| Secret | 说明 |
+| --- | --- |
+| `APPLE_CERTIFICATE` | `Developer ID Application` 证书导出的 `.p12` 文件 base64 内容（`openssl base64 -A -in cert.p12`） |
+| `APPLE_CERTIFICATE_PASSWORD` | 导出 `.p12` 时设置的密码 |
+| `APPLE_SIGNING_IDENTITY` | 可选，证书身份名（`security find-identity -v -p codesigning`），留空则由 Tauri 从证书自动识别 |
+| `APPLE_API_KEY` | App Store Connect API 密钥的 Key ID |
+| `APPLE_API_ISSUER` | App Store Connect 的 Issuer ID |
+| `APPLE_API_KEY_P8` | 上述密钥对应的 `.p8` 私钥文件内容 |
+
+没有上述证书时，workflow 只能做 ad-hoc 签名（相当于 `APPLE_SIGNING_IDENTITY=-`），下载后仍会被 Gatekeeper 拦截。此时用户可手动放行：
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/Super Todo.app"
+```
+
+也可以在「系统设置 → 隐私与安全性」中点击「仍要打开」。
 
 **本地联调**
 
