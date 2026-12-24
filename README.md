@@ -320,24 +320,19 @@ cargo tauri signer generate -w "$HOME/.tauri/super-todo.key" --ci
 
 把 `.key.pub` 的内容填入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。私钥不要提交到仓库；丢失后无法再为更新包签名。本地脚本优先读取环境变量 `TAURI_SIGNING_PRIVATE_KEY`（私钥完整内容），未设置时再读取上述默认文件；若私钥设置了密码，可通过 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 传入；macOS 正式签名可通过 `APPLE_SIGNING_IDENTITY` 指定证书身份。在 GitHub 仓库的 Settings → Secrets and variables → Actions 中添加 `TAURI_SIGNING_PRIVATE_KEY`（私钥文件完整内容），如设置了密码再添加 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
 
-**三平台发版（推荐）**
+**全自动发版（推荐）**
+
+只改版本号即可，其余全部由 GitHub Actions 完成：
 
 ```bash
-# macOS / Linux / Windows Git Bash
-./scripts/release.sh 0.2.0 "本次更新说明"   # 同步三处版本号并本地校验签名构建
-# Windows（PowerShell / CMD，无需 python3）
-scripts\release.cmd 0.2.0 "本次更新说明"
-
-git add src-tauri/tauri.conf.json src-tauri/Cargo.toml frontend/Cargo.toml
-git commit -m 'chore: release v0.2.0'
-git tag v0.2.0 && git push && git push origin v0.2.0
+./scripts/release.sh 0.2.0 "本次更新说明"
 ```
+
+该命令同步三处版本号、提交并推送到 `main`。`.github/workflows/release.yml` 检测到 `src-tauri/tauri.conf.json` 的版本尚无对应 Release 时，会自动创建 `v<version>` 标签，分别在 macOS（`aarch64-apple-darwin`）、Windows（`x86_64-pc-windows-msvc`）和 Linux（`x86_64-unknown-linux-gnu`）构建、签名、公证，合并三平台的签名与下载地址生成唯一的 `latest.json`，并创建 GitHub Release。普通提交不涉及版本变更时不会触发构建；也可在 Actions 页面手动运行 `Release` 工作流重发当前版本。
 
 注意：在第一次发布 GitHub Release（并上传 `latest.json`）之前，更新检查会提示无法获取更新信息，这是正常的；发布首个 Release 后即可正常检查更新。
 
-推送 `v*` 标签会触发 `.github/workflows/release.yml`：分别在 macOS（`aarch64-apple-darwin`）、Windows（`x86_64-pc-windows-msvc`）和 Linux（`x86_64-unknown-linux-gnu`）构建签名产物，随后合并三个平台的签名与下载地址生成唯一的 `latest.json` 并创建 GitHub Release。发布完成后各端启动时都会读取同一份 manifest 并选中自己的平台键。
-
-单平台本地构建直接运行上述脚本即可（Windows 用 `scripts\release.cmd`，macOS / Linux 用 `./scripts/release.sh`，Windows Git Bash 下也可运行 `./scripts/release.sh`）：脚本只打包当前系统，生成或合并到 `src-tauri/latest.json`，仅替换本次构建所属平台的条目并保留已有其他平台的条目，同时打印打 tag 与 `gh release create` 的提示；把 `latest.json` 以及其中引用的每个产物和对应 `.sig` 文件一并上传即可。要让三个平台同时具备自动更新，请使用上面的 `git tag` + Actions 流程或手动合并各平台条目。
+单平台本地构建可直接运行 `cargo tauri build`（Windows 也可用 `scripts\release.cmd` 做本地打包校验）；完整三平台自动更新请使用上面的 `./scripts/release.sh`。
 
 `latest.json` 结构（示例包含三个平台）：
 
@@ -365,39 +360,40 @@ git tag v0.2.0 && git push && git push origin v0.2.0
 
 macOS 上 updater 使用的是 `.app.tar.gz`（在 `bundle/macos/` 下），不是 `.dmg`；DMG 仍保留给用户手动下载。Linux 的 AppImage 支持就地自更新，deb / rpm 安装会调用系统包管理器并可能请求管理员权限；Windows 默认使用 NSIS 安装包升级。
 
-**macOS 代码签名与公证**
+**macOS 安装与代码签名**
 
 从浏览器下载 GitHub Release 的 DMG 会带上 `com.apple.quarantine` 属性。若应用没有 Apple Developer ID 签名和公证，Gatekeeper 会报「"Super Todo.app" 已损坏，无法打开。你应该将它移到废纸篓。」——文件本身并未损坏，而是签名校验失败。
 
-正式发版需在 GitHub 仓库 Settings → Secrets and variables → Actions 中配置以下 secrets，`.github/workflows/release.yml` 会自动完成签名与公证：
+**无需开发者账号（当前默认）**：workflow 会做完整的 ad-hoc 签名（`APPLE_SIGNING_IDENTITY=-`，`codesign --verify --deep --strict` 通过），跳过公证。用一条命令安装即可绕开浏览器加的隔离属性：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/quhxuxm/super-todo/main/scripts/install-macos.sh | bash
+```
+
+脚本用 `curl` 下载最新 DMG（不会带 `com.apple.quarantine`）、挂载并替换 `/Applications/Super Todo.app`，随后自动打开。之后应用内更新由 Tauri updater 通过 HTTP 客户端下载 `.app.tar.gz`，同样不带隔离属性，因此自动更新可正常使用。若已手动下载 DMG，也可执行 `xattr -dr com.apple.quarantine "/Applications/Super Todo.app"` 放行一次。
+
+**可选：升级为 Apple Developer ID 签名与公证**（可以让浏览器直接下载 DMG 安装，需要付费 Apple Developer 账号）：在 App Store Connect → 用户和访问 → 集成 中创建一枚 **Team Key**（Admin 或 App Manager 角色），下载 `.p8`，然后只需运行：
+
+```bash
+APPLE_API_KEY=<Key ID> \
+APPLE_API_ISSUER=<Issuer ID> \
+APPLE_API_KEY_P8_FILE="$HOME/Downloads/AuthKey_<Key ID>.p8" \
+  ./scripts/setup-signing.sh
+```
+
+脚本会自动通过 App Store Connect API 创建 `Developer ID Application` 证书、导出 `.p12` 并上传全部 secrets（也支持 `--cert` 复用已有 `.p12`）：
 
 | Secret | 说明 |
 | --- | --- |
-| `APPLE_CERTIFICATE` | `Developer ID Application` 证书导出的 `.p12` 文件 base64 内容（`openssl base64 -A -in cert.p12`） |
-| `APPLE_CERTIFICATE_PASSWORD` | 导出 `.p12` 时设置的密码 |
-| `APPLE_SIGNING_IDENTITY` | 可选，证书身份名（`security find-identity -v -p codesigning`），留空则由 Tauri 从证书自动识别 |
+| `APPLE_CERTIFICATE` | `Developer ID Application` 证书 `.p12` 的单行 base64 |
+| `APPLE_CERTIFICATE_PASSWORD` | `.p12` 密码（自动生成） |
+| `APPLE_SIGNING_IDENTITY` | 从证书自动提取的签名身份 |
 | `APPLE_API_KEY` | App Store Connect API 密钥的 Key ID |
 | `APPLE_API_ISSUER` | App Store Connect 的 Issuer ID |
-| `APPLE_API_KEY_P8` | 上述密钥对应的 `.p8` 私钥文件内容 |
+| `APPLE_API_KEY_P8` | `.p8` 私钥内容 |
+| `TAURI_SIGNING_PRIVATE_KEY` | 更新包签名私钥（缺失时自动生成并同步 `pubkey`） |
 
-导出 `APPLE_CERTIFICATE` 时，须在「钥匙串访问 → 我的证书」中选中证书及其私钥一起导出为 `.p12`（只下载 `.cer` 不含私钥，无法用于签名），再转成单行 base64：
-
-```bash
-openssl base64 -A -in certificate.p12 -out certificate-base64.txt
-# 上传前自检：解码后应与原 .p12 完全一致，且密码正确
-base64 -D -i certificate-base64.txt -o check.p12 && cmp certificate.p12 check.p12
-openssl pkcs12 -in check.p12 -passin pass:'导出密码' -noout -info
-```
-
-常见失败原因：把 `.p12` 做了两次 base64、secret 里带了引号或 `APPLE_CERTIFICATE=` 前缀、密码与导出时不一致、或导出了不含私钥的 `.cer`。workflow 会在编译前校验该 secret 并直接报出具体原因。
-
-没有上述证书时，workflow 只能做 ad-hoc 签名（相当于 `APPLE_SIGNING_IDENTITY=-`），下载后仍会被 Gatekeeper 拦截。此时用户可手动放行：
-
-```bash
-xattr -dr com.apple.quarantine "/Applications/Super Todo.app"
-```
-
-也可以在「系统设置 → 隐私与安全性」中点击「仍要打开」。
+配置后 workflow 自动改用 Developer ID 签名并公证；若 secrets 不完整会在编译前校验报错。
 
 **本地联调**
 

@@ -29,6 +29,12 @@ frontend/dist
 # Generated Tauri schemas (the Android project lives in src-tauri/gen/android)
 src-tauri/gen/schemas/
 
+# Local signing secrets (never commit)
+*.p12
+*.pfx
+*.p8
+certificate-base64.txt
+
 # macOS
 .DS_Store
 

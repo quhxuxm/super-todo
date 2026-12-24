@@ -1,19 +1,97 @@
 name: Release
 
-# Push a tag like v0.2.0 to build signed updater artifacts for macOS, Windows
-# and Linux, merge every platform's signature into one latest.json and publish
-# the GitHub Release consumed by the in-app updater.
+# Fully automatic release:
+#   - Any push to main whose src-tauri/tauri.conf.json version has no GitHub
+#     Release yet creates the v<version> tag, builds all platforms, signs and
+#     notarizes macOS, and publishes the Release + latest.json for the updater.
+#   - Pushes without a version change do nothing.
+#   - Manual dispatch can republish the current (or a given) version.
 on:
   push:
-    tags:
-      - "v*"
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish (blank = version in tauri.conf.json); republishes existing release"
+        required: false
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  version:
+    name: Detect version change
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.detect.outputs.version }}
+      tag: ${{ steps.detect.outputs.tag }}
+      should_release: ${{ steps.detect.outputs.should_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect version change and create tag
+        id: detect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISPATCH_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAURI_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$TAURI_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is missing. Run ./scripts/setup-signing.sh once locally to configure all signing secrets automatically."
+            exit 1
+          fi
+
+          VERSION="$DISPATCH_VERSION"
+          if [ -z "$VERSION" ]; then
+            VERSION=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid version '$VERSION' (expected major.minor.patch)."
+            exit 1
+          fi
+          TAG="v$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "Manual dispatch: publishing $TAG (existing assets will be overwritten)."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; skipping build."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            echo "Version changed: $TAG is not released yet, starting build."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            TAG_COMMIT=$(git rev-list -n 1 "$TAG")
+            HEAD_COMMIT=$(git rev-parse HEAD)
+            if [ "$TAG_COMMIT" != "$HEAD_COMMIT" ]; then
+              echo "::error::Tag $TAG exists on $TAG_COMMIT but HEAD is $HEAD_COMMIT. Bump the version or remove the stale tag."
+              exit 1
+            fi
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "Super Todo $TAG"
+            git push origin "refs/tags/$TAG"
+          fi
+
   build:
     name: Build ${{ matrix.target }}
+    needs: version
+    if: needs.version.outputs.should_release == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -74,38 +152,34 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
         run: |
-          if [ -z "$APPLE_CERTIFICATE" ]; then
-            echo "::warning::APPLE_CERTIFICATE is not configured; the macOS bundle will only be ad-hoc signed and Gatekeeper will block it when downloaded. See README.md for setup."
+          if [ -z "$APPLE_CERTIFICATE" ] && [ -z "$APPLE_API_KEY" ]; then
+            echo "::warning::No Apple Developer secrets configured. Using full ad-hoc signing (APPLE_SIGNING_IDENTITY=-) and skipping notarization. Browser-downloaded DMGs will be blocked by Gatekeeper; install via scripts/install-macos.sh (curl-based, no quarantine) or add Apple secrets with ./scripts/setup-signing.sh."
             echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
-          else
-            if [ -z "$APPLE_CERTIFICATE_PASSWORD" ]; then
-              echo "::error::APPLE_CERTIFICATE is set but APPLE_CERTIFICATE_PASSWORD is missing."
-              exit 1
-            fi
-            CERT_FILE="$RUNNER_TEMP/apple-signing-cert.p12"
-            if ! printf '%s' "$APPLE_CERTIFICATE" | tr -d '[:space:]' | base64 --decode > "$CERT_FILE"; then
-              echo "::error::APPLE_CERTIFICATE is not valid base64. Set it to the single-line base64 of a .p12 file (openssl base64 -A -in certificate.p12), without quotes or extra text."
-              exit 1
-            fi
-            if ! openssl pkcs12 -in "$CERT_FILE" -passin "env:APPLE_CERTIFICATE_PASSWORD" -noout -info >/dev/null 2>&1; then
-              echo "::error::APPLE_CERTIFICATE could not be imported as PKCS#12 with APPLE_CERTIFICATE_PASSWORD. Check: (1) exported a .p12 with its private key from Keychain, not a .cer; (2) base64-encoded only once; (3) password matches the .p12 export password."
-              exit 1
-            fi
-            if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
-              echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
-            fi
+            exit 0
           fi
-
-          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_API_KEY" ] && [ -n "$APPLE_API_ISSUER" ] && [ -n "$APPLE_API_KEY_P8" ]; then
-            KEY_FILE="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
-            printf '%s\n' "$APPLE_API_KEY_P8" > "$KEY_FILE"
-            chmod 600 "$KEY_FILE"
-            echo "APPLE_API_KEY=$APPLE_API_KEY" >> "$GITHUB_ENV"
-            echo "APPLE_API_ISSUER=$APPLE_API_ISSUER" >> "$GITHUB_ENV"
-            echo "APPLE_API_KEY_PATH=$KEY_FILE" >> "$GITHUB_ENV"
-          elif [ -n "$APPLE_CERTIFICATE" ]; then
-            echo "::warning::App Store Connect API secrets are incomplete; macOS notarization will be skipped."
+          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_CERTIFICATE_PASSWORD" ] || \
+             [ -z "$APPLE_API_KEY" ] || [ -z "$APPLE_API_ISSUER" ] || [ -z "$APPLE_API_KEY_P8" ]; then
+            echo "::error::Apple signing secrets are incomplete. Re-run ./scripts/setup-signing.sh, or remove all Apple secrets to fall back to ad-hoc signing."
+            exit 1
           fi
+          CERT_FILE="$RUNNER_TEMP/apple-signing-cert.p12"
+          if ! printf '%s' "$APPLE_CERTIFICATE" | tr -d '[:space:]' | base64 --decode > "$CERT_FILE"; then
+            echo "::error::APPLE_CERTIFICATE is not valid base64. Re-run ./scripts/setup-signing.sh to regenerate the secrets."
+            exit 1
+          fi
+          if ! openssl pkcs12 -in "$CERT_FILE" -passin "env:APPLE_CERTIFICATE_PASSWORD" -noout -info >/dev/null 2>&1; then
+            echo "::error::APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD failed PKCS#12 validation. Re-run ./scripts/setup-signing.sh to regenerate the secrets."
+            exit 1
+          fi
+          if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
+          fi
+          KEY_FILE="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          echo "APPLE_API_KEY=$APPLE_API_KEY" >> "$GITHUB_ENV"
+          echo "APPLE_API_ISSUER=$APPLE_API_ISSUER" >> "$GITHUB_ENV"
+          echo "APPLE_API_KEY_PATH=$KEY_FILE" >> "$GITHUB_ENV"
 
       - name: Build signed desktop bundles
         env:
@@ -152,7 +226,8 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [version, build]
+    if: needs.version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -172,7 +247,7 @@ jobs:
 
       - name: Build latest.json and assemble release assets
         env:
-          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_NAME: ${{ needs.version.outputs.tag }}
         run: |
           python3 - <<'PY'
           import datetime, json, os, pathlib, shutil, urllib.parse
@@ -252,7 +327,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
