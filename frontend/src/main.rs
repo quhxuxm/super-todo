@@ -21,7 +21,7 @@ use components::ai_action_modal::{latest_ai_run, latest_run_for_task};
 use components::android::AndroidShell;
 use components::composer::Composer;
 use components::graph::{
-    store_graph_node_at, DependencyChange, GraphHistoryChange, GraphView,
+    current_graph_state_json, store_graph_node_at, DependencyChange, GraphHistoryChange, GraphView,
 };
 use components::icons::Icon;
 use components::language_modal::LanguageModal;
@@ -1873,6 +1873,15 @@ fn App() -> Element {
                                 if project_id == graph_project_value {
                                     store_graph_node_at(project_id, new_id, x, y);
                                     graph_history_version.set(graph_history_version() + 1);
+                                    // Keep the snapshot returned by create_todo in
+                                    // sync with the position we just stored. That
+                                    // snapshot was read before this write, so its
+                                    // graph state may still hold a different
+                                    // viewport/positions; letting it hydrate later
+                                    // would drop the new node's click coordinate.
+                                    if let Some(data) = snapshot.write().as_mut() {
+                                        data.graph_state = current_graph_state_json();
+                                    }
                                 }
                             }
                         },

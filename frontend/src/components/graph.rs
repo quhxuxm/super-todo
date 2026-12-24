@@ -672,6 +672,12 @@ fn persist_graph_state() {
     });
 }
 
+/// Browser-side graph state as JSON. Used to keep the in-memory snapshot in
+/// sync after a local canvas write that happens after that snapshot was read.
+pub fn current_graph_state_json() -> String {
+    graph_state_json()
+}
+
 /// Hydrates the graph state from a freshly loaded snapshot. Called at startup
 /// and after a backup restore so positions/sizes/viewport survive a restart or
 /// a move to another machine. Returns whether the browser cache changed.
