@@ -4,12 +4,10 @@
 #   ./scripts/release.sh 0.2.0 "Fixes and improvements"
 #
 # Bumps the version in tauri.conf.json / src-tauri/Cargo.toml /
-# frontend/Cargo.toml, commits and pushes to main. That is all:
+# frontend/Cargo.toml, commits and pushes to main. Nothing is built locally.
 # .github/workflows/release.yml detects the new version, creates the tag,
-# builds all platforms, signs and notarizes macOS, and publishes the GitHub
-# Release + latest.json consumed by the in-app updater.
-#
-# One-time prerequisite: ./scripts/setup-signing.sh (configures all secrets).
+# builds and signs all platforms (desktop + Android APK), and publishes the
+# GitHub Release + latest.json consumed by the in-app updater.
 
 set -euo pipefail
 

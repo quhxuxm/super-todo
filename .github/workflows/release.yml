@@ -163,7 +163,8 @@ jobs:
             exit 1
           fi
           CERT_FILE="$RUNNER_TEMP/apple-signing-cert.p12"
-          if ! printf '%s' "$APPLE_CERTIFICATE" | tr -d '[:space:]' | base64 --decode > "$CERT_FILE"; then
+          CLEAN_CERT="$(printf '%s' "$APPLE_CERTIFICATE" | tr -d '[:space:]')"
+          if ! printf '%s' "$CLEAN_CERT" | base64 --decode > "$CERT_FILE"; then
             echo "::error::APPLE_CERTIFICATE is not valid base64. Re-run ./scripts/setup-signing.sh to regenerate the secrets."
             exit 1
           fi
@@ -171,6 +172,10 @@ jobs:
             echo "::error::APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD failed PKCS#12 validation. Re-run ./scripts/setup-signing.sh to regenerate the secrets."
             exit 1
           fi
+          # Only export certificate vars when actually configured: Tauri checks
+          # var_os("APPLE_CERTIFICATE") and treats an empty string as a cert.
+          printf 'APPLE_CERTIFICATE<<CERT_EOF\n%s\nCERT_EOF\n' "$CLEAN_CERT" >> "$GITHUB_ENV"
+          printf 'APPLE_CERTIFICATE_PASSWORD<<PASS_EOF\n%s\nPASS_EOF\n' "$APPLE_CERTIFICATE_PASSWORD" >> "$GITHUB_ENV"
           if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
             echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
           fi
@@ -181,12 +186,14 @@ jobs:
           echo "APPLE_API_ISSUER=$APPLE_API_ISSUER" >> "$GITHUB_ENV"
           echo "APPLE_API_KEY_PATH=$KEY_FILE" >> "$GITHUB_ENV"
 
+      # APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD are intentionally NOT
+      # listed here: an unset secret becomes an empty string, and Tauri treats
+      # Some("") as a certificate to import. The prepare step exports them via
+      # $GITHUB_ENV only when real Apple Developer secrets are configured.
       - name: Build signed desktop bundles
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
         run: cargo tauri build --target ${{ matrix.target }}
 
       - name: Collect updater artifacts
