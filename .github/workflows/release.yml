@@ -224,9 +224,85 @@ jobs:
           path: release-artifacts/${{ matrix.artifact }}
           if-no-files-found: error
 
+  build-android:
+    name: Build Android release APK (self-signed)
+    needs: version
+    if: needs.version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,aarch64-linux-android,armv7-linux-androideabi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri -> target
+            frontend -> target
+            crates/todo-store -> target
+            crates/todo-mcp -> target
+            crates/todo-core -> target
+          key: android
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK platform and NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "platforms;android-37.0" "build-tools;37.0.0" "ndk;28.2.13676358"
+
+      - name: Install Dioxus CLI
+        run: cargo install dioxus-cli --version 0.7.12 --locked
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version 2.13.0 --locked
+
+      - name: Prepare self-signed Android keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/supertodo-release.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/supertodo-release.jks" >> "$GITHUB_ENV"
+            printf 'ANDROID_KEYSTORE_PASSWORD=%s\n' "$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            printf 'ANDROID_KEY_ALIAS=%s\n' "${ANDROID_KEY_ALIAS:-supertodo}" >> "$GITHUB_ENV"
+            echo "Using persisted self-signed keystore from secrets."
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set; generating an ephemeral self-signed keystore. Run ./scripts/setup-android-signing.sh once to keep the same signing identity across releases so APK updates install over previous versions."
+          fi
+
+      - name: Build self-signed release APK
+        run: ./scripts/build-android-release.sh --targets aarch64,armv7
+
+      - name: Collect Android APK
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          DEST="release-artifacts/android"
+          mkdir -p "$DEST"
+          APK="src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk"
+          [ -f "$APK" ] || { echo "::error::Release APK not found at $APK"; exit 1; }
+          cp "$APK" "$DEST/Super.Todo_${VERSION}_android-universal.apk"
+          find "$DEST" -maxdepth 1 -type f -print
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: release-artifacts/android
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: [version, build]
+    needs: [version, build, build-android]
     if: needs.version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -244,6 +320,11 @@ jobs:
         with:
           name: linux-x86_64
           path: dist/linux
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: android
+          path: dist/android
 
       - name: Build latest.json and assemble release assets
         env:

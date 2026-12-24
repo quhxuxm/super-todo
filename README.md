@@ -32,11 +32,11 @@ curl -fsSL https://raw.githubusercontent.com/quhxuxm/super-todo/main/scripts/ins
 
 ### Android
 
-Android 端可通过 Release APK 安装，或按 [技术文档](docs/TECHNICAL.md#android-构建) 自行构建自签名 APK 后用 `adb install` 安装。
+每个版本都会在 [GitHub Releases](https://github.com/quhxuxm/super-todo/releases) 同步发布自签名的通用 APK（`Super.Todo_<版本>_android-universal.apk`，支持 arm64 与 armv7），下载到手机安装即可（自签名应用安装时系统可能提示「未知来源」）。也可按 [技术文档](docs/TECHNICAL.md#android-构建) 自行构建。
 
 ### 自动更新
 
-桌面端（macOS / Windows / Linux）启动时静默检查更新，发现新版本会弹出提示；也可随时从侧栏「设置 → 检查更新」手动检查。下载的安装包会先验签再安装，完成后点「立即重启」生效（Windows 安装器会自动重启）。Android 端通过安装包更新，不参与此机制。
+桌面端（macOS / Windows / Linux）启动时静默检查更新，发现新版本会弹出提示；也可随时从侧栏「设置 → 检查更新」手动检查。下载的安装包会先验签再安装，完成后点「立即重启」生效（Windows 安装器会自动重启）。Android 端不参与应用内更新，每次发布都会附带新的 APK，安装新版本即可升级。
 
 ## 功能与界面
 

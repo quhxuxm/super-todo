@@ -72,7 +72,7 @@ super-todo/
 │   │                          # update_modal / date_field / icons
 │   ├── assets/main.css, android.css  # 桌面与 Android 界面样式
 │   └── public/bridge.js       # Tauri IPC 桥接 + 浏览器预览用 localStorage mock
-├── scripts/                   # release.sh / setup-signing.sh / install-macos.sh / build-android-release.* / run-dx.cmd
+├── scripts/                   # release.sh / setup-signing.sh / setup-android-signing.sh / install-macos.sh / build-android-release.* / run-dx.cmd
 └── docs/                      # 截图、MCP.md 与本技术文档
 ```
 
@@ -208,7 +208,7 @@ cargo tauri signer generate -w "$HOME/.tauri/super-todo.key" --ci
 ./scripts/release.sh 0.2.0 "本次更新说明"
 ```
 
-该命令同步三处版本号（`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`frontend/Cargo.toml`）、提交并推送到 `main`。`.github/workflows/release.yml` 检测到 `src-tauri/tauri.conf.json` 的版本尚无对应 GitHub Release 时，会自动创建 `v<version>` 标签，分别在 macOS（`aarch64-apple-darwin`）、Windows（`x86_64-pc-windows-msvc`）和 Linux（`x86_64-unknown-linux-gnu`）构建签名，合并三平台的签名与下载地址生成唯一的 `latest.json`，并创建 GitHub Release。普通提交不涉及版本变更时不会触发构建；也可在 Actions 页面手动运行 `Release` 工作流重发当前版本。
+该命令同步三处版本号（`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`frontend/Cargo.toml`）、提交并推送到 `main`。`.github/workflows/release.yml` 检测到 `src-tauri/tauri.conf.json` 的版本尚无对应 GitHub Release 时，会自动创建 `v<version>` 标签，分别在 macOS（`aarch64-apple-darwin`）、Windows（`x86_64-pc-windows-msvc`）、Linux（`x86_64-unknown-linux-gnu`）构建签名，并在 Ubuntu 上构建 Android 自签名 release APK；随后合并三桌面平台的签名与下载地址生成唯一的 `latest.json`，连同 `Super.Todo_<version>_android-universal.apk` 一起发布到 GitHub Release。普通提交不涉及版本变更时不会触发构建；也可在 Actions 页面手动运行 `Release` 工作流重发当前版本。
 
 注意：在第一次发布 GitHub Release（并上传 `latest.json`）之前，更新检查会提示无法获取更新信息，这是正常的；发布首个 Release 后即可正常检查更新。
 
@@ -234,6 +234,21 @@ cargo tauri signer generate -w "$HOME/.tauri/super-todo.key" --ci
 若 Apple secrets 配置不完整，workflow 会在编译前校验报错。
 
 **本地联调**：在 `src-tauri/tauri.conf.json` 中把 `plugins.updater.endpoints` 临时改成本地静态服务地址，并加上 `"dangerousInsecureTransportProtocol": true`（HTTP 必需，仅用于本地测试），构建后用旧版本启动即可验证「检查 → 下载 → 安装 → 重启」全链路。验证完记得改回 GitHub 地址。
+
+### Android 自签名发布
+
+`build-android` job 在 `ubuntu-latest` 上安装 JDK 21、Android SDK Platform `android-37.0`、Build-Tools `37.0.0` 与 NDK `28.2.13676358`，调用 `scripts/build-android-release.sh --targets aarch64,armv7` 生成包含 arm64-v8a 与 armeabi-v7a 的通用 release APK，重命名为 `Super.Todo_<version>_android-universal.apk` 并随 Release 一起发布。该 APK 使用自签名证书，不参与桌面端的 `latest.json` 更新机制。
+
+- **零配置**：未配置 secrets 时，workflow 每次运行都会临时生成一个新的自签名 keystore。APK 可以正常安装，但不同版本签名不同，用户升级时需要先卸载旧版。
+- **保持升级兼容（推荐一次配置）**：在本机运行 `./scripts/setup-android-signing.sh`，脚本会用 `keytool` 生成固定自签名 JKS（也支持 `--keystore` 复用已有密钥）并上传以下 secrets，之后每个 Release 的 APK 都用同一证书签名，可直接覆盖安装升级：
+
+| Secret | 说明 |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | JKS 文件的单行 base64 |
+| `ANDROID_KEYSTORE_PASSWORD` | keystore 密码 |
+| `ANDROID_KEY_ALIAS` | 签名别名（默认 `supertodo`） |
+
+请离线备份该 keystore；丢失后无法再用同一签名发布升级包。
 
 ## 环境要求与快速开始
 
