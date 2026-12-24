@@ -2111,7 +2111,7 @@
         }
         try {
           if (action === "link") document.execCommand("createLink", false, extra || "");
-          else document.execCommand(value, false, null);
+          else document.execCommand(value, false, extra || null);
         } catch (_) {}
         savedRange = null;
         updateCount(el);
