@@ -22,6 +22,14 @@
     "nord-dark": "dark",
   };
 
+  // Counts visible characters in rich-text notes, matching todo-core's
+  // validation: markup and embedded image data are ignored.
+  function richTextLength(html) {
+    const template = document.createElement("template");
+    template.innerHTML = String(html || "");
+    return [...(template.content.textContent || "")].length;
+  }
+
   function applyTheme(value) {
     const id = Object.prototype.hasOwnProperty.call(THEMES, value) ? value : "paper";
     document.documentElement.dataset.theme = id;
@@ -474,8 +482,7 @@
       if (!title) throw "任务标题不能为空";
       if ([...title].length > 200) throw "任务标题不能超过 200 个字符";
       const notes = String(input.notes || "").trim();
-      const notesText = notes.replace(/\bsrc\s*=\s*(["'])data:image\/[^"']*\1/gi, "");
-      if ([...notesText].length > 20000) throw "备注不能超过 20000 个字符";
+      if (richTextLength(notes) > 40000) throw "备注不能超过 40000 个字符";
       function cleanDate(value, label) {
         const text = value ? String(value).trim() : null;
         if (!text) return null;
@@ -524,8 +531,7 @@
       let notes;
       if (input.notes !== undefined && input.notes !== null) {
         notes = String(input.notes).trim();
-        const notesText = notes.replace(/\bsrc\s*=\s*(["'])data:image\/[^"']*\1/gi, "");
-        if ([...notesText].length > 20000) throw "项目备注不能超过 20000 个字符";
+        if (richTextLength(notes) > 40000) throw "项目备注不能超过 40000 个字符";
       }
       if (dbHasName(name, excludingId)) {
         throw `已存在名为「${name}」的项目`;
@@ -1906,12 +1912,11 @@
   (function installRichTextEditor() {
     let savedRange = null;
 
-    const length = (text) => [...(text || "")].length;
     const IMAGE_MAX_CHARS = 1400000;
 
     function updateCount(el) {
       const counter = document.getElementById(el.id + "-count");
-      if (counter) counter.textContent = String(length(el.innerText || el.textContent || ""));
+      if (counter) counter.textContent = String(richTextLength(el.innerHTML));
     }
 
     function caretToEnd(el) {
@@ -2067,7 +2072,7 @@
           caretToEnd(el);
         }
         updateCount(el);
-        return String(length(el.innerText || ""));
+        return String(richTextLength(el.innerHTML));
       }
 
       if (action === "save-range") {
@@ -2094,7 +2099,7 @@
           selection.addRange(savedRange);
         }
         insertImage(el, url);
-        return String(length(el.innerText || ""));
+        return String(richTextLength(el.innerHTML));
       }
 
       if (action === "exec" || action === "link") {
@@ -2110,11 +2115,11 @@
         } catch (_) {}
         savedRange = null;
         updateCount(el);
-        return String(length(el.innerText || ""));
+        return String(richTextLength(el.innerHTML));
       }
 
       if (action === "read") return el.innerHTML;
-      if (action === "count") return String(length(el.innerText || ""));
+      if (action === "count") return String(richTextLength(el.innerHTML));
 
       if (action === "destroy") {
         if (el.__superTodoRichInput) {

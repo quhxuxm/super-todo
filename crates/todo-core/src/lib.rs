@@ -18,11 +18,11 @@ pub use sync::*;
 /// project is chosen, and it cannot be deleted.
 pub const INBOX_LIST_ID: i64 = 1;
 pub const TITLE_MAX_CHARS: usize = 200;
-/// Rich notes are stored as a small HTML fragment, so the budget is larger
-/// than the visible text alone would suggest.
-pub const NOTES_MAX_CHARS: usize = 20000;
+/// Rich notes are stored as a small HTML fragment. The limit counts visible
+/// characters only: markup and embedded image data do not consume the budget.
+pub const NOTES_MAX_CHARS: usize = 40000;
 pub const LIST_NAME_MAX_CHARS: usize = 48;
-pub const LIST_NOTES_MAX_CHARS: usize = 20000;
+pub const LIST_NOTES_MAX_CHARS: usize = 40000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -361,30 +361,67 @@ pub fn clean_todo_fields(
     })
 }
 
-/// Counts note characters while ignoring the base64 payload of embedded
-/// images, so pasting a picture does not consume the text budget.
+/// Counts visible note characters, ignoring HTML markup (including embedded
+/// image data) and decoding entities so each visible character counts once.
 fn notes_char_count(notes: &str) -> usize {
-    let bytes = notes.as_bytes();
-    let mut ignored = 0usize;
+    let chars: Vec<char> = notes.chars().collect();
+    let mut count = 0usize;
     let mut i = 0usize;
-    while i + 11 <= bytes.len() {
-        let is_image_data = bytes[i..i + 11].eq_ignore_ascii_case(b"data:image/");
-        if is_image_data
-            && i >= 5
-            && bytes[i - 5..i - 1].eq_ignore_ascii_case(b"src=")
-            && matches!(bytes[i - 1], b'"' | b'\'')
-        {
-            let quote = bytes[i - 1];
-            if let Some(offset) = bytes[i..].iter().position(|&b| b == quote) {
-                let end = i + offset;
-                ignored += notes[i..end].chars().count();
-                i = end + 1;
-                continue;
+
+    while i < chars.len() {
+        match chars[i] {
+            '<' => {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j] != '>' {
+                    j += 1;
+                }
+                if j >= chars.len() {
+                    count += 1;
+                    i += 1;
+                } else {
+                    i = j + 1;
+                }
+            }
+            '&' => {
+                let mut j = i + 1;
+                while j < chars.len()
+                    && j - i < 12
+                    && (chars[j].is_ascii_alphanumeric() || chars[j] == '#')
+                {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == ';' && j > i + 1 {
+                    let entity: String = chars[i..=j].iter().collect();
+                    if is_countable_entity(&entity) {
+                        count += 1;
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                count += 1;
+                i += 1;
+            }
+            _ => {
+                count += 1;
+                i += 1;
             }
         }
-        i += 1;
     }
-    notes.chars().count().saturating_sub(ignored)
+    count
+}
+
+fn is_countable_entity(entity: &str) -> bool {
+    if matches!(
+        entity,
+        "&amp;" | "&lt;" | "&gt;" | "&quot;" | "&apos;" | "&nbsp;"
+    ) {
+        return true;
+    }
+    let Some(body) = entity.strip_prefix("&#").and_then(|v| v.strip_suffix(';')) else {
+        return false;
+    };
+    let digits = body.strip_prefix('x').unwrap_or(body);
+    !digits.is_empty() && digits.len() <= 8 && digits.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Accepts `None`, an empty string, `YYYY-MM-DD` (legacy) or a local date/time
@@ -804,8 +841,26 @@ mod tests {
             "字".repeat(NOTES_MAX_CHARS),
             "A".repeat(100)
         );
-        assert!(clean_todo_fields("任务", &long_text, None, None).is_err());
+        assert!(clean_todo_fields("任务", &long_text, None, None).is_ok());
+        let too_long = format!("<p>{}</p>", "字".repeat(NOTES_MAX_CHARS + 1));
+        assert!(clean_todo_fields("任务", &too_long, None, None).is_err());
+        let escaped = format!("<p>{}</p>", "&gt;".repeat(NOTES_MAX_CHARS));
+        assert!(clean_todo_fields("任务", &escaped, None, None).is_ok());
         assert!(clean_todo_fields("任务", "", Some("2026-02-30"), None).is_err());
+    }
+
+    #[test]
+    fn counts_visible_note_characters_only() {
+        assert_eq!(notes_char_count("<p>Hello <strong>world</strong></p>"), 11);
+        assert_eq!(notes_char_count("<p>A &amp; B</p>"), 5);
+        assert_eq!(notes_char_count("<p>a &lt; b</p>"), 5);
+        assert_eq!(notes_char_count("<p>a &gt; b</p>"), 5);
+        assert_eq!(
+            notes_char_count("<p>封面</p><img src=\"data:image/png;base64,AAAA\">"),
+            2
+        );
+        assert_eq!(notes_char_count("plain -> text"), 13);
+        assert_eq!(notes_char_count("a < b"), 5);
     }
 
     #[test]
