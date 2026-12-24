@@ -258,12 +258,18 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - uses: android-actions/setup-android@v3
-
       - name: Install Android SDK platform and NDK
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --install "platforms;android-37.0" "build-tools;37.0.0" "ndk;28.2.13676358"
+          # ubuntu-latest ships Android SDK + cmdline-tools; setup-android@v3
+          # fails trying to install the removed `tools` package.
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools" \
+              -maxdepth 3 -type f -name sdkmanager | sort -V | tail -n 1)"
+          fi
+          [ -n "$SDKMANAGER" ] || { echo "::error::sdkmanager not found"; exit 1; }
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "platforms;android-37.0" "build-tools;37.0.0" "ndk;28.2.13676358"
 
       - name: Install Dioxus CLI
         run: cargo install dioxus-cli --version 0.7.12 --locked
