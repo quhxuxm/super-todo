@@ -309,21 +309,25 @@ https://github.com/quhxuxm/super-todo/releases/latest/download/latest.json
 | --- | --- | --- |
 | macOS（Apple Silicon） | `darwin-aarch64` | `bundle/macos/*.app.tar.gz` |
 | Windows x64 | `windows-x86_64`（含 `-nsis` / `-msi`） | `bundle/nsis/*-setup.exe`、`bundle/msi/*.msi` |
-| Linux x64 | `linux-x86_64`（含 `-appimage` / `-deb` / `-rpm`） | `bundle/appimage/*.AppImage`、`.deb`、`.rpm` |
+| Linux x64 | `linux-x86_64`（含 `-appimage` / `-deb` / `-rpm`） | `bundle/appimage/*.AppImage.tar.gz`（或 `*.AppImage`）、`.deb`、`.rpm` |
 
 **首次准备（只需一次）**
 
 ```bash
-# 生成签名密钥对，私钥默认保存在 ~/.tauri/super-todo.key，公钥在 .key.pub
+# 生成签名密钥对，私钥默认保存在 ~/.tauri/super-todo.key（Windows 为 %USERPROFILE%\.tauri\super-todo.key），公钥在 .key.pub
 cargo tauri signer generate -w "$HOME/.tauri/super-todo.key" --ci
 ```
 
-把 `.key.pub` 的内容填入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。私钥不要提交到仓库；丢失后无法再为更新包签名。在 GitHub 仓库的 Settings → Secrets and variables → Actions 中添加 `TAURI_SIGNING_PRIVATE_KEY`（私钥文件完整内容），如设置了密码再添加 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
+把 `.key.pub` 的内容填入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。私钥不要提交到仓库；丢失后无法再为更新包签名。本地脚本优先读取环境变量 `TAURI_SIGNING_PRIVATE_KEY`（私钥完整内容），未设置时再读取上述默认文件；若私钥设置了密码，可通过 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 传入；macOS 正式签名可通过 `APPLE_SIGNING_IDENTITY` 指定证书身份。在 GitHub 仓库的 Settings → Secrets and variables → Actions 中添加 `TAURI_SIGNING_PRIVATE_KEY`（私钥文件完整内容），如设置了密码再添加 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
 
 **三平台发版（推荐）**
 
 ```bash
+# macOS / Linux / Windows Git Bash
 ./scripts/release.sh 0.2.0 "本次更新说明"   # 同步三处版本号并本地校验签名构建
+# Windows（PowerShell / CMD，无需 python3）
+scripts\release.cmd 0.2.0 "本次更新说明"
+
 git add src-tauri/tauri.conf.json src-tauri/Cargo.toml frontend/Cargo.toml
 git commit -m 'chore: release v0.2.0'
 git tag v0.2.0 && git push && git push origin v0.2.0
@@ -333,7 +337,7 @@ git tag v0.2.0 && git push && git push origin v0.2.0
 
 推送 `v*` 标签会触发 `.github/workflows/release.yml`：分别在 macOS（`aarch64-apple-darwin`）、Windows（`x86_64-pc-windows-msvc`）和 Linux（`x86_64-unknown-linux-gnu`）构建签名产物，随后合并三个平台的签名与下载地址生成唯一的 `latest.json` 并创建 GitHub Release。发布完成后各端启动时都会读取同一份 manifest 并选中自己的平台键。
 
-单平台本地构建也可以直接运行 `./scripts/release.sh 0.2.0 "说明"`：脚本只打包当前系统，脚本会生成仅包含当前平台条目的 `src-tauri/latest.json`，并打印打 tag 与 `gh release create` 的提示；把 `latest.json` 以及其中引用的每个产物和对应 `.sig` 文件一并上传即可。要让三个平台同时具备自动更新，请使用上面的 Actions 流程或手动合并各平台条目。
+单平台本地构建直接运行上述脚本即可（Windows 用 `scripts\release.cmd`，macOS / Linux 用 `./scripts/release.sh`，Windows Git Bash 下也可运行 `./scripts/release.sh`）：脚本只打包当前系统，生成或合并到 `src-tauri/latest.json`，仅替换本次构建所属平台的条目并保留已有其他平台的条目，同时打印打 tag 与 `gh release create` 的提示；把 `latest.json` 以及其中引用的每个产物和对应 `.sig` 文件一并上传即可。要让三个平台同时具备自动更新，请使用上面的 `git tag` + Actions 流程或手动合并各平台条目。
 
 `latest.json` 结构（示例包含三个平台）：
 
