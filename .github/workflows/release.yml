@@ -82,6 +82,15 @@ jobs:
               echo "::error::APPLE_CERTIFICATE is set but APPLE_CERTIFICATE_PASSWORD is missing."
               exit 1
             fi
+            CERT_FILE="$RUNNER_TEMP/apple-signing-cert.p12"
+            if ! printf '%s' "$APPLE_CERTIFICATE" | tr -d '[:space:]' | base64 --decode > "$CERT_FILE"; then
+              echo "::error::APPLE_CERTIFICATE is not valid base64. Set it to the single-line base64 of a .p12 file (openssl base64 -A -in certificate.p12), without quotes or extra text."
+              exit 1
+            fi
+            if ! openssl pkcs12 -in "$CERT_FILE" -passin "env:APPLE_CERTIFICATE_PASSWORD" -noout -info >/dev/null 2>&1; then
+              echo "::error::APPLE_CERTIFICATE could not be imported as PKCS#12 with APPLE_CERTIFICATE_PASSWORD. Check: (1) exported a .p12 with its private key from Keychain, not a .cer; (2) base64-encoded only once; (3) password matches the .p12 export password."
+              exit 1
+            fi
             if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
               echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
             fi

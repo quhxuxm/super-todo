@@ -380,6 +380,17 @@ macOS 上 updater 使用的是 `.app.tar.gz`（在 `bundle/macos/` 下），不�
 | `APPLE_API_ISSUER` | App Store Connect 的 Issuer ID |
 | `APPLE_API_KEY_P8` | 上述密钥对应的 `.p8` 私钥文件内容 |
 
+导出 `APPLE_CERTIFICATE` 时，须在「钥匙串访问 → 我的证书」中选中证书及其私钥一起导出为 `.p12`（只下载 `.cer` 不含私钥，无法用于签名），再转成单行 base64：
+
+```bash
+openssl base64 -A -in certificate.p12 -out certificate-base64.txt
+# 上传前自检：解码后应与原 .p12 完全一致，且密码正确
+base64 -D -i certificate-base64.txt -o check.p12 && cmp certificate.p12 check.p12
+openssl pkcs12 -in check.p12 -passin pass:'导出密码' -noout -info
+```
+
+常见失败原因：把 `.p12` 做了两次 base64、secret 里带了引号或 `APPLE_CERTIFICATE=` 前缀、密码与导出时不一致、或导出了不含私钥的 `.cer`。workflow 会在编译前校验该 secret 并直接报出具体原因。
+
 没有上述证书时，workflow 只能做 ad-hoc 签名（相当于 `APPLE_SIGNING_IDENTITY=-`），下载后仍会被 Gatekeeper 拦截。此时用户可手动放行：
 
 ```bash
