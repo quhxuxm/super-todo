@@ -731,6 +731,8 @@ html:has(.android-shell) {
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    max-width: 100%;
+    min-width: 0;
     padding: 3px 7px;
     border-radius: 8px;
     background: var(--a-surface-2);
@@ -750,6 +752,10 @@ html:has(.android-shell) {
 .a-meta.a-chip-list {
     background: color-mix(in srgb, var(--a-c, var(--a-accent)) 13%, transparent);
     color: var(--a-c, var(--a-accent));
+    line-height: 1.35;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 
 .a-meta.a-chip-today {
@@ -1595,6 +1601,7 @@ html:has(.android-shell) {
 .a-row-title {
     font-size: 14px;
     font-weight: 600;
+    overflow-wrap: anywhere;
 }
 
 .a-row-sub {
