@@ -56,6 +56,9 @@ pub fn UpdateModal(
                 p { class: "update-intro",
                     {t("update.intro")}
                 }
+                p { class: "update-current-version",
+                    {t_args("update.current_version", &[current_version.as_str()])}
+                }
 
                 if let Some(message) = error.as_ref() {
                     p { class: "update-error", role: "alert", "{message}" }
@@ -74,8 +77,6 @@ pub fn UpdateModal(
                 } else if let Some(release) = info.as_ref() {
                     div { class: "update-state",
                         div { class: "update-version",
-                            span { class: "update-version-current", "v{current_version}" }
-                            Icon { name: "arrow-right", size: 14 }
                             span { class: "update-version-new", "v{release.version}" }
                         }
                         if let Some(date) = release.date.as_ref() {

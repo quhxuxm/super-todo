@@ -341,7 +341,8 @@ jobs:
 
       - name: Build latest.json and assemble release assets
         env:
-          GITHUB_REF_NAME: ${{ needs.version.outputs.tag }}
+          # GITHUB_* default env vars cannot be overridden by step env in Actions.
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
         run: |
           python3 - <<'PY'
           import datetime, json, os, pathlib, shutil, urllib.parse
@@ -361,7 +362,7 @@ jobs:
                   matches = [path for path in matches if contains in path.name]
               return matches[0] if matches else None
 
-          tag = os.environ["GITHUB_REF_NAME"]
+          tag = os.environ["RELEASE_TAG"]
           version = tag.lstrip("v")
           repo = os.environ.get("GITHUB_REPOSITORY", "quhxuxm/super-todo")
           stamp = (

@@ -80,7 +80,10 @@ struct BridgeResponse<T> {
     error: Option<String>,
 }
 
-async fn call<T: DeserializeOwned>(cmd: &str, args: serde_json::Value) -> Result<T, String> {
+async fn call_optional<T: DeserializeOwned>(
+    cmd: &str,
+    args: serde_json::Value,
+) -> Result<Option<T>, String> {
     let args_json = args.to_string();
     let raw = raw_invoke(cmd, &args_json).map_err(|error| {
         js_error(
@@ -106,14 +109,22 @@ async fn call<T: DeserializeOwned>(cmd: &str, args: serde_json::Value) -> Result
         )
     })?;
     if response.ok {
-        response
-            .data
-            .ok_or_else(|| tr("后端没有返回数据", "The backend returned no data").to_string())
+        Ok(response.data)
     } else {
         Err(response
             .error
             .unwrap_or_else(|| tr("发生了未知错误", "An unknown error occurred").to_string()))
     }
+}
+
+async fn call<T: DeserializeOwned>(cmd: &str, args: serde_json::Value) -> Result<T, String> {
+    call_optional(cmd, args)
+        .await?
+        .ok_or_else(|| tr("后端没有返回数据", "The backend returned no data").to_string())
+}
+
+async fn call_void(cmd: &str, args: serde_json::Value) -> Result<(), String> {
+    call_optional::<()>(cmd, args).await.map(|_| ())
 }
 
 fn js_error(context: &str, error: &JsValue) -> String {
@@ -233,13 +244,13 @@ pub async fn save_graph_state(json: &str) -> Result<AppSnapshot, String> {
 
 /// Enters or leaves fullscreen for the graph's Zen mode.
 pub async fn set_graph_fullscreen(enabled: bool) -> Result<(), String> {
-    call("set_graph_fullscreen", json!({ "enabled": enabled })).await
+    call_void("set_graph_fullscreen", json!({ "enabled": enabled })).await
 }
 
 /// Saves a base64 PNG of the dependency graph and returns the chosen file path,
 /// or `None` if the user cancelled the save dialog.
 pub async fn export_graph_image(data: String, file_name: String) -> Result<Option<String>, String> {
-    call(
+    call_optional(
         "export_graph_image",
         json!({ "data": data, "fileName": file_name }),
     )
@@ -253,12 +264,12 @@ pub async fn app_version() -> Result<String, String> {
 
 /// Checks the update endpoint. `None` means the app is already up to date.
 pub async fn check_update() -> Result<Option<UpdateInfo>, String> {
-    call("check_update", json!({})).await
+    call_optional("check_update", json!({})).await
 }
 
 /// Downloads, verifies and installs the newest release.
 pub async fn install_update() -> Result<(), String> {
-    call("install_update", json!({})).await
+    call_void("install_update", json!({})).await
 }
 
 /// Polls download progress while an install is running.
@@ -268,7 +279,7 @@ pub async fn update_progress() -> Result<DownloadProgress, String> {
 
 /// Restarts the app to apply a macOS/Linux update.
 pub async fn relaunch_app() -> Result<(), String> {
-    call("relaunch_app", json!({})).await
+    call_void("relaunch_app", json!({})).await
 }
 
 /// Settings for automatic execution of task AI actions with an installed agent.
@@ -341,7 +352,7 @@ pub async fn sqlite_get_location() -> Result<SqliteLocation, String> {
 
 /// Opens the native folder picker for the SQLite storage folder.
 pub async fn sqlite_choose_directory() -> Result<Option<String>, String> {
-    call("sqlite_choose_directory", json!({})).await
+    call_optional("sqlite_choose_directory", json!({})).await
 }
 
 /// Saves the SQLite storage folder; `None` resets to the default location.
