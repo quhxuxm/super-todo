@@ -1,0 +1,6 @@
+{
+  "build": {
+    "beforeDevCommand": "scripts\\run-dx.cmd serve --web --port 1420 --addr 127.0.0.1 --open false",
+    "beforeBuildCommand": "scripts\\run-dx.cmd build --release --web"
+  }
+}
