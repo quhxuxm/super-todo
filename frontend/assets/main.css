@@ -10353,9 +10353,13 @@ html.graph-zen .graph-board:focus {
 }
 
 .graph-control.graph-zen.active {
-    background: var(--coral);
-    border-color: var(--coral);
-    color: #fff;
+    background: var(--coral-soft, #fcebe4);
+    color: var(--coral-deep, var(--coral));
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-control.graph-zen.active {
+    background: var(--t-accent-soft);
+    color: var(--t-accent-hover);
 }
 
 /* ------------------------------------------------------------------ update */
