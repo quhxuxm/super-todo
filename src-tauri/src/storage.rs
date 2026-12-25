@@ -18,6 +18,9 @@ const SETTINGS_FILE_NAME: &str = "app-settings.json";
 struct StoredSettings {
     #[serde(default)]
     sqlite_dir: Option<String>,
+    /// Custom folder for auto-update installer packages; empty uses the default.
+    #[serde(default)]
+    update_download_dir: Option<String>,
     #[serde(default)]
     ai_agent_enabled: Option<bool>,
     #[serde(default)]
@@ -98,6 +101,7 @@ pub struct SqliteLocationView {
 pub struct AppSettings {
     path: PathBuf,
     sqlite_dir: Option<String>,
+    update_download_dir: Option<String>,
     ai_agent_enabled: bool,
     ai_agent: String,
     ai_agent_model: String,
@@ -119,6 +123,10 @@ impl AppSettings {
             .sqlite_dir
             .map(|dir| dir.trim().to_string())
             .filter(|dir| !dir.is_empty());
+        let update_download_dir = stored
+            .update_download_dir
+            .map(|dir| dir.trim().to_string())
+            .filter(|dir| !dir.is_empty());
         let legacy_agent = stored
             .ai_agent_command
             .as_deref()
@@ -132,6 +140,7 @@ impl AppSettings {
         Self {
             path,
             sqlite_dir,
+            update_download_dir,
             ai_agent_enabled: stored.ai_agent_enabled.unwrap_or(true),
             ai_agent,
             ai_agent_model: stored
@@ -144,6 +153,10 @@ impl AppSettings {
 
     pub fn sqlite_dir(&self) -> Option<&str> {
         self.sqlite_dir.as_deref()
+    }
+
+    pub fn update_download_dir(&self) -> Option<&str> {
+        self.update_download_dir.as_deref()
     }
 
     pub fn ai_agent_settings(&self) -> AiAgentSettings {
@@ -177,37 +190,51 @@ impl AppSettings {
     pub fn set_sqlite_dir(&mut self, dir: Option<String>) -> Result<(), String> {
         let previous = self.sqlite_dir.clone();
         self.sqlite_dir = dir;
-        if let Err(error) = self.persist() {
+        if let Err(error) = self.persist_with_key("storage.error.settings_write_failed") {
             self.sqlite_dir = previous;
             return Err(error);
         }
         Ok(())
     }
 
+    pub fn set_update_download_dir(&mut self, dir: Option<String>) -> Result<(), String> {
+        let previous = self.update_download_dir.clone();
+        self.update_download_dir = dir;
+        if let Err(error) = self.persist_with_key("update.error.settings_write_failed") {
+            self.update_download_dir = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn persist(&self) -> Result<(), String> {
+        self.persist_with_key("storage.error.settings_write_failed")
+    }
+
+    fn persist_with_key(&self, error_key: &'static str) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                t_args("storage.error.settings_write_failed", &[error.to_string()])
-            })?;
+            fs::create_dir_all(parent)
+                .map_err(|error| t_args(error_key, &[error.to_string()]))?;
         }
         let payload = serde_json::to_vec_pretty(&StoredSettings {
             sqlite_dir: self.sqlite_dir.clone(),
+            update_download_dir: self.update_download_dir.clone(),
             ai_agent_enabled: Some(self.ai_agent_enabled),
             ai_agent: Some(self.ai_agent.clone()),
             ai_agent_model: Some(self.ai_agent_model.clone()),
             ai_agent_command: None,
         })
-        .map_err(|error| t_args("storage.error.settings_write_failed", &[error.to_string()]))?;
+        .map_err(|error| t_args(error_key, &[error.to_string()]))?;
         let temp_path = self.path.with_extension("json.tmp");
         fs::write(&temp_path, payload)
-            .map_err(|error| t_args("storage.error.settings_write_failed", &[error.to_string()]))?;
+            .map_err(|error| t_args(error_key, &[error.to_string()]))?;
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
                 let _ = fs::remove_file(&temp_path);
-                t_args("storage.error.settings_write_failed", &[error.to_string()])
+                t_args(error_key, &[error.to_string()])
             })?;
         }
 
@@ -220,14 +247,11 @@ impl AppSettings {
                     let _ = fs::remove_file(&self.path);
                     fs::rename(&temp_path, &self.path).map_err(|error| {
                         let _ = fs::remove_file(&temp_path);
-                        t_args("storage.error.settings_write_failed", &[error.to_string()])
+                        t_args(error_key, &[error.to_string()])
                     })
                 } else {
                     let _ = fs::remove_file(&temp_path);
-                    Err(t_args(
-                        "storage.error.settings_write_failed",
-                        &[error.to_string()],
-                    ))
+                    Err(t_args(error_key, &[error.to_string()]))
                 }
             }
         }
@@ -354,6 +378,26 @@ mod tests {
         settings.set_sqlite_dir(None).unwrap();
         let reset = AppSettings::load(path);
         assert_eq!(reset.sqlite_dir(), None);
+    }
+
+    #[test]
+    fn persists_and_reloads_the_update_download_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = AppSettings::config_path(dir.path());
+        let mut settings = AppSettings::load(path.clone());
+        assert_eq!(settings.update_download_dir(), None);
+
+        let package_dir = dir.path().join("update-packages");
+        let custom = package_dir.to_string_lossy().to_string();
+        settings.set_update_download_dir(Some(custom.clone())).unwrap();
+        // Other settings survive writing the update folder.
+        assert_eq!(settings.ai_agent_settings(), AiAgentSettings::default());
+        let reloaded = AppSettings::load(path.clone());
+        assert_eq!(reloaded.update_download_dir(), Some(custom.as_str()));
+
+        settings.set_update_download_dir(None).unwrap();
+        let reset = AppSettings::load(path);
+        assert_eq!(reset.update_download_dir(), None);
     }
 
     #[test]

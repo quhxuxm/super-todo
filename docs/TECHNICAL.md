@@ -72,7 +72,7 @@ super-todo/
 │   │                          # update_modal / date_field / icons
 │   ├── assets/main.css, android.css  # 桌面与 Android 界面样式
 │   └── public/bridge.js       # Tauri IPC 桥接 + 浏览器预览用 localStorage mock
-├── scripts/                   # release.sh / setup-signing.sh / setup-android-signing.sh / install-macos.sh / build-android-release.* / run-dx.cmd
+├── scripts/                   # release.sh / release.cmd（release.ps1）/ setup-signing.sh / setup-android-signing.sh / install-macos.sh / build-android-release.* / run-dx.cmd
 └── docs/                      # 截图、MCP.md 与本技术文档
 ```
 
@@ -93,7 +93,7 @@ super-todo/
 - 项目：`create_list`、`update_list`、`reorder_lists`、`complete_list`、`delete_list`
 - GitHub 同步：`github_sync_get_settings`、`github_sync_save_settings`、`github_sync_now`
 - 图谱与界面：`export_graph_image`、`set_ui_language`、`set_graph_arrow_direction`、`save_graph_state`、`set_graph_fullscreen`
-- 自动更新：`updater::app_version`、`updater::check_update`、`updater::install_update`、`updater::update_progress`、`updater::relaunch_app`
+- 自动更新：`updater::app_version`、`updater::check_update`、`updater::install_update`、`updater::update_progress`、`updater::relaunch_app`、`updater::update_get_download_location`、`updater::update_choose_download_directory`、`updater::update_save_download_location`
 - 数据存储位置：`sqlite_get_location`、`sqlite_save_location`、`sqlite_choose_directory`
 - 任务 AI 动作：`save_task_ai_actions`、`run_task_ai_action`、`ai_detect_agents`、`ai_list_models`、`ai_list_all_models`、`ai_get_agent_settings`、`ai_save_agent_settings`
 
@@ -151,7 +151,7 @@ MCP 工具覆盖项目备注与任务 AI 动作：`update_project`、`get_task_a
 
 ## 自动更新与全自动发版
 
-三个桌面平台都使用 Tauri 2 内置 updater：启动时静默检查 GitHub Releases 上的更新 manifest，发现新版本会弹出提示；也可以随时从侧栏「设置 → 检查更新」手动检查。下载的安装包会先用内置公钥验签，通过后才会安装；macOS / Linux 安装完成后点「立即重启」生效，Windows 的 NSIS / MSI 安装器会自行重启应用。Android 端不参与此机制，仍通过应用市场或安装包更新。
+三个桌面平台都使用 Tauri 2 内置 updater：启动时静默检查 GitHub Releases 上的更新 manifest，发现新版本会弹出提示；也可以随时从侧栏「设置 → 检查更新」手动检查。下载的安装包会先用内置公钥验签，通过后写入安装包保存位置，再交给插件安装；macOS / Linux 安装完成后点「立即重启」生效，Windows 的 NSIS / MSI 安装器会自行重启应用。安装包保存位置默认为系统下载目录，可在更新弹窗中修改并持久化到 `app-settings.json` 的 `updateDownloadDir`；设置为空时恢复默认目录，保存前会校验绝对路径、目录创建与可写权限，下载得到的文件保留在目标目录。Android 端不参与此机制，仍通过应用市场或安装包更新。
 
 更新源固定为 GitHub Releases 的 `latest.json`：
 
@@ -205,14 +205,20 @@ cargo tauri signer generate -w "$HOME/.tauri/super-todo.key" --ci
 ### 全自动发版
 
 ```bash
+# macOS / Linux
 ./scripts/release.sh 0.2.0 "本次更新说明"
 ```
 
-该命令同步三处版本号（`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`frontend/Cargo.toml`）、提交并推送到 `main`。`.github/workflows/release.yml` 检测到 `src-tauri/tauri.conf.json` 的版本尚无对应 GitHub Release 时，会自动创建 `v<version>` 标签，分别在 macOS（`aarch64-apple-darwin`）、Windows（`x86_64-pc-windows-msvc`）、Linux（`x86_64-unknown-linux-gnu`）构建签名，并在 Ubuntu 上构建 Android 自签名 release APK；随后合并三桌面平台的签名与下载地址生成唯一的 `latest.json`，连同 `Super.Todo_<version>_android-universal.apk` 一起发布到 GitHub Release。普通提交不涉及版本变更时不会触发构建；也可在 Actions 页面手动运行 `Release` 工作流重发当前版本。
+```bat
+rem Windows（与 release.sh 行为一致）
+scripts\release.cmd 0.2.0 "本次更新说明"
+```
+
+这两个入口行为一致：都会校验版本号与 `main` 分支、要求工作区干净、确认新版本不同于当前版本，然后同步三处版本号（`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`frontend/Cargo.toml`）、提交并推送到 `main`。脚本本身不进行本地构建，也不要求本地安装签名密钥。`.github/workflows/release.yml` 检测到 `src-tauri/tauri.conf.json` 的版本尚无对应 GitHub Release 时，会自动创建 `v<version>` 标签，分别在 macOS（`aarch64-apple-darwin`）、Windows（`x86_64-pc-windows-msvc`）、Linux（`x86_64-unknown-linux-gnu`）构建签名，并在 Ubuntu 上构建 Android 自签名 release APK；随后合并三桌面平台的签名与下载地址生成唯一的 `latest.json`，连同 `Super.Todo_<version>_android-universal.apk` 一起发布到 GitHub Release。普通提交不涉及版本变更时不会触发构建；也可在 Actions 页面手动运行 `Release` 工作流重发当前版本。
 
 注意：在第一次发布 GitHub Release（并上传 `latest.json`）之前，更新检查会提示无法获取更新信息，这是正常的；发布首个 Release 后即可正常检查更新。
 
-单平台本地构建可直接运行 `cargo tauri build`（Windows 也可用 `scripts\release.cmd` 做本地打包校验）；完整三平台自动更新请使用上面的 `./scripts/release.sh`。
+单平台本地构建请直接运行 `cargo tauri build`（仅用于本地打包校验，不替代全平台自动发版流程）。
 
 ### macOS 代码签名与公证
 

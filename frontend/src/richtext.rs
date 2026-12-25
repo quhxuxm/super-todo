@@ -6,7 +6,7 @@
 //! drops everything else, and `plain_text` gives an unformatted representation
 //! for emptiness checks, searching and accessibility labels.
 
-const ALLOWED_TAGS: [&str; 22] = [
+const ALLOWED_TAGS: [&str; 30] = [
     "p",
     "div",
     "span",
@@ -29,6 +29,14 @@ const ALLOWED_TAGS: [&str; 22] = [
     "h1",
     "h2",
     "h3",
+    "table",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
+    "th",
+    "td",
+    "caption",
 ];
 
 // WebKit and Chromium use this fixed blockquote style for native indentation.
@@ -144,10 +152,76 @@ fn skip_content_tag(name: &str) -> bool {
     )
 }
 
+/// Recover escaped table tags from notes that were imported or edited by an
+/// older build, so they render as a table instead of literal `<td>` / `<tr>`
+/// text. Code blocks are left untouched.
+fn decode_escaped_table_tags(input: &str) -> String {
+    const TABLE_TAGS: [&str; 8] = [
+        "table", "thead", "tbody", "tfoot", "tr", "th", "td", "caption",
+    ];
+    if !input.to_ascii_lowercase().contains("&lt;table") {
+        return input.to_string();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut code_depth = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '<' {
+            let mut j = i + 1;
+            let closing = chars.get(j) == Some(&'/');
+            if closing {
+                j += 1;
+            }
+            let start = j;
+            while j < chars.len() && chars[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            let name: String = chars[start..j].iter().collect();
+            if name.eq_ignore_ascii_case("pre") || name.eq_ignore_ascii_case("code") {
+                if closing {
+                    code_depth = code_depth.saturating_sub(1);
+                } else {
+                    code_depth += 1;
+                }
+            }
+        }
+        if code_depth == 0
+            && chars.get(i..i + 4) == Some(&['&', 'l', 't', ';'][..])
+        {
+            let mut j = i + 4;
+            let closing = chars.get(j) == Some(&'/');
+            if closing {
+                j += 1;
+            }
+            let start = j;
+            while j < chars.len() && chars[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            let name: String = chars[start..j].iter().collect();
+            if TABLE_TAGS.contains(&name.to_ascii_lowercase().as_str())
+                && chars.get(j..j + 4) == Some(&['&', 'g', 't', ';'][..])
+            {
+                out.push('<');
+                if closing {
+                    out.push('/');
+                }
+                out.push_str(&name.to_ascii_lowercase());
+                out.push('>');
+                i = j + 4;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 /// Removes markup that the notes editor never produces. The result is safe to
 /// hand to `dangerous_inner_html` and to re-insert into the contenteditable.
 pub fn sanitize(input: &str) -> String {
-    let chars: Vec<char> = input.chars().collect();
+    let chars: Vec<char> = decode_escaped_table_tags(input).chars().collect();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     let mut skip_link_close = false;
@@ -242,6 +316,19 @@ pub fn sanitize(input: &str) -> String {
                     if name == "blockquote" && raw[name.len()..].trim() == INDENT_ATTR {
                         out.push(' ');
                         out.push_str(INDENT_ATTR);
+                    } else if name == "td" || name == "th" {
+                        for attr in ["colspan", "rowspan"] {
+                            let span = extract_attr(&raw, attr)
+                                .and_then(|value| value.trim().parse::<u32>().ok())
+                                .filter(|value| (1..=100).contains(value));
+                            if let Some(span) = span.filter(|&value| value > 1) {
+                                out.push(' ');
+                                out.push_str(attr);
+                                out.push_str("=\"");
+                                out.push_str(&span.to_string());
+                                out.push('"');
+                            }
+                        }
                     }
                     out.push('>');
                 }
@@ -293,7 +380,7 @@ fn decode_entity(entity: &str) -> Option<char> {
 }
 
 fn has_rich_markup(clean: &str) -> bool {
-    const OPENERS: [&str; 24] = [
+    const OPENERS: [&str; 32] = [
         "<p>",
         "<div>",
         "<span>",
@@ -318,6 +405,14 @@ fn has_rich_markup(clean: &str) -> bool {
         "<h3>",
         "<img ",
         "<a ",
+        "<table",
+        "<thead",
+        "<tbody",
+        "<tfoot",
+        "<tr",
+        "<th",
+        "<td",
+        "<caption",
     ];
     OPENERS.iter().any(|tag| clean.contains(tag))
 }
@@ -375,7 +470,12 @@ pub fn plain_text(input: &str) -> String {
                     || lower.starts_with("</blockquote")
                     || lower.starts_with("<br")
                     || lower.starts_with("</ul")
-                    || lower.starts_with("</ol");
+                    || lower.starts_with("</ol")
+                    || lower.starts_with("</td")
+                    || lower.starts_with("</th")
+                    || lower.starts_with("</tr")
+                    || lower.starts_with("</table")
+                    || lower.starts_with("</caption");
                 if block_end && !out.ends_with(' ') {
                     out.push(' ');
                 }
@@ -471,6 +571,34 @@ mod tests {
     fn plain_text_decodes_entities_and_strips_tags() {
         assert_eq!(plain_text("<p>A &amp; <b>B</b><br>C</p>"), "A & B C");
         assert_eq!(plain_text("already plain"), "already plain");
+    }
+
+    #[test]
+    fn sanitize_keeps_tables_and_safe_span_attributes() {
+        let html = r#"<table class="sheet" onclick="x"><thead><tr><th colspan="2" style="width:90px">Name</th></tr></thead><tbody><tr><td rowspan="2">A</td><td>B</td></tr><tr><td>C</td></tr></tbody></table>"#;
+        let clean = sanitize(html);
+        assert_eq!(
+            clean,
+            r#"<table><thead><tr><th colspan="2">Name</th></tr></thead><tbody><tr><td rowspan="2">A</td><td>B</td></tr><tr><td>C</td></tr></tbody></table>"#
+        );
+        assert_eq!(plain_text(&clean), "Name A B C");
+        assert_eq!(
+            sanitize("<table><tr><td colspan=\"0\">A</td><td colspan=\"999\">B</td><td rowspan=\"2\">C</td></tr></table>"),
+            "<table><tr><td>A</td><td>B</td><td rowspan=\"2\">C</td></tr></table>"
+        );
+        assert!(to_html(&clean).starts_with("<table>"));
+    }
+
+    #[test]
+    fn sanitize_recovers_escaped_table_tags_outside_code_blocks() {
+        let escaped = "&lt;table&gt;&lt;tr&gt;&lt;td&gt;A&lt;/td&gt;&lt;td&gt;B&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;";
+        assert_eq!(
+            sanitize(escaped),
+            "<table><tr><td>A</td><td>B</td></tr></table>"
+        );
+        assert_eq!(plain_text(&sanitize(escaped)), "A B");
+        let code = "<pre>&lt;table&gt;&lt;td&gt;A&lt;/td&gt;&lt;/table&gt;</pre>";
+        assert_eq!(sanitize(code), code);
     }
 
     #[test]

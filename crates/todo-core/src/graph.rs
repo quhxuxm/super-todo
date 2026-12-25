@@ -5,7 +5,8 @@
 //! must form a DAG (no self loops, no cycles) and completed tasks may only
 //! depend on completed tasks.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -1336,6 +1337,388 @@ pub fn layout_graph_positions_sized(
     }
 }
 
+/// Clearance kept between an automatically routed dependency line and the
+/// border of every task card.
+pub const ROUTE_CLEARANCE: f32 = 10.0;
+
+/// Axis-aligned rectangle of a drawn graph node (a task card or an external
+/// project node), in canvas coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RouteBox {
+    pub id: i64,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl RouteSide {
+    const ALL: [RouteSide; 4] = [
+        RouteSide::Right,
+        RouteSide::Left,
+        RouteSide::Bottom,
+        RouteSide::Top,
+    ];
+
+    fn normal(self) -> (f32, f32) {
+        match self {
+            RouteSide::Left => (-1.0, 0.0),
+            RouteSide::Right => (1.0, 0.0),
+            RouteSide::Top => (0.0, -1.0),
+            RouteSide::Bottom => (0.0, 1.0),
+        }
+    }
+
+    fn border(self, b: RouteBox) -> (f32, f32) {
+        match self {
+            RouteSide::Left => (b.x, b.y + b.height / 2.0),
+            RouteSide::Right => (b.x + b.width, b.y + b.height / 2.0),
+            RouteSide::Top => (b.x + b.width / 2.0, b.y),
+            RouteSide::Bottom => (b.x + b.width / 2.0, b.y + b.height),
+        }
+    }
+
+    fn port(self, b: RouteBox) -> (f32, f32) {
+        let (nx, ny) = self.normal();
+        let (x, y) = self.border(b);
+        (x + nx * ROUTE_CLEARANCE, y + ny * ROUTE_CLEARANCE)
+    }
+}
+
+type InflatedBox = (i64, f32, f32, f32, f32);
+
+fn inside_inflated(point: (f32, f32), box_rect: InflatedBox) -> bool {
+    let (_, x, y, width, height) = box_rect;
+    let eps = 0.01;
+    point.0 > x + eps
+        && point.0 < x + width - eps
+        && point.1 > y + eps
+        && point.1 < y + height - eps
+}
+
+fn sorted_unique(mut coords: Vec<f32>) -> Vec<f32> {
+    coords.sort_by(|a, b| a.total_cmp(b));
+    let mut result = Vec::with_capacity(coords.len());
+    for value in coords {
+        if !value.is_finite() {
+            continue;
+        }
+        if result.last().is_none_or(|&last| value - last >= 0.5) {
+            result.push(value);
+        }
+    }
+    result
+}
+
+fn grid_index(coords: &[f32], value: f32) -> Option<usize> {
+    coords.iter().position(|&coord| (coord - value).abs() < 0.5)
+}
+
+/// Sparse orthogonal grid whose lines run along every card's inflated border
+/// and center. Segments running strictly inside any inflated card are blocked,
+/// while segments along the clearance boundary stay open.
+struct RouteGrid {
+    xs: Vec<f32>,
+    ys: Vec<f32>,
+    /// Segment from `(ix, iy)` to `(ix + 1, iy)`.
+    blocked_right: Vec<bool>,
+    /// Segment from `(ix, iy)` to `(ix, iy + 1)`.
+    blocked_down: Vec<bool>,
+    inflated: Vec<InflatedBox>,
+}
+
+impl RouteGrid {
+    fn new(boxes: &[RouteBox]) -> Self {
+        let c = ROUTE_CLEARANCE;
+        let mut xs = Vec::with_capacity(boxes.len() * 3);
+        let mut ys = Vec::with_capacity(boxes.len() * 3);
+        let mut inflated = Vec::with_capacity(boxes.len());
+        for b in boxes {
+            xs.push(b.x - c);
+            xs.push(b.x + b.width / 2.0);
+            xs.push(b.x + b.width + c);
+            ys.push(b.y - c);
+            ys.push(b.y + b.height / 2.0);
+            ys.push(b.y + b.height + c);
+            inflated.push((b.id, b.x - c, b.y - c, b.width + 2.0 * c, b.height + 2.0 * c));
+        }
+        let xs = sorted_unique(xs);
+        let ys = sorted_unique(ys);
+        let nx = xs.len();
+        let ny = ys.len();
+        if nx < 2 || ny < 2 {
+            return RouteGrid {
+                xs,
+                ys,
+                blocked_right: Vec::new(),
+                blocked_down: Vec::new(),
+                inflated,
+            };
+        }
+        let eps = 0.01;
+        let mut blocked_right = vec![false; (nx.saturating_sub(1)) * ny];
+        let mut blocked_down = vec![false; nx * (ny.saturating_sub(1))];
+        for (iy, &y) in ys.iter().enumerate() {
+            for ix in 0..nx.saturating_sub(1) {
+                let (x1, x2) = (xs[ix], xs[ix + 1]);
+                blocked_right[iy * (nx - 1) + ix] = inflated.iter().any(|&(_, ox, oy, ow, oh)| {
+                    y > oy + eps && y < oy + oh - eps && x2 > ox + eps && x1 < ox + ow - eps
+                });
+            }
+        }
+        for (ix, &x) in xs.iter().enumerate() {
+            for iy in 0..ny.saturating_sub(1) {
+                let (y1, y2) = (ys[iy], ys[iy + 1]);
+                blocked_down[iy * nx + ix] = inflated.iter().any(|&(_, ox, oy, ow, oh)| {
+                    x > ox + eps && x < ox + ow - eps && y2 > oy + eps && y1 < oy + oh - eps
+                });
+            }
+        }
+        RouteGrid {
+            xs,
+            ys,
+            blocked_right,
+            blocked_down,
+            inflated,
+        }
+    }
+
+    fn port_available(&self, side: RouteSide, b: RouteBox) -> bool {
+        let port = side.port(b);
+        !self
+            .inflated
+            .iter()
+            .any(|&obstacle| obstacle.0 != b.id && inside_inflated(port, obstacle))
+    }
+
+    /// Finds the lowest-cost orthogonal path between two grid points using A*
+    /// with a bend penalty. Cost ties are broken deterministically by cell id.
+    fn search(&self, start: (usize, usize), goal: (usize, usize)) -> Option<Vec<(f32, f32)>> {
+        let nx = self.xs.len();
+        let ny = self.ys.len();
+        if nx == 0 || ny == 0 {
+            return None;
+        }
+        const TURN_PENALTY: f32 = 24.0;
+        let goal_point = (self.xs[goal.0], self.ys[goal.1]);
+        let heuristic = |ix: usize, iy: usize| {
+            (self.xs[ix] - goal_point.0).abs() + (self.ys[iy] - goal_point.1).abs()
+        };
+        let cell_count = nx * ny;
+        let mut costs = vec![f32::INFINITY; cell_count * 3];
+        let mut parents = vec![usize::MAX; cell_count * 3];
+        let start_state = (start.1 * nx + start.0) * 3;
+        let goal_cell = goal.1 * nx + goal.0;
+        costs[start_state] = 0.0;
+        let mut open = BinaryHeap::new();
+        open.push(Reverse((Cost(heuristic(start.0, start.1)), start_state)));
+
+        let mut found = None;
+        while let Some(Reverse((_, state))) = open.pop() {
+            let cell = state / 3;
+            let dir = state % 3;
+            let current_cost = costs[state];
+            if current_cost.is_infinite() {
+                continue;
+            }
+            if cell == goal_cell {
+                found = Some(state);
+                break;
+            }
+            let ix = cell % nx;
+            let iy = cell / nx;
+            let mut neighbors = Vec::with_capacity(4);
+            if ix + 1 < nx && !self.blocked_right[iy * (nx - 1) + ix] {
+                neighbors.push(((ix + 1, iy), 1));
+            }
+            if ix > 0 && !self.blocked_right[iy * (nx - 1) + ix - 1] {
+                neighbors.push(((ix - 1, iy), 1));
+            }
+            if iy + 1 < ny && !self.blocked_down[iy * nx + ix] {
+                neighbors.push(((ix, iy + 1), 2));
+            }
+            if iy > 0 && !self.blocked_down[(iy - 1) * nx + ix] {
+                neighbors.push(((ix, iy - 1), 2));
+            }
+            for ((next_ix, next_iy), next_dir) in neighbors {
+                let step =
+                    (self.xs[next_ix] - self.xs[ix]).abs() + (self.ys[next_iy] - self.ys[iy]).abs();
+                let turn = if dir != 0 && dir != next_dir {
+                    TURN_PENALTY
+                } else {
+                    0.0
+                };
+                let next_cost = current_cost + step + turn;
+                let next_state = (next_iy * nx + next_ix) * 3 + next_dir;
+                if next_cost + 1e-3 < costs[next_state] {
+                    costs[next_state] = next_cost;
+                    parents[next_state] = state;
+                    open.push(Reverse((
+                        Cost(next_cost + heuristic(next_ix, next_iy)),
+                        next_state,
+                    )));
+                }
+            }
+        }
+        let Some(mut state) = found else {
+            return None;
+        };
+        let mut points = Vec::new();
+        loop {
+            let cell = state / 3;
+            points.push((self.xs[cell % nx], self.ys[cell / nx]));
+            let parent = parents[state];
+            if parent == usize::MAX {
+                break;
+            }
+            state = parent;
+        }
+        points.reverse();
+        Some(points)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Cost(f32);
+
+impl Eq for Cost {}
+
+impl PartialOrd for Cost {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Cost {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+fn simplify_polyline(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut compact: Vec<(f32, f32)> = Vec::with_capacity(points.len());
+    for &point in points {
+        if let Some(&last) = compact.last() {
+            if (point.0 - last.0).abs() < 0.5 && (point.1 - last.1).abs() < 0.5 {
+                continue;
+            }
+        }
+        compact.push(point);
+    }
+    let mut result = Vec::with_capacity(compact.len());
+    for (index, &point) in compact.iter().enumerate() {
+        if index == 0 || index + 1 == compact.len() {
+            result.push(point);
+            continue;
+        }
+        let previous = compact[index - 1];
+        let next = compact[index + 1];
+        let cross = (point.0 - previous.0) * (next.1 - point.1)
+            - (point.1 - previous.1) * (next.0 - point.0);
+        if cross.abs() > 0.1 {
+            result.push(point);
+        }
+    }
+    result
+}
+
+fn route_side_pairs(from: RouteBox, to: RouteBox) -> Vec<(RouteSide, RouteSide)> {
+    let dx = (to.x + to.width / 2.0) - (from.x + from.width / 2.0);
+    let dy = (to.y + to.height / 2.0) - (from.y + from.height / 2.0);
+    let mut pairs = Vec::with_capacity(16);
+    for &from_side in &RouteSide::ALL {
+        for &to_side in &RouteSide::ALL {
+            let from_normal = from_side.normal();
+            let to_normal = to_side.normal();
+            let aligned = (from_normal.0 * dx + from_normal.1 * dy > 0.0) as usize
+                + (to_normal.0 * dx + to_normal.1 * dy < 0.0) as usize;
+            let away = 2 - aligned;
+            let first = from_side.port(from);
+            let last = to_side.port(to);
+            let span = (first.0 - last.0).abs() + (first.1 - last.1).abs();
+            pairs.push((away, span, from_side, to_side));
+        }
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    pairs
+        .into_iter()
+        .map(|(_, _, from_side, to_side)| (from_side, to_side))
+        .collect()
+}
+
+/// Routes every `(edge_key, from_id, to_id)` against the same set of cards,
+/// returning bend points for edges that need a detour. Points are in canvas
+/// coordinates: the first sits just outside `from_id`'s border along its exit
+/// normal, and the last just outside `to_id`'s border along its entry normal.
+/// Edges that already have a clear direct line get an empty bend list.
+pub fn route_all_edge_bends(
+    edges: &[(String, i64, i64)],
+    boxes: &[RouteBox],
+) -> HashMap<String, Vec<(f32, f32)>> {
+    let mut result = HashMap::new();
+    if edges.is_empty() || boxes.len() < 2 {
+        return result;
+    }
+    let by_id: HashMap<i64, RouteBox> = boxes.iter().map(|b| (b.id, *b)).collect();
+    let grid = RouteGrid::new(boxes);
+    for (key, from_id, to_id) in edges {
+        let (Some(&from), Some(&to)) = (by_id.get(from_id), by_id.get(to_id)) else {
+            continue;
+        };
+        if from_id == to_id {
+            continue;
+        }
+        let mut bends = Vec::new();
+        for (from_side, to_side) in route_side_pairs(from, to) {
+            if !grid.port_available(from_side, from) || !grid.port_available(to_side, to) {
+                continue;
+            }
+            let (Some(start_ix), Some(goal_ix)) = (
+                grid_index(&grid.xs, from_side.port(from).0),
+                grid_index(&grid.xs, to_side.port(to).0),
+            ) else {
+                continue;
+            };
+            let (Some(start_iy), Some(goal_iy)) = (
+                grid_index(&grid.ys, from_side.port(from).1),
+                grid_index(&grid.ys, to_side.port(to).1),
+            ) else {
+                continue;
+            };
+            let Some(path) = grid.search((start_ix, start_iy), (goal_ix, goal_iy)) else {
+                continue;
+            };
+            let mut full = Vec::with_capacity(path.len() + 2);
+            full.push(from_side.border(from));
+            full.extend(path);
+            full.push(to_side.border(to));
+            let simplified = simplify_polyline(&full);
+            bends = if simplified.len() <= 2 {
+                Vec::new()
+            } else {
+                simplified[1..simplified.len() - 1].to_vec()
+            };
+            break;
+        }
+        result.insert(key.clone(), bends);
+    }
+    result
+}
+
+/// Finds an obstacle-free list of bend points between two nodes.
+pub fn route_edge_bends(from_id: i64, to_id: i64, boxes: &[RouteBox]) -> Vec<(f32, f32)> {
+    let mut routes = route_all_edge_bends(&[("edge".to_string(), from_id, to_id)], boxes);
+    routes.remove("edge").unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1839,6 +2222,264 @@ mod tests {
         sizes.insert(6, (280.0, 210.0));
         let positions = layout_graph_positions_sized(&ids, &edges, GraphMode::Star, &sizes);
         layout_with_sizes_no_overlap(&sizes, &positions);
+    }
+
+    fn route_box(id: i64, x: f32, y: f32, width: f32, height: f32) -> RouteBox {
+        RouteBox {
+            id,
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn segment_hits_box(a: (f32, f32), b: (f32, f32), box_rect: RouteBox) -> bool {
+        let x1 = a.0.min(b.0);
+        let x2 = a.0.max(b.0);
+        let y1 = a.1.min(b.1);
+        let y2 = a.1.max(b.1);
+        let eps = 0.5;
+        let right = box_rect.x + box_rect.width;
+        let bottom = box_rect.y + box_rect.height;
+        if (a.0 - b.0).abs() < eps {
+            // Vertical segment.
+            x1 > box_rect.x + eps
+                && x1 < right - eps
+                && y2 > box_rect.y + eps
+                && y1 < bottom - eps
+        } else if (a.1 - b.1).abs() < eps {
+            // Horizontal segment.
+            y1 > box_rect.y + eps
+                && y1 < bottom - eps
+                && x2 > box_rect.x + eps
+                && x1 < right - eps
+        } else {
+            // Direct diagonal fallback: sample the segment.
+            (0..=40).any(|step| {
+                let t = step as f32 / 40.0;
+                let x = a.0 + (b.0 - a.0) * t;
+                let y = a.1 + (b.1 - a.1) * t;
+                x > box_rect.x + eps
+                    && x < right - eps
+                    && y > box_rect.y + eps
+                    && y < bottom - eps
+            })
+        }
+    }
+
+    fn assert_route_clear(
+        from: RouteBox,
+        to: RouteBox,
+        bends: &[(f32, f32)],
+        boxes: &[RouteBox],
+    ) {
+        let mut points = Vec::new();
+        let start = bends
+            .first()
+            .map(|&first| {
+                let center = (from.x + from.width / 2.0, from.y + from.height / 2.0);
+                let dx = first.0 - center.0;
+                let dy = first.1 - center.1;
+                if dx.abs() * from.height >= dy.abs() * from.width {
+                    if dx >= 0.0 {
+                        RouteSide::Right.border(from)
+                    } else {
+                        RouteSide::Left.border(from)
+                    }
+                } else if dy >= 0.0 {
+                    RouteSide::Bottom.border(from)
+                } else {
+                    RouteSide::Top.border(from)
+                }
+            })
+            .unwrap_or((from.x + from.width / 2.0, from.y + from.height / 2.0));
+        let end = bends
+            .last()
+            .map(|&last| {
+                let center = (to.x + to.width / 2.0, to.y + to.height / 2.0);
+                let dx = last.0 - center.0;
+                let dy = last.1 - center.1;
+                if dx.abs() * to.height >= dy.abs() * to.width {
+                    if dx >= 0.0 {
+                        RouteSide::Right.border(to)
+                    } else {
+                        RouteSide::Left.border(to)
+                    }
+                } else if dy >= 0.0 {
+                    RouteSide::Bottom.border(to)
+                } else {
+                    RouteSide::Top.border(to)
+                }
+            })
+            .unwrap_or((to.x + to.width / 2.0, to.y + to.height / 2.0));
+        points.push(start);
+        points.extend(bends.iter().copied());
+        points.push(end);
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            assert!(a.0.is_finite() && a.1.is_finite() && b.0.is_finite() && b.1.is_finite());
+            for obstacle in boxes {
+                if obstacle.id == from.id || obstacle.id == to.id {
+                    continue;
+                }
+                assert!(
+                    !segment_hits_box(a, b, *obstacle),
+                    "segment {:?} -> {:?} crosses box {:?} (bends {:?})",
+                    a,
+                    b,
+                    obstacle,
+                    bends
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn routed_edge_detours_around_an_intermediate_card() {
+        let boxes = vec![
+            route_box(1, 0.0, 0.0, NODE_WIDTH, NODE_HEIGHT),
+            route_box(2, 322.0, 0.0, NODE_WIDTH, NODE_HEIGHT),
+            route_box(3, 644.0, 0.0, NODE_WIDTH, NODE_HEIGHT),
+        ];
+        let bends = route_edge_bends(1, 3, &boxes);
+        assert!(!bends.is_empty(), "a straight line would cross card 2");
+        assert_route_clear(boxes[0], boxes[2], &bends, &boxes);
+        assert_eq!(bends, route_edge_bends(1, 3, &boxes));
+    }
+
+    #[test]
+    fn routed_edges_avoid_every_card_in_a_dense_graph() {
+        let ids = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let edges = vec![
+            edge(2, 1),
+            edge(3, 1),
+            edge(4, 2),
+            edge(4, 3),
+            edge(5, 4),
+            edge(6, 5),
+            edge(7, 6),
+            edge(8, 7),
+            edge(8, 2),
+            edge(6, 1),
+        ];
+        for mode in GraphMode::ALL {
+            let positions = layout_graph_positions(&ids, &edges, mode);
+            let boxes: Vec<RouteBox> = positions
+                .points
+                .iter()
+                .map(|point| {
+                    route_box(
+                        point.todo_id,
+                        point.x,
+                        point.y,
+                        NODE_WIDTH,
+                        NODE_HEIGHT,
+                    )
+                })
+                .collect();
+            let inputs: Vec<(String, i64, i64)> = edges
+                .iter()
+                .map(|e| (format!("edge-{}-{}", e.todo_id, e.depends_on_id), e.depends_on_id, e.todo_id))
+                .collect();
+            let routes = route_all_edge_bends(&inputs, &boxes);
+            assert_eq!(routes.len(), edges.len(), "{mode:?}");
+            let by_id: HashMap<i64, RouteBox> = boxes.iter().map(|b| (b.id, *b)).collect();
+            for (key, from_id, to_id) in &inputs {
+                let bends = &routes[key];
+                assert_route_clear(by_id[from_id], by_id[to_id], bends, &boxes);
+            }
+        }
+    }
+
+    #[test]
+    fn routed_edges_keep_clearance_from_obstacles() {
+        let boxes = vec![
+            route_box(1, 0.0, 0.0, NODE_WIDTH, NODE_HEIGHT),
+            route_box(2, 322.0, 0.0, NODE_WIDTH, NODE_HEIGHT),
+            route_box(3, 644.0, 0.0, NODE_WIDTH, NODE_HEIGHT),
+            route_box(4, 322.0, 138.0, NODE_WIDTH, NODE_HEIGHT),
+        ];
+        let bends = route_edge_bends(1, 3, &boxes);
+        assert!(!bends.is_empty());
+        assert_route_clear(boxes[0], boxes[2], &bends, &boxes);
+        // Every bend stays outside every card's inflated clearance box.
+        for &point in &bends {
+            for obstacle in &boxes {
+                assert!(!inside_inflated(
+                    point,
+                    (
+                        obstacle.id,
+                        obstacle.x - ROUTE_CLEARANCE,
+                        obstacle.y - ROUTE_CLEARANCE,
+                        obstacle.width + 2.0 * ROUTE_CLEARANCE,
+                        obstacle.height + 2.0 * ROUTE_CLEARANCE,
+                    )
+                ));
+            }
+        }
+        // Backward and upward edges also find a clear route.
+        let backward = route_edge_bends(3, 1, &boxes);
+        assert!(!backward.is_empty());
+        assert_route_clear(boxes[2], boxes[0], &backward, &boxes);
+    }
+
+    #[test]
+    fn routed_edges_respect_enlarged_card_sizes() {
+        let ids = vec![1, 2, 3, 4, 5, 6];
+        let edges = vec![
+            edge(2, 1),
+            edge(3, 1),
+            edge(4, 2),
+            edge(4, 3),
+            edge(5, 4),
+            edge(6, 5),
+            edge(6, 1),
+        ];
+        let mut sizes = HashMap::new();
+        sizes.insert(1, (460.0, 270.0));
+        sizes.insert(2, (260.0, 190.0));
+        sizes.insert(3, (390.0, 150.0));
+        sizes.insert(4, (520.0, 410.0));
+        sizes.insert(5, (300.0, 230.0));
+        sizes.insert(6, (280.0, 180.0));
+        for mode in GraphMode::ALL {
+            let positions = layout_graph_positions_sized(&ids, &edges, mode, &sizes);
+            let boxes: Vec<RouteBox> = positions
+                .points
+                .iter()
+                .map(|point| {
+                    let (width, height) = sizes[&point.todo_id];
+                    route_box(point.todo_id, point.x, point.y, width, height)
+                })
+                .collect();
+            let inputs: Vec<(String, i64, i64)> = edges
+                .iter()
+                .map(|e| {
+                    (
+                        format!("edge-{}-{}", e.todo_id, e.depends_on_id),
+                        e.depends_on_id,
+                        e.todo_id,
+                    )
+                })
+                .collect();
+            let routes = route_all_edge_bends(&inputs, &boxes);
+            let by_id: HashMap<i64, RouteBox> = boxes.iter().map(|b| (b.id, *b)).collect();
+            for (key, from_id, to_id) in &inputs {
+                assert_route_clear(by_id[from_id], by_id[to_id], &routes[key], &boxes);
+            }
+        }
+    }
+
+    #[test]
+    fn routed_edge_without_obstacles_has_no_bends() {
+        let boxes = vec![
+            route_box(1, 0.0, 0.0, NODE_WIDTH, NODE_HEIGHT),
+            route_box(2, 322.0, 0.0, NODE_WIDTH, NODE_HEIGHT),
+        ];
+        assert!(route_edge_bends(1, 2, &boxes).is_empty());
+        assert!(route_edge_bends(99, 2, &boxes).is_empty());
+        assert!(route_edge_bends(1, 1, &boxes).is_empty());
     }
 
 }

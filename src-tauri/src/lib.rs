@@ -43,6 +43,8 @@ struct AppState {
     data_dir: PathBuf,
     /// Default platform data folder, kept so the storage dialog can reset.
     default_data_dir: PathBuf,
+    /// Default folder for downloaded auto-update packages.
+    default_update_download_dir: PathBuf,
     /// Persisted settings such as the selected SQLite folder.
     settings: Mutex<storage::AppSettings>,
     /// Used to refresh OS reminders after a mutation. Absent in mock IPC tests.
@@ -932,6 +934,7 @@ pub fn run() {
                 storage::AppSettings::load(storage::AppSettings::config_path(&config_dir));
             let data_dir = storage::resolve_data_dir(&default_data_dir, settings.sqlite_dir());
             std::fs::create_dir_all(&data_dir)?;
+            let default_update_download_dir = updater::default_update_download_dir(app.handle());
             let database = Arc::new(Mutex::new(
                 Database::open(storage::db_file(&data_dir))
                     .map_err(std::io::Error::other)?,
@@ -950,6 +953,7 @@ pub fn run() {
                 sync_gate: tokio::sync::Mutex::new(()),
                 data_dir,
                 default_data_dir,
+                default_update_download_dir,
                 settings: Mutex::new(settings),
                 app_handle: Some(app.handle().clone()),
                 mcp: Mutex::new(McpRuntime {
@@ -1018,6 +1022,9 @@ pub fn run() {
             updater::check_update,
             updater::install_update,
             updater::update_progress,
+            updater::update_get_download_location,
+            updater::update_choose_download_directory,
+            updater::update_save_download_location,
             updater::relaunch_app,
             sqlite_get_location,
             sqlite_save_location,

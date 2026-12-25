@@ -163,7 +163,8 @@ jobs:
             exit 1
           fi
           CERT_FILE="$RUNNER_TEMP/apple-signing-cert.p12"
-          if ! printf '%s' "$APPLE_CERTIFICATE" | tr -d '[:space:]' | base64 --decode > "$CERT_FILE"; then
+          CLEAN_CERT="$(printf '%s' "$APPLE_CERTIFICATE" | tr -d '[:space:]')"
+          if ! printf '%s' "$CLEAN_CERT" | base64 --decode > "$CERT_FILE"; then
             echo "::error::APPLE_CERTIFICATE is not valid base64. Re-run ./scripts/setup-signing.sh to regenerate the secrets."
             exit 1
           fi
@@ -171,6 +172,10 @@ jobs:
             echo "::error::APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD failed PKCS#12 validation. Re-run ./scripts/setup-signing.sh to regenerate the secrets."
             exit 1
           fi
+          # Only export certificate vars when actually configured: Tauri checks
+          # var_os("APPLE_CERTIFICATE") and treats an empty string as a cert.
+          printf 'APPLE_CERTIFICATE<<CERT_EOF\n%s\nCERT_EOF\n' "$CLEAN_CERT" >> "$GITHUB_ENV"
+          printf 'APPLE_CERTIFICATE_PASSWORD<<PASS_EOF\n%s\nPASS_EOF\n' "$APPLE_CERTIFICATE_PASSWORD" >> "$GITHUB_ENV"
           if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
             echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
           fi
@@ -181,12 +186,14 @@ jobs:
           echo "APPLE_API_ISSUER=$APPLE_API_ISSUER" >> "$GITHUB_ENV"
           echo "APPLE_API_KEY_PATH=$KEY_FILE" >> "$GITHUB_ENV"
 
+      # APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD are intentionally NOT
+      # listed here: an unset secret becomes an empty string, and Tauri treats
+      # Some("") as a certificate to import. The prepare step exports them via
+      # $GITHUB_ENV only when real Apple Developer secrets are configured.
       - name: Build signed desktop bundles
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
         run: cargo tauri build --target ${{ matrix.target }}
 
       - name: Collect updater artifacts
@@ -216,6 +223,16 @@ jobs:
           if [ -d "$BASE/rpm" ]; then
             find "$BASE/rpm" -maxdepth 1 -type f \( -name "*.rpm" -o -name "*.rpm.sig" \) -exec cp {} "$DEST/" \;
           fi
+          # gh release upload replaces spaces with dots in asset names. Normalize
+          # here so the uploaded artifacts match the URLs written into latest.json.
+          for file in "$DEST"/*; do
+            [ -f "$file" ] || continue
+            base=$(basename "$file")
+            safe=${base// /\.}
+            if [ "$safe" != "$base" ]; then
+              mv "$file" "$DEST/$safe"
+            fi
+          done
           find "$DEST" -maxdepth 1 -type f -print
 
       - uses: actions/upload-artifact@v4
@@ -251,12 +268,18 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - uses: android-actions/setup-android@v3
-
       - name: Install Android SDK platform and NDK
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --install "platforms;android-37.0" "build-tools;37.0.0" "ndk;28.2.13676358"
+          # ubuntu-latest ships Android SDK + cmdline-tools; setup-android@v3
+          # fails trying to install the removed `tools` package.
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools" \
+              -maxdepth 3 -type f -name sdkmanager | sort -V | tail -n 1)"
+          fi
+          [ -n "$SDKMANAGER" ] || { echo "::error::sdkmanager not found"; exit 1; }
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "platforms;android-37.0" "build-tools;37.0.0" "ndk;28.2.13676358"
 
       - name: Install Dioxus CLI
         run: cargo install dioxus-cli --version 0.7.12 --locked
@@ -292,6 +315,16 @@ jobs:
           APK="src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk"
           [ -f "$APK" ] || { echo "::error::Release APK not found at $APK"; exit 1; }
           cp "$APK" "$DEST/Super.Todo_${VERSION}_android-universal.apk"
+          # gh release upload replaces spaces with dots in asset names. Normalize
+          # here so the uploaded artifacts match the URLs written into latest.json.
+          for file in "$DEST"/*; do
+            [ -f "$file" ] || continue
+            base=$(basename "$file")
+            safe=${base// /\.}
+            if [ "$safe" != "$base" ]; then
+              mv "$file" "$DEST/$safe"
+            fi
+          done
           find "$DEST" -maxdepth 1 -type f -print
 
       - uses: actions/upload-artifact@v4
@@ -306,6 +339,10 @@ jobs:
     if: needs.version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           name: macos-aarch64
@@ -326,9 +363,69 @@ jobs:
           name: android
           path: dist/android
 
+      - name: Generate release notes
+        id: notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          # Reuse hand-written notes when republishing an existing release.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            existing=$(gh release view "$TAG" --json body -q '.body // ""')
+            if [ -n "$(printf '%s' "$existing" | tr -d '[:space:]')" ]; then
+              printf '%s\n' "$existing" > release-notes.md
+              echo "Using existing release notes for $TAG"
+              exit 0
+            fi
+          fi
+
+          end="$TAG"
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            end="HEAD"
+          fi
+          prev=$(git tag --merged "$end" --sort=-v:refname | awk -v t="$TAG" '$0 != t { print; exit }')
+          if [ -n "$prev" ]; then
+            range="${prev}..${end}"
+            footer="完整变更：https://github.com/$GITHUB_REPOSITORY/compare/$prev...$TAG"
+          else
+            range="$end"
+            footer="https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+          fi
+
+          python3 - "$range" "$footer" <<'PY' > release-notes.md
+          import subprocess, sys
+          range_spec, footer = sys.argv[1], sys.argv[2]
+          lines = subprocess.check_output(
+              ["git", "log", "--no-merges", "--format=%h %s", range_spec], text=True
+          ).splitlines()
+          items = []
+          for line in lines:
+              _, _, subject = line.partition(" ")
+              if subject.startswith("chore: release v"):
+                  continue
+              items.append(f"- {subject}")
+          if items:
+              print("\n".join(items[:40]))
+              if len(items) > 40:
+                  print(f"- …及其他 {len(items) - 40} 项变更")
+          else:
+              print("- 常规维护与问题修复")
+          print()
+          print(footer)
+          PY
+          echo "Generated release notes for $TAG:"
+          cat release-notes.md
+          {
+            echo "RELEASE_NOTES<<EOF_RELEASE_NOTES"
+            cat release-notes.md
+            echo "EOF_RELEASE_NOTES"
+          } >> "$GITHUB_ENV"
+
       - name: Build latest.json and assemble release assets
         env:
-          GITHUB_REF_NAME: ${{ needs.version.outputs.tag }}
+          # GITHUB_* default env vars cannot be overridden by step env in Actions.
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
         run: |
           python3 - <<'PY'
           import datetime, json, os, pathlib, shutil, urllib.parse
@@ -337,7 +434,7 @@ jobs:
           root.mkdir(exist_ok=True)
           for path in pathlib.Path("dist").rglob("*"):
               if path.is_file():
-                  shutil.copy2(path, root / path.name)
+                  shutil.copy2(path, root / path.name.replace(" ", "."))
 
           def first(pattern, contains=None):
               matches = [
@@ -348,7 +445,7 @@ jobs:
                   matches = [path for path in matches if contains in path.name]
               return matches[0] if matches else None
 
-          tag = os.environ["GITHUB_REF_NAME"]
+          tag = os.environ["RELEASE_TAG"]
           version = tag.lstrip("v")
           repo = os.environ.get("GITHUB_REPOSITORY", "quhxuxm/super-todo")
           stamp = (
@@ -413,5 +510,5 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
           else
-            gh release create "$TAG" release-assets/* --title "Super Todo $TAG" --generate-notes
+            gh release create "$TAG" release-assets/* --title "Super Todo $TAG" --notes-file release-notes.md
           fi
