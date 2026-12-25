@@ -2043,6 +2043,43 @@ html:has(.android-shell) {
     color: var(--a-accent);
 }
 
+.a-note-rich table {
+    width: 100%;
+    max-width: 100%;
+    margin: 8px 0;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-size: 12.5px;
+}
+
+.a-note-rich th,
+.a-note-rich td {
+    min-width: 0;
+    padding: 6px 8px;
+    border: 1px solid var(--a-line);
+    text-align: left;
+    vertical-align: top;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+}
+
+.a-note-rich th {
+    background: var(--a-surface-2);
+    font-weight: 700;
+}
+
+.a-note-rich td p,
+.a-note-rich th p,
+.a-note-rich td div,
+.a-note-rich th div {
+    margin: 0 0 4px;
+}
+
+.a-note-rich td > :last-child,
+.a-note-rich th > :last-child {
+    margin-bottom: 0;
+}
+
 .a-dep-block {
     margin-bottom: 14px;
 }

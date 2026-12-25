@@ -152,10 +152,76 @@ fn skip_content_tag(name: &str) -> bool {
     )
 }
 
+/// Recover escaped table tags from notes that were imported or edited by an
+/// older build, so they render as a table instead of literal `<td>` / `<tr>`
+/// text. Code blocks are left untouched.
+fn decode_escaped_table_tags(input: &str) -> String {
+    const TABLE_TAGS: [&str; 8] = [
+        "table", "thead", "tbody", "tfoot", "tr", "th", "td", "caption",
+    ];
+    if !input.to_ascii_lowercase().contains("&lt;table") {
+        return input.to_string();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut code_depth = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '<' {
+            let mut j = i + 1;
+            let closing = chars.get(j) == Some(&'/');
+            if closing {
+                j += 1;
+            }
+            let start = j;
+            while j < chars.len() && chars[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            let name: String = chars[start..j].iter().collect();
+            if name.eq_ignore_ascii_case("pre") || name.eq_ignore_ascii_case("code") {
+                if closing {
+                    code_depth = code_depth.saturating_sub(1);
+                } else {
+                    code_depth += 1;
+                }
+            }
+        }
+        if code_depth == 0
+            && chars.get(i..i + 4) == Some(&['&', 'l', 't', ';'][..])
+        {
+            let mut j = i + 4;
+            let closing = chars.get(j) == Some(&'/');
+            if closing {
+                j += 1;
+            }
+            let start = j;
+            while j < chars.len() && chars[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            let name: String = chars[start..j].iter().collect();
+            if TABLE_TAGS.contains(&name.to_ascii_lowercase().as_str())
+                && chars.get(j..j + 4) == Some(&['&', 'g', 't', ';'][..])
+            {
+                out.push('<');
+                if closing {
+                    out.push('/');
+                }
+                out.push_str(&name.to_ascii_lowercase());
+                out.push('>');
+                i = j + 4;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 /// Removes markup that the notes editor never produces. The result is safe to
 /// hand to `dangerous_inner_html` and to re-insert into the contenteditable.
 pub fn sanitize(input: &str) -> String {
-    let chars: Vec<char> = input.chars().collect();
+    let chars: Vec<char> = decode_escaped_table_tags(input).chars().collect();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     let mut skip_link_close = false;
@@ -521,6 +587,18 @@ mod tests {
             "<table><tr><td>A</td><td>B</td><td rowspan=\"2\">C</td></tr></table>"
         );
         assert!(to_html(&clean).starts_with("<table>"));
+    }
+
+    #[test]
+    fn sanitize_recovers_escaped_table_tags_outside_code_blocks() {
+        let escaped = "&lt;table&gt;&lt;tr&gt;&lt;td&gt;A&lt;/td&gt;&lt;td&gt;B&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;";
+        assert_eq!(
+            sanitize(escaped),
+            "<table><tr><td>A</td><td>B</td></tr></table>"
+        );
+        assert_eq!(plain_text(&sanitize(escaped)), "A B");
+        let code = "<pre>&lt;table&gt;&lt;td&gt;A&lt;/td&gt;&lt;/table&gt;</pre>";
+        assert_eq!(sanitize(code), code);
     }
 
     #[test]
