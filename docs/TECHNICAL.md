@@ -72,7 +72,7 @@ super-todo/
 │   │                          # update_modal / date_field / icons
 │   ├── assets/main.css, android.css  # 桌面与 Android 界面样式
 │   └── public/bridge.js       # Tauri IPC 桥接 + 浏览器预览用 localStorage mock
-├── scripts/                   # release.sh / setup-signing.sh / setup-android-signing.sh / install-macos.sh / build-android-release.* / run-dx.cmd
+├── scripts/                   # release.sh / release.cmd（release.ps1）/ setup-signing.sh / setup-android-signing.sh / install-macos.sh / build-android-release.* / run-dx.cmd
 └── docs/                      # 截图、MCP.md 与本技术文档
 ```
 
@@ -205,14 +205,20 @@ cargo tauri signer generate -w "$HOME/.tauri/super-todo.key" --ci
 ### 全自动发版
 
 ```bash
+# macOS / Linux
 ./scripts/release.sh 0.2.0 "本次更新说明"
 ```
 
-该命令同步三处版本号（`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`frontend/Cargo.toml`）、提交并推送到 `main`。`.github/workflows/release.yml` 检测到 `src-tauri/tauri.conf.json` 的版本尚无对应 GitHub Release 时，会自动创建 `v<version>` 标签，分别在 macOS（`aarch64-apple-darwin`）、Windows（`x86_64-pc-windows-msvc`）、Linux（`x86_64-unknown-linux-gnu`）构建签名，并在 Ubuntu 上构建 Android 自签名 release APK；随后合并三桌面平台的签名与下载地址生成唯一的 `latest.json`，连同 `Super.Todo_<version>_android-universal.apk` 一起发布到 GitHub Release。普通提交不涉及版本变更时不会触发构建；也可在 Actions 页面手动运行 `Release` 工作流重发当前版本。
+```bat
+rem Windows（与 release.sh 行为一致）
+scripts\release.cmd 0.2.0 "本次更新说明"
+```
+
+这两个入口行为一致：都会校验版本号与 `main` 分支、要求工作区干净、确认新版本不同于当前版本，然后同步三处版本号（`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`frontend/Cargo.toml`）、提交并推送到 `main`。脚本本身不进行本地构建，也不要求本地安装签名密钥。`.github/workflows/release.yml` 检测到 `src-tauri/tauri.conf.json` 的版本尚无对应 GitHub Release 时，会自动创建 `v<version>` 标签，分别在 macOS（`aarch64-apple-darwin`）、Windows（`x86_64-pc-windows-msvc`）、Linux（`x86_64-unknown-linux-gnu`）构建签名，并在 Ubuntu 上构建 Android 自签名 release APK；随后合并三桌面平台的签名与下载地址生成唯一的 `latest.json`，连同 `Super.Todo_<version>_android-universal.apk` 一起发布到 GitHub Release。普通提交不涉及版本变更时不会触发构建；也可在 Actions 页面手动运行 `Release` 工作流重发当前版本。
 
 注意：在第一次发布 GitHub Release（并上传 `latest.json`）之前，更新检查会提示无法获取更新信息，这是正常的；发布首个 Release 后即可正常检查更新。
 
-单平台本地构建可直接运行 `cargo tauri build`（Windows 也可用 `scripts\release.cmd` 做本地打包校验）；完整三平台自动更新请使用上面的 `./scripts/release.sh`。
+单平台本地构建请直接运行 `cargo tauri build`（仅用于本地打包校验，不替代全平台自动发版流程）。
 
 ### macOS 代码签名与公证
 

@@ -239,4 +239,5 @@ fi
 echo
 echo "==> Done. Next version bump pushed to main will be built, signed, notarized and published automatically."
 echo "    ./scripts/release.sh <major.minor.patch> [notes]"
+echo "    scripts\\release.cmd <major.minor.patch> [notes]   (Windows)"
 echo "    Workflow: https://github.com/$REPO/actions/workflows/release.yml"
