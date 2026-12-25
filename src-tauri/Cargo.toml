@@ -1,6 +1,6 @@
 [package]
 name = "super-todo"
-version = "0.0.8"
+version = "0.0.9"
 edition = "2021"
 description = "A focused desktop todo app built with Tauri 2, Dioxus and SQLite"
 license = "MIT"
