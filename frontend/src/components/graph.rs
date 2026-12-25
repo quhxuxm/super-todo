@@ -14,8 +14,9 @@ use dioxus::web::WebEventExt;
 use super_todo_core::{
     critical_path, dependency_ancestors, dependency_descendants, direct_dependencies,
     direct_dependents, external_project_links, is_at_risk, layout_graph_positions_sized,
-    project_graph_scope, view_anchor_date, AiTrigger, GraphArrowDirection, GraphMode, GraphPoint,
-    TaskAiAction, TaskAiRun, Todo, TodoDependency, TodoList, NODE_HEIGHT, NODE_WIDTH, ROW_GAP,
+    project_graph_scope, route_all_edge_bends, view_anchor_date, AiTrigger, GraphArrowDirection,
+    GraphMode, GraphPoint, RouteBox, TaskAiAction, TaskAiRun, Todo, TodoDependency, TodoList,
+    NODE_HEIGHT, NODE_WIDTH, ROW_GAP,
 };
 
 use crate::api;
@@ -806,16 +807,25 @@ fn clear_edge_route_bends(
     store_graph_edge_routes(project_id, &edge_routes());
 }
 
-/// Bend points belong to a specific arrangement. Re-layout invalidates all
-/// of them, while each line's chosen style is kept.
-fn clear_all_edge_route_bends(
+/// Replaces every edge's bend points with obstacle-free orthogonal routes for
+/// the current arrangement. Straight polylines are used so the drawn segments
+/// stay exactly on the routed corridors instead of a spline cutting corners
+/// into task cards.
+fn apply_auto_edge_routes(
     mut edge_routes: Signal<HashMap<String, EdgeRoute>>,
     project_id: i64,
+    routed: &HashMap<String, Vec<(f32, f32)>>,
 ) {
     let mut routes = edge_routes();
     for route in routes.values_mut() {
         route.points.clear();
     }
+    for (key, bends) in routed {
+        let entry = routes.entry(key.clone()).or_default();
+        entry.mode = Some(EdgeLineShape::Straight.as_str().to_string());
+        entry.points = bends.clone();
+    }
+    routes.retain(|_, route| route.mode.is_some() || !route.points.is_empty());
     edge_routes.set(routes);
     store_graph_edge_routes(project_id, &edge_routes());
 }
@@ -2237,6 +2247,9 @@ fn GraphCanvasView(
     let mut resize_state = use_signal(|| None::<NodeResize>);
     let mut bend_drag = use_signal(|| None::<BendDrag>);
     let mut edge_routes = use_signal(|| load_stored_edge_routes(project_id));
+    // Set by a re-layout to compute obstacle-free bend points after the new
+    // node positions have been resolved for this render.
+    let mut auto_route_requested = use_signal(|| false);
     let mut drag_before_positions = use_signal(|| None::<HashMap<i64, (f32, f32)>>);
     let mut drag_pointer = use_signal(|| (0.0f64, 0.0f64));
     // Furthest canvas edges reached by drags in this view, in canvas units:
@@ -2326,6 +2339,7 @@ fn GraphCanvasView(
         manual_positions.set(load_stored_positions(project_id));
         node_sizes.set(load_stored_node_sizes(project_id));
         edge_routes.set(load_stored_edge_routes(project_id));
+        auto_route_requested.set(false);
     });
 
     // Restore the saved pan offset once the canvas has mounted and its size is
@@ -2388,6 +2402,7 @@ fn GraphCanvasView(
         manual_positions.set(load_stored_positions(project_id));
         node_sizes.set(load_stored_node_sizes(project_id));
         edge_routes.set(load_stored_edge_routes(project_id));
+        auto_route_requested.set(false);
         if let Some(next) = GraphMode::from_str(&graph_layout_mode()) {
             if graph_mode() != next {
                 graph_mode.set(next);
@@ -2428,6 +2443,7 @@ fn GraphCanvasView(
         manual_positions.set(load_stored_positions(project_id));
         node_sizes.set(load_stored_node_sizes(project_id));
         edge_routes.set(load_stored_edge_routes(project_id));
+        auto_route_requested.set(false);
         selected.set(None);
         multi_selected.set(BTreeSet::new());
         selected_edge.set(None);
@@ -3131,6 +3147,40 @@ fn GraphCanvasView(
             critical: false,
         });
     }
+
+    // After a re-layout, compute obstacle-free bend points from the positions
+    // resolved for this render, so no connector crosses a task card.
+    let auto_route_input = auto_route_requested().then(|| {
+        let boxes: Vec<RouteBox> = positions
+            .iter()
+            .map(|(&id, &(x, y))| {
+                let (width, height) = size_of(id);
+                RouteBox {
+                    id,
+                    x,
+                    y,
+                    width,
+                    height,
+                }
+            })
+            .collect();
+        let edge_inputs: Vec<(String, i64, i64)> = edge_links
+            .iter()
+            .map(|edge| (edge.key.clone(), edge.depends_on_id, edge.todo_id))
+            .collect();
+        (boxes, edge_inputs)
+    });
+    use_effect(move || {
+        if !auto_route_requested() {
+            return;
+        }
+        let Some((boxes, edge_inputs)) = auto_route_input.as_ref() else {
+            return;
+        };
+        let routed = route_all_edge_bends(edge_inputs, boxes);
+        apply_auto_edge_routes(edge_routes, project_id, &routed);
+        auto_route_requested.set(false);
+    });
 
     let routes_snapshot = edge_routes();
     let mut edges: Vec<GraphEdgeView> = Vec::new();
@@ -4306,7 +4356,7 @@ fn GraphCanvasView(
         drag_before_positions.set(None);
         drag_bounds.set((0.0, 0.0, 0.0, 0.0));
         store_graph_positions(project_id, &HashMap::new());
-        clear_all_edge_route_bends(edge_routes, project_id);
+        auto_route_requested.set(true);
         match next {
             GraphMode::Horizontal | GraphMode::Star => center_canvas.set(true),
             GraphMode::Vertical | GraphMode::Tree => scroll_home.set(true),
@@ -4433,7 +4483,7 @@ fn GraphCanvasView(
                             drag_before_positions.set(None);
                             drag_bounds.set((0.0, 0.0, 0.0, 0.0));
                             store_graph_positions(project_id, &HashMap::new());
-                            clear_all_edge_route_bends(edge_routes, project_id);
+                            auto_route_requested.set(true);
                             center_canvas.set(true);
                             if !before_positions.is_empty() {
                                 on_history.call(GraphHistoryChange {
