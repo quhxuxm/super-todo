@@ -967,6 +967,8 @@ pub fn run() {
             notifications::setup_macos();
             #[cfg(target_os = "android")]
             notifications::setup_android_channel(app.handle());
+            #[cfg(target_os = "ios")]
+            notifications::setup_ios_permission(app.handle());
             scheduler.reschedule(app.handle(), &initial_snapshot);
             app.manage(scheduler);
             app.manage(updater::UpdateProgressState::default());

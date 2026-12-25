@@ -13,6 +13,7 @@
 - [自动更新与全自动发版](#自动更新与全自动发版)
 - [环境要求与快速开始](#环境要求与快速开始)
 - [Android 构建](#android-构建)
+- [iOS 构建](#ios-构建)
 - [仅浏览器预览前端](#仅浏览器预览前端)
 - [测试与检查](#测试与检查)
 - [说明](#说明)
@@ -59,7 +60,7 @@ super-todo/
 │   ├── src/tray.rs            # 系统托盘
 │   ├── src/ipc_tests.rs       # Tauri mock IPC 冒烟测试
 │   ├── tauri.conf.json        # 窗口、构建钩子、打包与 updater 配置
-│   └── gen/android/           # Tauri Android 工程
+│   └── gen/                   # Tauri 生成的 Android / iOS 工程（已 gitignore，按需 init）
 ├── frontend/                  # Dioxus 0.7 Web 前端（WASM）
 │   ├── src/main.rs            # 应用状态、事件处理、自动同步与外部变更轮询、Toast
 │   ├── src/api.rs             # 类型化 IPC 调用
@@ -70,7 +71,7 @@ super-todo/
 │   │                          # graph / modals / android / mcp_modal / ai_action_modal /
 │   │                          # sync_modal / storage_modal / theme_modal / language_modal /
 │   │                          # update_modal / date_field / icons
-│   ├── assets/main.css, android.css  # 桌面与 Android 界面样式
+│   ├── assets/main.css, android.css  # 桌面与移动端界面样式
 │   └── public/bridge.js       # Tauri IPC 桥接 + 浏览器预览用 localStorage mock
 ├── scripts/                   # release.sh / release.cmd（release.ps1）/ setup-signing.sh / setup-android-signing.sh / install-macos.sh / build-android-release.* / run-dx.cmd
 └── docs/                      # 截图、MCP.md 与本技术文档
@@ -101,14 +102,15 @@ super-todo/
 
 ## 跨平台支持
 
-应用的全部功能（任务、依赖图谱、GitHub 同步）在四个平台上使用同一套核心代码：
+应用的全部功能（任务、依赖图谱、GitHub 同步）在桌面端与移动端（Android / iOS）使用同一套核心代码：
 
-- 界面：Tauri 2 使用系统 WebView（macOS WKWebView、Windows WebView2、Linux WebKitGTK、Android 系统 WebView），Dioxus 输出标准 WASM/JS/CSS；Android 使用独立的 `AndroidShell` 路由与 `android.css`
-- 数据库：`rusqlite` 使用内置 `bundled` SQLite，不依赖系统 SQLite；快照导出对 Windows 路径分隔符做了归一化；Android 上同样直接使用应用私有目录中的 `super-todo.db`
-- 网络：`reqwest` + `rustls`（ring），不依赖系统 OpenSSL；桌面端与 Android 使用同一套 HTTPS 实现
-- 配置：通过 Tauri 的 `app_data_dir` / `app_config_dir` 获取各平台标准目录；Unix（macOS/Linux/Android）下同步配置文件权限设为 `0600`，Windows 下保存在当前用户配置目录
-- 移动端：Tauri Android 工程位于 `src-tauri/gen/android/`，Manifest 声明了 `INTERNET` 权限，通知权限由 `tauri-plugin-notification` 在启动时申请
-- 打包：桌面端使用 `cargo tauri build`，Android 使用 `cargo tauri android build`
+- 界面：Tauri 2 使用系统 WebView（macOS WKWebView、Windows WebView2、Linux WebKitGTK、Android 系统 WebView、iOS WKWebView），Dioxus 输出标准 WASM/JS/CSS；Android 与 iOS 共用独立的 `AndroidShell` 路由与 `android.css`，`bridge.js` 的 `detectPlatform()` 区分 `android` / `ios` / `desktop`，Rust 侧通过 `api::is_mobile()` / `api::is_ios()` 隐藏桌面专属的 MCP、更新与数据存储位置入口
+- 移动端界面：表单控件统一 `font-size: 16px`，避免 iOS WKWebView 聚焦输入时自动放大页面；主题卡片 `.a-theme-card` 使用 `align-items: stretch`，保证 `<button>` 内的预览在 Chromium 与 WebKit 中都铺满卡片宽度
+- 数据库：`rusqlite` 使用内置 `bundled` SQLite，不依赖系统 SQLite；快照导出对 Windows 路径分隔符做了归一化；Android 与 iOS 上同样直接使用应用私有目录中的 `super-todo.db`
+- 网络：`reqwest` + `rustls`（ring），不依赖系统 OpenSSL；桌面端与移动端使用同一套 HTTPS 实现
+- 配置：通过 Tauri 的 `app_data_dir` / `app_config_dir` 获取各平台标准目录；Unix（macOS/Linux/Android/iOS）下同步配置文件权限设为 `0600`，Windows 下保存在当前用户配置目录
+- 移动端：`src-tauri/gen/android/` 与 `src-tauri/gen/apple/` 分别由 `cargo tauri android init` / `cargo tauri ios init` 生成（已加入 `.gitignore`）；Android Manifest 声明了 `INTERNET` 权限，通知权限由 `tauri-plugin-notification` 在启动时申请（Android 为 `POST_NOTIFICATIONS` 运行时权限，iOS 为本地通知授权弹窗）；两端均使用同一通知插件进行系统本地通知调度
+- 打包：桌面端使用 `cargo tauri build`，Android 使用 `cargo tauri android build`，iOS 使用 `cargo tauri ios build`
 
 | 平台 | 构建依赖 | 默认数据 / 配置目录 | 典型产物 |
 | --- | --- | --- | --- |
@@ -116,8 +118,9 @@ super-todo/
 | Windows | MSVC Build Tools、WebView2 Runtime | `%APPDATA%\com.supertodo.desktop\` | `.msi`、NSIS `.exe` |
 | Linux | `libwebkit2gtk-4.1-dev`、`libgtk-3-dev`、`libayatana-appindicator3-dev`、`librsvg2-dev`、`patchelf` 等（见 Tauri prerequisites） | `~/.local/share/com.supertodo.desktop/`（数据）、`~/.config/com.supertodo.desktop/`（配置） | `.deb`、`.rpm`、`.AppImage`（取决于系统工具） |
 | Android | JDK 17+（已验证 JDK 25）、Android SDK（Platform 37 / Build Tools）、NDK 28、Rust Android targets、Gradle（wrapper 自动下载） | `/data/user/0/com.supertodo.desktop/`（`super-todo.db` 与 `github-sync.json`） | Debug/Release `.apk`、`.aab` |
+| iOS | macOS + Xcode（含 iOS SDK 与模拟器）、Rust iOS targets（`aarch64-apple-ios`、`aarch64-apple-ios-sim`） | 应用沙盒内 `Library/Application Support/com.supertodo.desktop/` | Simulator `.app`、未签名 `.ipa` |
 
-> 本项目在 macOS（Apple Silicon）上完成了桌面打包与真实桌面交互验证，并在 Android 模拟器（API 35）中完成了 APK 构建、安装、运行与 GitHub 请求验证。Windows 与 Linux 版本使用跨平台 API 和依赖，但未在对应系统上实际运行验证，需在对应系统准备环境后执行相同构建命令。
+> 本项目在 macOS（Apple Silicon）上完成了桌面打包与真实桌面交互验证，在 Android 模拟器（API 35）中完成了 APK 构建、安装、运行与 GitHub 请求验证，并在 iOS 模拟器（iPhone 18 Pro / iOS 27.3）中完成了模拟器构建、安装与全 Tab/弹窗交互验证。iOS 端尚未接入自动发版与签名 IPA 发布流程，真机安装需自行配置 Apple 签名。Windows 与 Linux 版本使用跨平台 API 和依赖，但未在对应系统上实际运行验证，需在对应系统准备环境后执行相同构建命令。
 
 ## 数据存储
 
@@ -126,6 +129,7 @@ super-todo/
   - Windows：`%APPDATA%\com.supertodo.desktop\`
   - Linux：`~/.local/share/com.supertodo.desktop/`（数据），`~/.config/com.supertodo.desktop/`（同步配置）
   - Android：`/data/user/0/com.supertodo.desktop/`（应用私有目录，`super-todo.db` 与 `github-sync.json` 位于此处）
+  - iOS：应用沙盒内 `Library/Application Support/com.supertodo.desktop/`（模拟器位于对应模拟器设备的数据容器下）
 - SQLite 表（`SCHEMA_VERSION = 9`）：`lists`、`todos`、`todo_dependencies(todo_id, depends_on_id, created_at)`、`sync_revision`、`app_settings`、`task_ai_actions`、`task_ai_runs`；外键 `ON DELETE CASCADE` 保证删除任务时依赖边与 AI 配置/记录自动清理
   - `lists` 包含 `notes`、`color`、`position`、`created_at`；`todos` 包含 `priority`、`risk_date`、`external`、`completed_at` 等字段
   - `app_settings` 以键值形式保存 `graphState` JSON（节点位置、卡片尺寸、视口与布局等），因此图谱画布状态持久化在 SQLite 中并随 GitHub 备份一起迁移，而不只存在于浏览器 localStorage
@@ -151,7 +155,7 @@ MCP 工具覆盖项目备注与任务 AI 动作：`update_project`、`get_task_a
 
 ## 自动更新与全自动发版
 
-三个桌面平台都使用 Tauri 2 内置 updater：启动时静默检查 GitHub Releases 上的更新 manifest，发现新版本会弹出提示；也可以随时从侧栏「设置 → 检查更新」手动检查。下载的安装包会先用内置公钥验签，通过后写入安装包保存位置，再交给插件安装；macOS / Linux 安装完成后点「立即重启」生效，Windows 的 NSIS / MSI 安装器会自行重启应用。安装包保存位置默认为系统下载目录，可在更新弹窗中修改并持久化到 `app-settings.json` 的 `updateDownloadDir`；设置为空时恢复默认目录，保存前会校验绝对路径、目录创建与可写权限，下载得到的文件保留在目标目录。Android 端不参与此机制，仍通过应用市场或安装包更新。
+三个桌面平台都使用 Tauri 2 内置 updater：启动时静默检查 GitHub Releases 上的更新 manifest，发现新版本会弹出提示；也可以随时从侧栏「设置 → 检查更新」手动检查。下载的安装包会先用内置公钥验签，通过后写入安装包保存位置，再交给插件安装；macOS / Linux 安装完成后点「立即重启」生效，Windows 的 NSIS / MSI 安装器会自行重启应用。安装包保存位置默认为系统下载目录，可在更新弹窗中修改并持久化到 `app-settings.json` 的 `updateDownloadDir`；设置为空时恢复默认目录，保存前会校验绝对路径、目录创建与可写权限，下载得到的文件保留在目标目录。Android 与 iOS 端不参与此机制：Android 通过应用市场或安装包更新，iOS 目前需在 macOS 上本地构建安装。
 
 更新源固定为 GitHub Releases 的 `latest.json`：
 
@@ -214,7 +218,7 @@ rem Windows（与 release.sh 行为一致）
 scripts\release.cmd 0.2.0 "本次更新说明"
 ```
 
-这两个入口行为一致：都会校验版本号与 `main` 分支、要求工作区干净、确认新版本不同于当前版本，然后同步三处版本号（`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`frontend/Cargo.toml`）、提交并推送到 `main`。脚本本身不进行本地构建，也不要求本地安装签名密钥。`.github/workflows/release.yml` 检测到 `src-tauri/tauri.conf.json` 的版本尚无对应 GitHub Release 时，会自动创建 `v<version>` 标签，分别在 macOS（`aarch64-apple-darwin`）、Windows（`x86_64-pc-windows-msvc`）、Linux（`x86_64-unknown-linux-gnu`）构建签名，并在 Ubuntu 上构建 Android 自签名 release APK；随后合并三桌面平台的签名与下载地址生成唯一的 `latest.json`，连同 `Super.Todo_<version>_android-universal.apk` 一起发布到 GitHub Release。普通提交不涉及版本变更时不会触发构建；也可在 Actions 页面手动运行 `Release` 工作流重发当前版本。
+这两个入口行为一致：都会校验版本号与 `main` 分支、要求工作区干净、确认新版本不同于当前版本，然后同步三处版本号（`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`frontend/Cargo.toml`）、提交并推送到 `main`。脚本本身不进行本地构建，也不要求本地安装签名密钥。`.github/workflows/release.yml` 检测到 `src-tauri/tauri.conf.json` 的版本尚无对应 GitHub Release 时，会自动创建 `v<version>` 标签，分别在 macOS（`aarch64-apple-darwin`）、Windows（`x86_64-pc-windows-msvc`）、Linux（`x86_64-unknown-linux-gnu`）构建签名，并在 Ubuntu 上构建 Android 自签名 release APK；随后合并三桌面平台的签名与下载地址生成唯一的 `latest.json`，连同 `Super.Todo_<version>_android-universal.apk` 一起发布到 GitHub Release。iOS 暂未接入该自动发版流程，需按 [iOS 构建](#ios-构建) 本地生成。普通提交不涉及版本变更时不会触发构建；也可在 Actions 页面手动运行 `Release` 工作流重发当前版本。
 
 注意：在第一次发布 GitHub Release（并上传 `latest.json`）之前，更新检查会提示无法获取更新信息，这是正常的；发布首个 Release 后即可正常检查更新。
 
@@ -263,6 +267,7 @@ scripts\release.cmd 0.2.0 "本次更新说明"
 - Tauri CLI 2.x：`cargo install tauri-cli --version "^2"`
 - 平台依赖：macOS 需 Xcode Command Line Tools；Windows 需 MSVC 工具链与 WebView2；Linux 需 WebKitGTK 4.1 等（见 [Tauri prerequisites](https://tauri.app/start/prerequisites/)）
 - Android：JDK 17+、Android SDK、NDK、Gradle（Tauri CLI 会使用 `ANDROID_HOME` / `NDK_HOME`），以及 `rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android`
+- iOS：macOS + Xcode（含 iOS SDK 与模拟器），Rust iOS targets（`aarch64-apple-ios`、`aarch64-apple-ios-sim`；`cargo tauri ios init` 可自动安装）
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -326,6 +331,33 @@ scripts/build-android-release.sh --keystore /path/to/release.jks --key-alias my-
 
 Windows 下将参数改为 PowerShell 写法，例如 `scripts\build-android-release.cmd -Targets aarch64`。也可用环境变量 `ANDROID_HOME`、`NDK_HOME`、`JAVA_HOME` 指定工具链，用 `ANDROID_KEYSTORE_PATH` / `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD` 指定签名信息。如本机缺少 `src-tauri/gen/android`，脚本会自动执行 `cargo tauri android init --ci` 并重新应用签名配置与图标。
 
+## iOS 构建
+
+iOS 工程位于 `src-tauri/gen/apple/`（已加入 `.gitignore`，不随仓库提交）。首次构建前若目录不存在，在 `src-tauri` 下生成：
+
+```bash
+cargo tauri ios init --ci
+```
+
+模拟器调试构建（无需签名）：
+
+```bash
+cargo tauri ios build --debug --target aarch64-sim --no-sign
+```
+
+产物位于 `src-tauri/gen/apple/build/arm64-sim/Super Todo.app`。安装到已启动的模拟器前先做 ad-hoc 签名，然后安装并启动：
+
+```bash
+codesign --force --deep --sign - --identifier com.supertodo.desktop \
+  "src-tauri/gen/apple/build/arm64-sim/Super Todo.app"
+xcrun simctl install booted "src-tauri/gen/apple/build/arm64-sim/Super Todo.app"
+xcrun simctl launch booted com.supertodo.desktop
+```
+
+真机调试构建使用 `--target aarch64`，产物为 `src-tauri/gen/apple/build/arm64/Super Todo.ipa`，需配置 Apple 开发者签名后才能安装到设备。开发调试也可使用 `cargo tauri ios dev`。
+
+> 若重新运行 `cargo tauri ios init` 或 `xcodegen`，需确认 `project.yml` 的 `Externals` sources 排除了 `**/*.a`，避免已构建的 `libapp.a` 被当作资源重复拷贝导致构建失败。iOS 端目前未接入 `.github/workflows/release.yml` 与签名 IPA 发布流程。
+
 ## 仅浏览器预览前端
 
 没有 Tauri 运行时也可以调试界面：
@@ -351,5 +383,6 @@ cd frontend && cargo check --target wasm32-unknown-unknown
 
 - `dx` 0.7.12 与 crates.io 上的 `dioxus` 0.7.10 属于同一 0.7 系列，但 CLI 的补丁版本检查会打印 `dx and dioxus versions are incompatible!` 警告；这是上游已知的过严检查，不影响构建和运行（见 Dioxus 讨论 #5454）。若要消除该提示，可安装与依赖一致的 `dioxus-cli 0.7.10`。
 - `frontend/public/bridge.js` 中的 localStorage 模拟后端与模拟 GitHub 同步仅用于无 Tauri 运行时的浏览器预览；桌面端不会执行该路径。
-- 本仓库的自动化测试不会访问真实 GitHub：真实桌面与 Android 验证覆盖了快照导出、异步请求、401 鉴权失败映射与配置权限；真实仓库文件创建/更新需要你填入自己的 Contents 读写令牌。
+- 本仓库的自动化测试不会访问真实 GitHub：真实桌面、Android 与 iOS 模拟器验证覆盖了快照导出、异步请求、401 鉴权失败映射与配置权限；真实仓库文件创建/更新需要你填入自己的 Contents 读写令牌。
 - Android 验证记录：`cargo tauri android build --debug --apk --target aarch64` 成功生成 APK，在 API 35 arm64 模拟器中安装启动，通过 `adb` 实际操作验证了新增任务并写入私有 SQLite、打开同步设置并发出真实 GitHub API 请求、配置以 `0600` 权限落盘且令牌不进入 SQLite。
+- iOS 验证记录：`cargo tauri ios build --debug --target aarch64-sim --no-sign` 成功生成模拟器 App，在 iPhone 18 Pro（iOS 27.3）模拟器中安装启动；通过 XCUITest 实际操作验证了任务/今天/图谱/我的四个 Tab、搜索、新建任务与语言/同步/项目弹窗，并对比 Android 确认输入框 16px 后聚焦不再自动缩放、主题卡片预览铺满。iOS 真机签名与自动发版尚未验证。
