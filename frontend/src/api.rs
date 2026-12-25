@@ -80,14 +80,22 @@ extern "C" {
     #[wasm_bindgen(js_name = __superTodoInvoke, catch)]
     fn raw_invoke(cmd: &str, args_json: &str) -> Result<JsValue, JsValue>;
 
-    #[wasm_bindgen(js_name = __superTodoIsAndroid)]
-    fn raw_is_android() -> bool;
+    #[wasm_bindgen(js_name = __superTodoIsMobile)]
+    fn raw_is_mobile() -> bool;
+
+    #[wasm_bindgen(js_name = __superTodoIsIOS)]
+    fn raw_is_ios() -> bool;
 }
 
-/// Android cannot run the desktop MCP integration, so its settings entry is
-/// hidden there.
-pub fn is_android() -> bool {
-    raw_is_android()
+/// Android and iOS share the touch-first shell and hide desktop-only entries
+/// such as MCP, updates and storage location.
+pub fn is_mobile() -> bool {
+    raw_is_mobile()
+}
+
+/// True when the app runs inside the iOS WebView.
+pub fn is_ios() -> bool {
+    raw_is_ios()
 }
 
 #[derive(serde::Deserialize)]

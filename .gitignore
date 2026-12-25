@@ -46,4 +46,5 @@ crates/*/Cargo.lock
 /frontend/Cargo.lock
 /src-tauri/Cargo.lock
 /src-tauri/gen/android/
+/src-tauri/gen/apple/
 /src-tauri/android-keystore/

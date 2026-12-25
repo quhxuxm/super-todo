@@ -948,7 +948,11 @@ pub fn AndroidShell(
                         }
 
                         p { class: "a-foot-note",
-                            "Super Todo · Android"
+                            if crate::api::is_ios() {
+                                "Super Todo · iOS"
+                            } else {
+                                "Super Todo · Android"
+                            }
                             br {}
                             {tr("所有数据均保存在本机，不依赖在线服务", "All data stays on this device; no online service required")}
                         }

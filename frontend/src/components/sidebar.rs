@@ -627,7 +627,7 @@ pub fn Sidebar(
                                     Icon { name: "cloud", size: 15 }
                                 }
                             }
-                            if !crate::api::is_android() {
+                            if !crate::api::is_mobile() {
                                 button {
                                     class: "config-item",
                                     r#type: "button",

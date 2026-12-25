@@ -2602,16 +2602,29 @@
     );
   })();
 
-  window.__superTodoIsAndroid = function () {
-    return /Android/i.test((navigator && navigator.userAgent) || "");
+  function detectPlatform() {
+    const ua = (navigator && navigator.userAgent) || "";
+    if (/Android/i.test(ua)) return "android";
+    if (/iPhone|iPad|iPod/i.test(ua)) return "ios";
+    if (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1) return "ios";
+    return "desktop";
+  }
+
+  window.__superTodoIsMobile = function () {
+    return detectPlatform() !== "desktop";
+  };
+
+  window.__superTodoIsIOS = function () {
+    return detectPlatform() === "ios";
   };
 
   // The desktop shell is a native WebView, but right-click still brings up
   // the browser's own context menu. The app already renders custom menus for
   // graph nodes/edges/canvas (those handlers call preventDefault themselves);
-  // this listener removes the leftover native menu everywhere else. Android
-  // WebView and plain browser previews keep their native menu.
-  if (hasTauri() && !window.__superTodoIsAndroid()) {
+  // this listener removes the leftover native menu everywhere else. Mobile
+  // WebViews (Android and iOS) and plain browser previews keep their native
+  // menu.
+  if (hasTauri() && !window.__superTodoIsMobile()) {
     document.addEventListener("contextmenu", (event) => {
       event.preventDefault();
     });
