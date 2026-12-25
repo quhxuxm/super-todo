@@ -327,10 +327,11 @@ fn RichTextEditorModal(
     let mut link_url = use_signal(String::new);
     let mut image_open = use_signal(|| false);
     let mut image_url = use_signal(String::new);
+    let mut table_open = use_signal(|| false);
 
     let placeholder = tr(
-        "在这里写备注，可加粗、列表、插入链接和图片…",
-        "Write notes here — bold, lists, links and images…",
+        "在这里写备注，可加粗、列表、插入表格、链接和图片…",
+        "Write notes here — bold, lists, tables, links and images…",
     );
     use_effect(move || {
         let html = crate::richtext::to_html(&initial);
@@ -420,6 +421,13 @@ fn RichTextEditorModal(
                     button { class: "rich-tool", r#type: "button",
                         title: tr("代码", "Code"), aria_label: tr("代码", "Code"),
                         onclick: move |_| rich_call("exec", "formatBlock", "pre"), "</>" }
+                    button { class: "rich-tool", r#type: "button",
+                        title: tr("表格", "Table"), aria_label: tr("表格", "Table"),
+                        onclick: move |_| {
+                            rich_call("save-range", "", "");
+                            table_open.set(!table_open());
+                        },
+                        Icon { name: "grid", size: 15 } }
                     span { class: "rich-sep" }
                     button { class: "rich-tool", r#type: "button",
                         title: tr("链接", "Link"), aria_label: tr("链接", "Link"),
@@ -449,6 +457,47 @@ fn RichTextEditorModal(
                     button { class: "rich-tool", r#type: "button",
                         title: tr("重做", "Redo"), aria_label: tr("重做", "Redo"),
                         onclick: move |_| rich_call("exec", "redo", ""), "↷" }
+                }
+
+                if table_open() {
+                    div { class: "rich-table-panel", onmousedown: move |event| event.prevent_default(),
+                        div { class: "rich-table-row",
+                            span { class: "rich-table-label", {tr("插入表格", "Insert table")} }
+                            button { class: "rich-table-btn", r#type: "button",
+                                onclick: move |_| {
+                                    rich_call("table", "2x2", "");
+                                    table_open.set(false);
+                                }, "2 × 2" }
+                            button { class: "rich-table-btn", r#type: "button",
+                                onclick: move |_| {
+                                    rich_call("table", "3x3", "");
+                                    table_open.set(false);
+                                }, "3 × 3" }
+                            button { class: "rich-table-btn", r#type: "button",
+                                onclick: move |_| {
+                                    rich_call("table", "4x4", "");
+                                    table_open.set(false);
+                                }, "4 × 4" }
+                        }
+                        div { class: "rich-table-row",
+                            span { class: "rich-table-label", {tr("编辑表格", "Edit table")} }
+                            button { class: "rich-table-btn", r#type: "button",
+                                onclick: move |_| rich_call("table-op", "row-below", ""),
+                                {tr("添加行", "Add row")} }
+                            button { class: "rich-table-btn", r#type: "button",
+                                onclick: move |_| rich_call("table-op", "col-right", ""),
+                                {tr("添加列", "Add column")} }
+                            button { class: "rich-table-btn", r#type: "button",
+                                onclick: move |_| rich_call("table-op", "row-delete", ""),
+                                {tr("删除行", "Delete row")} }
+                            button { class: "rich-table-btn", r#type: "button",
+                                onclick: move |_| rich_call("table-op", "col-delete", ""),
+                                {tr("删除列", "Delete column")} }
+                            button { class: "rich-table-btn danger", r#type: "button",
+                                onclick: move |_| rich_call("table-op", "table-delete", ""),
+                                {tr("删除表格", "Delete table")} }
+                        }
+                    }
                 }
 
                 if link_open() {

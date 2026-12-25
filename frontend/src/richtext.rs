@@ -6,7 +6,7 @@
 //! drops everything else, and `plain_text` gives an unformatted representation
 //! for emptiness checks, searching and accessibility labels.
 
-const ALLOWED_TAGS: [&str; 22] = [
+const ALLOWED_TAGS: [&str; 30] = [
     "p",
     "div",
     "span",
@@ -29,6 +29,14 @@ const ALLOWED_TAGS: [&str; 22] = [
     "h1",
     "h2",
     "h3",
+    "table",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
+    "th",
+    "td",
+    "caption",
 ];
 
 // WebKit and Chromium use this fixed blockquote style for native indentation.
@@ -242,6 +250,19 @@ pub fn sanitize(input: &str) -> String {
                     if name == "blockquote" && raw[name.len()..].trim() == INDENT_ATTR {
                         out.push(' ');
                         out.push_str(INDENT_ATTR);
+                    } else if name == "td" || name == "th" {
+                        for attr in ["colspan", "rowspan"] {
+                            let span = extract_attr(&raw, attr)
+                                .and_then(|value| value.trim().parse::<u32>().ok())
+                                .filter(|value| (1..=100).contains(value));
+                            if let Some(span) = span.filter(|&value| value > 1) {
+                                out.push(' ');
+                                out.push_str(attr);
+                                out.push_str("=\"");
+                                out.push_str(&span.to_string());
+                                out.push('"');
+                            }
+                        }
                     }
                     out.push('>');
                 }
@@ -293,7 +314,7 @@ fn decode_entity(entity: &str) -> Option<char> {
 }
 
 fn has_rich_markup(clean: &str) -> bool {
-    const OPENERS: [&str; 24] = [
+    const OPENERS: [&str; 32] = [
         "<p>",
         "<div>",
         "<span>",
@@ -318,6 +339,14 @@ fn has_rich_markup(clean: &str) -> bool {
         "<h3>",
         "<img ",
         "<a ",
+        "<table",
+        "<thead",
+        "<tbody",
+        "<tfoot",
+        "<tr",
+        "<th",
+        "<td",
+        "<caption",
     ];
     OPENERS.iter().any(|tag| clean.contains(tag))
 }
@@ -375,7 +404,12 @@ pub fn plain_text(input: &str) -> String {
                     || lower.starts_with("</blockquote")
                     || lower.starts_with("<br")
                     || lower.starts_with("</ul")
-                    || lower.starts_with("</ol");
+                    || lower.starts_with("</ol")
+                    || lower.starts_with("</td")
+                    || lower.starts_with("</th")
+                    || lower.starts_with("</tr")
+                    || lower.starts_with("</table")
+                    || lower.starts_with("</caption");
                 if block_end && !out.ends_with(' ') {
                     out.push(' ');
                 }
@@ -471,6 +505,22 @@ mod tests {
     fn plain_text_decodes_entities_and_strips_tags() {
         assert_eq!(plain_text("<p>A &amp; <b>B</b><br>C</p>"), "A & B C");
         assert_eq!(plain_text("already plain"), "already plain");
+    }
+
+    #[test]
+    fn sanitize_keeps_tables_and_safe_span_attributes() {
+        let html = r#"<table class="sheet" onclick="x"><thead><tr><th colspan="2" style="width:90px">Name</th></tr></thead><tbody><tr><td rowspan="2">A</td><td>B</td></tr><tr><td>C</td></tr></tbody></table>"#;
+        let clean = sanitize(html);
+        assert_eq!(
+            clean,
+            r#"<table><thead><tr><th colspan="2">Name</th></tr></thead><tbody><tr><td rowspan="2">A</td><td>B</td></tr><tr><td>C</td></tr></tbody></table>"#
+        );
+        assert_eq!(plain_text(&clean), "Name A B C");
+        assert_eq!(
+            sanitize("<table><tr><td colspan=\"0\">A</td><td colspan=\"999\">B</td><td rowspan=\"2\">C</td></tr></table>"),
+            "<table><tr><td>A</td><td>B</td><td rowspan=\"2\">C</td></tr></table>"
+        );
+        assert!(to_html(&clean).starts_with("<table>"));
     }
 
     #[test]

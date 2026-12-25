@@ -2021,6 +2021,316 @@
       return true;
     }
 
+    function rememberRange(el) {
+      const selection = window.getSelection();
+      if (selection && selection.rangeCount && el.contains(selection.anchorNode)) {
+        savedRange = selection.getRangeAt(0).cloneRange();
+      }
+    }
+
+    function restoreSelection(el) {
+      const range = savedRange;
+      el.focus();
+      const selection = window.getSelection();
+      if (range && el.contains(range.commonAncestorContainer)) {
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      return selection;
+    }
+
+    function placeCaretInCell(cell, atEnd) {
+      if (!cell) return;
+      const range = document.createRange();
+      range.selectNodeContents(cell);
+      range.collapse(!atEnd);
+      const selection = window.getSelection();
+      if (selection) {
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+    }
+
+    function createEmptyCell(tag) {
+      const cell = document.createElement(tag);
+      cell.appendChild(document.createElement("br"));
+      return cell;
+    }
+
+    function columnCount(table) {
+      let max = 1;
+      for (const row of table.rows) {
+        let count = 0;
+        for (const cell of row.cells) {
+          count += Math.max(1, parseInt(cell.getAttribute("colspan") || "1", 10) || 1);
+        }
+        max = Math.max(max, count);
+      }
+      return max;
+    }
+
+    function createTable(rows, cols) {
+      const table = document.createElement("table");
+      const head = document.createElement("thead");
+      const headRow = document.createElement("tr");
+      for (let col = 0; col < cols; col += 1) {
+        headRow.appendChild(createEmptyCell("th"));
+      }
+      head.appendChild(headRow);
+      table.appendChild(head);
+      if (rows > 1) {
+        const body = document.createElement("tbody");
+        for (let row = 1; row < rows; row += 1) {
+          const tr = document.createElement("tr");
+          for (let col = 0; col < cols; col += 1) {
+            tr.appendChild(createEmptyCell("td"));
+          }
+          body.appendChild(tr);
+        }
+        table.appendChild(body);
+      }
+      return table;
+    }
+
+    function finishTableEdit(el) {
+      rememberRange(el);
+      updateCount(el);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+
+    function insertTable(el, rows, cols) {
+      rows = Math.max(1, Math.min(20, rows | 0));
+      cols = Math.max(1, Math.min(20, cols | 0));
+      const selection = restoreSelection(el);
+      let range =
+        selection && selection.rangeCount ? selection.getRangeAt(0) : null;
+      if (
+        range &&
+        !el.contains(range.commonAncestorContainer)
+      ) {
+        range = null;
+      }
+      let node = range ? range.startContainer : null;
+      if (node && node.nodeType === Node.TEXT_NODE) node = node.parentNode;
+      let block = null;
+      if (node && node.nodeType === Node.ELEMENT_NODE && node !== el) {
+        let candidate = node;
+        while (candidate && candidate.parentNode !== el && candidate !== el) {
+          candidate = candidate.parentNode;
+        }
+        if (candidate && candidate !== el && candidate.parentNode === el) {
+          block = candidate;
+        }
+      }
+      const table = createTable(rows, cols);
+      if (
+        block &&
+        (block.tagName === "P" || block.tagName === "DIV") &&
+        block.textContent.trim() === "" &&
+        !block.querySelector("img,table,hr")
+      ) {
+        block.replaceWith(table);
+      } else if (block && block.parentNode === el) {
+        block.after(table);
+      } else if (range) {
+        range.deleteContents();
+        range.insertNode(table);
+        while (table.parentNode && table.parentNode !== el) {
+          const parent = table.parentNode;
+          parent.after(table);
+        }
+      } else {
+        el.appendChild(table);
+      }
+      let after = table.nextSibling;
+      while (
+        after &&
+        after.nodeType === Node.TEXT_NODE &&
+        after.textContent.trim() === ""
+      ) {
+        after = after.nextSibling;
+      }
+      if (
+        !after ||
+        after.nodeType !== Node.ELEMENT_NODE ||
+        !/^(P|DIV|H[1-6]|UL|OL|BLOCKQUOTE|PRE|TABLE|HR)$/.test(after.tagName)
+      ) {
+        const trailing = document.createElement("p");
+        trailing.appendChild(document.createElement("br"));
+        table.after(trailing);
+      }
+      const firstCell = table.querySelector("th,td");
+      if (firstCell) placeCaretInCell(firstCell, false);
+      finishTableEdit(el);
+      return true;
+    }
+
+    function currentCell(el) {
+      const selection = window.getSelection();
+      if (!selection || !selection.rangeCount) return null;
+      const range = selection.getRangeAt(0);
+      if (!el.contains(range.commonAncestorContainer)) return null;
+      let node = range.startContainer;
+      if (node.nodeType === Node.TEXT_NODE) node = node.parentNode;
+      if (!node || !node.closest) return null;
+      const cell = node.closest("td,th");
+      return cell && el.contains(cell) ? cell : null;
+    }
+
+    function addTableRowBelow(el, cell, table) {
+      const row = cell.parentElement;
+      const newRow = document.createElement("tr");
+      const count = Math.max(1, row.cells.length);
+      for (let index = 0; index < count; index += 1) {
+        newRow.appendChild(createEmptyCell("td"));
+      }
+      if (row.parentElement && row.parentElement.tagName === "THEAD") {
+        let body = table.tBodies[0];
+        if (!body) {
+          body = document.createElement("tbody");
+          table.appendChild(body);
+        }
+        body.insertBefore(newRow, body.firstChild);
+      } else {
+        row.after(newRow);
+      }
+      const target =
+        newRow.cells[Math.min(cell.cellIndex, newRow.cells.length - 1)] ||
+        newRow.cells[0];
+      placeCaretInCell(target, false);
+    }
+
+    function addTableColumnRight(cell, table) {
+      const index = cell.cellIndex;
+      const currentRow = cell.parentElement;
+      let targetCell = null;
+      for (const row of Array.from(table.rows)) {
+        const inHead = row.parentElement && row.parentElement.tagName === "THEAD";
+        const newCell = createEmptyCell(inHead ? "th" : "td");
+        const ref = row.cells[index];
+        if (ref) ref.after(newCell);
+        else row.appendChild(newCell);
+        if (row === currentRow) targetCell = newCell;
+      }
+      placeCaretInCell(targetCell, false);
+    }
+
+    function deleteTable(el, table) {
+      if (!table || !table.parentNode) return;
+      const paragraph = document.createElement("p");
+      paragraph.appendChild(document.createElement("br"));
+      table.replaceWith(paragraph);
+      placeCaretInCell(paragraph, false);
+    }
+
+    function deleteTableRow(el, cell, table) {
+      const row = cell.parentElement;
+      const rows = Array.from(table.rows);
+      if (rows.length <= 1) {
+        deleteTable(el, table);
+        return;
+      }
+      const rowIndex = rows.indexOf(row);
+      const colIndex = cell.cellIndex;
+      row.remove();
+      const remainingRows = Array.from(table.rows);
+      if (!remainingRows.length) {
+        deleteTable(el, table);
+        return;
+      }
+      const targetRow =
+        remainingRows[Math.min(rowIndex, remainingRows.length - 1)] ||
+        remainingRows[remainingRows.length - 1];
+      const target =
+        (targetRow &&
+          targetRow.cells[Math.min(colIndex, targetRow.cells.length - 1)]) ||
+        table.querySelector("th,td");
+      if (target) placeCaretInCell(target, false);
+    }
+
+    function deleteTableColumn(el, cell, table) {
+      if (columnCount(table) <= 1) {
+        deleteTable(el, table);
+        return;
+      }
+      const index = cell.cellIndex;
+      const row = cell.parentElement;
+      for (const tr of Array.from(table.rows)) {
+        const target = tr.cells[index];
+        if (target) target.remove();
+      }
+      for (const tr of Array.from(table.rows)) {
+        if (!tr.cells.length) tr.remove();
+      }
+      if (!table.rows.length) {
+        deleteTable(el, table);
+        return;
+      }
+      const targetRow = row.isConnected ? row : table.rows[Math.min(index, table.rows.length - 1)];
+      const target =
+        (targetRow &&
+          targetRow.cells[Math.min(index, targetRow.cells.length - 1)]) ||
+        table.querySelector("th,td");
+      if (target) placeCaretInCell(target, false);
+    }
+
+    function runTableOp(el, op) {
+      restoreSelection(el);
+      const cell = currentCell(el);
+      if (!cell) return false;
+      const table = cell.closest("table");
+      if (!table) return false;
+      if (op === "row-below") addTableRowBelow(el, cell, table);
+      else if (op === "col-right") addTableColumnRight(cell, table);
+      else if (op === "row-delete") deleteTableRow(el, cell, table);
+      else if (op === "col-delete") deleteTableColumn(el, cell, table);
+      else if (op === "table-delete") deleteTable(el, table);
+      else return false;
+      finishTableEdit(el);
+      return true;
+    }
+
+    function handleEditorKeydown(el, event) {
+      if (event.key !== "Tab" || event.ctrlKey || event.metaKey || event.altKey) {
+        return;
+      }
+      const cell = currentCell(el);
+      if (!cell) return;
+      event.preventDefault();
+      const table = cell.closest("table");
+      const cells = Array.from(table.querySelectorAll("th,td"));
+      let index = cells.indexOf(cell);
+      let nextIndex = index + (event.shiftKey ? -1 : 1);
+      if (nextIndex >= cells.length && !event.shiftKey) {
+        const lastRow = table.rows[table.rows.length - 1];
+        const newRow = document.createElement("tr");
+        const count = Math.max(1, lastRow ? lastRow.cells.length : columnCount(table));
+        for (let col = 0; col < count; col += 1) {
+          newRow.appendChild(createEmptyCell("td"));
+        }
+        if (lastRow && lastRow.parentElement && lastRow.parentElement.tagName === "THEAD") {
+          let body = table.tBodies[0];
+          if (!body) {
+            body = document.createElement("tbody");
+            table.appendChild(body);
+          }
+          body.appendChild(newRow);
+        } else if (lastRow) {
+          lastRow.after(newRow);
+        } else {
+          const body = table.tBodies[0] || table.appendChild(document.createElement("tbody"));
+          body.appendChild(newRow);
+        }
+        cells.push(...Array.from(newRow.cells));
+        nextIndex = index + 1;
+        finishTableEdit(el);
+      }
+      if (nextIndex < 0) nextIndex = 0;
+      if (nextIndex >= cells.length) nextIndex = cells.length - 1;
+      placeCaretInCell(cells[nextIndex], false);
+      rememberRange(el);
+    }
+
     function handlePaste(event) {
       const items = event.clipboardData && event.clipboardData.items;
       if (!items) return;
@@ -2061,6 +2371,14 @@
         if (!el.__superTodoRichPaste) {
           el.__superTodoRichPaste = handlePaste;
           el.addEventListener("paste", el.__superTodoRichPaste);
+        }
+        if (!el.__superTodoRichKeydown) {
+          el.__superTodoRichKeydown = (event) => handleEditorKeydown(el, event);
+          el.addEventListener("keydown", el.__superTodoRichKeydown);
+        }
+        if (!el.__superTodoRichSelection) {
+          el.__superTodoRichSelection = () => rememberRange(el);
+          document.addEventListener("selectionchange", el.__superTodoRichSelection);
         }
         // Do not summon the Android soft keyboard merely by opening the
         // editor; let the user tap into the surface when ready to type.
@@ -2118,6 +2436,19 @@
         return String(richTextLength(el.innerHTML));
       }
 
+      if (action === "table") {
+        const match = /^(\d+)x(\d+)$/i.exec(String(value || "3x3").trim());
+        const rows = match ? parseInt(match[1], 10) : 3;
+        const cols = match ? parseInt(match[2], 10) : 3;
+        insertTable(el, rows, cols);
+        return String(richTextLength(el.innerHTML));
+      }
+
+      if (action === "table-op") {
+        runTableOp(el, String(value || ""));
+        return String(richTextLength(el.innerHTML));
+      }
+
       if (action === "read") return el.innerHTML;
       if (action === "count") return String(richTextLength(el.innerHTML));
 
@@ -2129,6 +2460,14 @@
         if (el.__superTodoRichPaste) {
           el.removeEventListener("paste", el.__superTodoRichPaste);
           el.__superTodoRichPaste = null;
+        }
+        if (el.__superTodoRichKeydown) {
+          el.removeEventListener("keydown", el.__superTodoRichKeydown);
+          el.__superTodoRichKeydown = null;
+        }
+        if (el.__superTodoRichSelection) {
+          document.removeEventListener("selectionchange", el.__superTodoRichSelection);
+          el.__superTodoRichSelection = null;
         }
         savedRange = null;
         return "";
