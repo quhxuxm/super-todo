@@ -4,6 +4,7 @@
   const PREVIEW_DB_KEY = "__super_todo_preview_db_v1";
   const PREVIEW_SYNC_KEY = "__super_todo_preview_sync_v1";
   const PREVIEW_STORAGE_KEY = "__super_todo_preview_storage_v1";
+  const PREVIEW_UPDATE_DIR_KEY = "__super_todo_preview_update_dir_v1";
   const PREVIEW_AI_AGENT_KEY = "__super_todo_preview_ai_agent_v1";
   const THEME_KEY = "__super_todo_theme_v1";
   const LANG_KEY = "__super_todo_lang_v1";
@@ -788,11 +789,38 @@
 
     // Browser preview has no updater. Report "no update" so the UI can be
     // exercised with `dx serve --web` without hitting the desktop bridge.
-    function handleUpdate(cmd) {
+    function updateLocationView(dir) {
+      const defaultDir = "/preview/update-packages";
+      const folder = String(dir || defaultDir);
+      return { dir: folder, defaultDir, custom: folder !== defaultDir };
+    }
+
+    function handleUpdate(cmd, args) {
       if (cmd === "app_version") return "preview";
       if (cmd === "check_update") return null;
-      if (cmd === "install_update" || cmd === "relaunch_app") return null;
+      if (cmd === "install_update") return { savedPath: null };
+      if (cmd === "relaunch_app") return null;
       if (cmd === "update_progress") return { downloaded: 0, total: null };
+      if (cmd === "update_get_download_location") {
+        let saved = "";
+        try {
+          saved = localStorage.getItem(PREVIEW_UPDATE_DIR_KEY) || "";
+        } catch (_) {}
+        return updateLocationView(saved);
+      }
+      if (cmd === "update_choose_download_directory") return null;
+      if (cmd === "update_save_download_location") {
+        const defaultDir = "/preview/update-packages";
+        const dir = String((args && args.dir) || "").trim();
+        try {
+          if (!dir || dir === defaultDir) {
+            localStorage.removeItem(PREVIEW_UPDATE_DIR_KEY);
+          } else {
+            localStorage.setItem(PREVIEW_UPDATE_DIR_KEY, dir);
+          }
+        } catch (_) {}
+        return updateLocationView(dir);
+      }
       return undefined;
     }
 
@@ -831,7 +859,7 @@
     function handle(cmd, args) {
       const syncResult = handleSync(cmd, args);
       if (syncResult !== undefined) return syncResult;
-      const updateResult = handleUpdate(cmd);
+      const updateResult = handleUpdate(cmd, args);
       if (updateResult !== undefined) return updateResult;
       const storageResult = handleStorage(cmd, args);
       if (storageResult !== undefined) return storageResult;

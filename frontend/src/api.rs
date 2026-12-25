@@ -44,6 +44,23 @@ pub struct DownloadProgress {
     pub total: Option<u64>,
 }
 
+/// Folder where downloaded update installer packages are saved.
+#[derive(serde::Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownloadLocation {
+    pub dir: String,
+    pub default_dir: String,
+    pub custom: bool,
+}
+
+/// Outcome of a successful update installation.
+#[derive(serde::Deserialize, Clone, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInstallResult {
+    #[serde(default)]
+    pub saved_path: Option<String>,
+}
+
 /// Effective and configured SQLite storage locations.
 #[derive(serde::Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -268,8 +285,25 @@ pub async fn check_update() -> Result<Option<UpdateInfo>, String> {
 }
 
 /// Downloads, verifies and installs the newest release.
-pub async fn install_update() -> Result<(), String> {
-    call_void("install_update", json!({})).await
+pub async fn install_update() -> Result<UpdateInstallResult, String> {
+    call("install_update", json!({})).await
+}
+
+/// Returns the current update installer folder and the platform default.
+pub async fn update_get_download_location() -> Result<UpdateDownloadLocation, String> {
+    call("update_get_download_location", json!({})).await
+}
+
+/// Opens the native folder picker for update installer packages.
+pub async fn update_choose_download_directory() -> Result<Option<String>, String> {
+    call_optional("update_choose_download_directory", json!({})).await
+}
+
+/// Saves the update installer folder; `None` resets to the default location.
+pub async fn update_save_download_location(
+    dir: Option<String>,
+) -> Result<UpdateDownloadLocation, String> {
+    call("update_save_download_location", json!({ "dir": dir })).await
 }
 
 /// Polls download progress while an install is running.

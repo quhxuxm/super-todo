@@ -259,6 +259,10 @@ fn App() -> Element {
     let mut update_checked = use_signal(|| false);
     let mut update_progress = use_signal(api::DownloadProgress::default);
     let mut update_error = use_signal(|| None::<String>);
+    let mut update_download_location = use_signal(|| None::<api::UpdateDownloadLocation>);
+    let mut update_location_busy = use_signal(|| false);
+    let mut update_location_error = use_signal(|| None::<String>);
+    let mut update_saved_path = use_signal(|| None::<String>);
     let mut app_version = use_signal(String::new);
     // Desktop SQLite storage location settings.
     let mut storage_modal_open = use_signal(|| false);
@@ -331,6 +335,9 @@ fn App() -> Element {
             }
             if let Ok(version) = api::app_version().await {
                 app_version.set(version);
+            }
+            if let Ok(location) = api::update_get_download_location().await {
+                update_download_location.set(Some(location));
             }
             // Silent startup check: only surface a dialog when an update is
             // actually available. Network failures are intentionally ignored.
@@ -489,7 +496,14 @@ fn App() -> Element {
         if !api::is_android() {
             update_error.set(None);
             update_installed.set(false);
+            update_saved_path.set(None);
+            update_location_error.set(None);
             update_modal_open.set(true);
+            spawn(async move {
+                if let Ok(location) = api::update_get_download_location().await {
+                    update_download_location.set(Some(location));
+                }
+            });
         }
     };
 
@@ -499,6 +513,7 @@ fn App() -> Element {
         }
         update_busy.set(true);
         update_error.set(None);
+        update_saved_path.set(None);
         spawn(async move {
             match api::check_update().await {
                 Ok(Some(release)) => {
@@ -520,16 +535,53 @@ fn App() -> Element {
         });
     };
 
-    let run_update_install = move |_| {
-        if update_busy() {
+    let save_update_location = move |dir: Option<String>| {
+        if update_location_busy() || update_busy() {
+            return;
+        }
+        update_location_busy.set(true);
+        update_location_error.set(None);
+        spawn(async move {
+            let dir = dir
+                .map(|dir| dir.trim().to_string())
+                .filter(|dir| !dir.is_empty());
+            match api::update_save_download_location(dir).await {
+                Ok(location) => {
+                    update_download_location.set(Some(location));
+                    toast_now(toast, t("update.download_dir.saved"), ToastTone::Success);
+                }
+                Err(message) => update_location_error.set(Some(message)),
+            }
+            update_location_busy.set(false);
+        });
+    };
+
+    let run_update_install = move |dir: Option<String>| {
+        if update_busy() || update_location_busy() {
             return;
         }
         update_busy.set(true);
         update_error.set(None);
+        update_location_error.set(None);
+        update_saved_path.set(None);
         spawn(async move {
-            match api::install_update().await {
-                Ok(()) => update_installed.set(true),
-                Err(message) => update_error.set(Some(message)),
+            let dir = dir
+                .map(|dir| dir.trim().to_string())
+                .filter(|dir| !dir.is_empty());
+            // Persist the folder shown in the dialog first, so an edited path
+            // applies to this download even if the user did not click Save.
+            match api::update_save_download_location(dir).await {
+                Ok(location) => {
+                    update_download_location.set(Some(location));
+                    match api::install_update().await {
+                        Ok(result) => {
+                            update_saved_path.set(result.saved_path);
+                            update_installed.set(true);
+                        }
+                        Err(message) => update_error.set(Some(message)),
+                    }
+                }
+                Err(message) => update_location_error.set(Some(message)),
             }
             update_busy.set(false);
         });
@@ -2008,8 +2060,13 @@ fn App() -> Element {
                         checked: update_checked(),
                         progress: update_progress(),
                         error: update_error(),
+                        download_location: update_download_location(),
+                        location_busy: update_location_busy(),
+                        location_error: update_location_error(),
+                        saved_path: update_saved_path(),
                         on_check: run_update_check,
                         on_install: run_update_install,
+                        on_save_location: save_update_location,
                         on_relaunch: relaunch_app,
                         on_close: move |_| update_modal_open.set(false),
                     }

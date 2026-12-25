@@ -46,7 +46,15 @@ fn ipc(webview: &WebviewWindow<MockRuntime>, cmd: &str, args: Value) -> Result<V
             cmd: cmd.to_string(),
             callback: CallbackFn(0),
             error: CallbackFn(1),
-            url: "tauri://localhost".parse().unwrap(),
+            // Tauri serves the app from `http://tauri.localhost` on Windows and
+            // from `tauri://localhost` on the other desktop platforms.
+            url: if cfg!(windows) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .unwrap(),
             body,
             headers: Default::default(),
             invoke_key: INVOKE_KEY.to_string(),
@@ -93,6 +101,8 @@ fn tauri_ipc_smoke_test() {
         "set_graph_arrow_direction",
         "sqlite_get_location",
         "sqlite_save_location",
+        "update_get_download_location",
+        "update_save_download_location",
         "save_task_ai_actions",
         "run_task_ai_action",
         "ai_detect_agents",
@@ -127,6 +137,8 @@ fn tauri_ipc_smoke_test() {
             set_graph_arrow_direction,
             sqlite_get_location,
             sqlite_save_location,
+            updater::update_get_download_location,
+            updater::update_save_download_location,
             save_task_ai_actions,
             run_task_ai_action,
             ai_detect_agents,
@@ -149,6 +161,7 @@ fn tauri_ipc_smoke_test() {
         sync_gate: tokio::sync::Mutex::new(()),
         data_dir: setup_dir.clone(),
         default_data_dir: setup_dir.clone(),
+        default_update_download_dir: setup_dir.join("default-update-packages"),
         settings: Mutex::new(storage::AppSettings::load(settings_path)),
         app_handle: None,
         mcp: Mutex::new(McpRuntime {
@@ -608,6 +621,48 @@ fn tauri_ipc_smoke_test() {
     )
     .expect_err("relative path must be rejected");
     assert!(relative.to_string().contains("绝对路径"), "{relative}");
+
+    // 9b. Update installer package folder: save a custom folder, persist it,
+    // and reset back to the platform default.
+    let download_location =
+        ipc(&webview, "update_get_download_location", Value::Null).expect("get update location");
+    assert_eq!(download_location["custom"], json!(false));
+    assert_eq!(
+        download_location["dir"].as_str().unwrap(),
+        dir.join("default-update-packages").to_string_lossy()
+    );
+    let package_dir = dir.join("update-packages");
+    let saved_location = ipc(
+        &webview,
+        "update_save_download_location",
+        json!({ "dir": package_dir.to_string_lossy() }),
+    )
+    .expect("save update download location");
+    assert_eq!(saved_location["custom"], json!(true));
+    assert_eq!(
+        saved_location["dir"].as_str().unwrap(),
+        storage::normalize_dir(&package_dir).to_string_lossy()
+    );
+    let settings_text =
+        std::fs::read_to_string(dir.join("app-settings.json")).expect("settings file");
+    assert!(settings_text.contains("updateDownloadDir"));
+    let reset_location = ipc(
+        &webview,
+        "update_save_download_location",
+        json!({ "dir": null }),
+    )
+    .expect("reset update download location");
+    assert_eq!(reset_location["custom"], json!(false));
+    let relative_update_dir = ipc(
+        &webview,
+        "update_save_download_location",
+        json!({ "dir": "relative/updates" }),
+    )
+    .expect_err("relative update folder must be rejected");
+    assert!(
+        relative_update_dir.to_string().contains("绝对路径"),
+        "{relative_update_dir}"
+    );
 
     // 10. Task AI actions: save configuration, create a manual run, and persist
     // the optional CLI execution command setting.

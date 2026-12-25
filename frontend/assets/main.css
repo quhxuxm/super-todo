@@ -10517,6 +10517,52 @@ html.graph-zen .graph-board:focus {
     font-weight: 600;
 }
 
+.update-location {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 0 0 14px;
+    padding: 12px 14px;
+    border: 1px solid var(--t-border, var(--line));
+    border-radius: 14px;
+    background: var(--t-surface-2, #fffefa);
+}
+
+.update-location-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.update-location-hint {
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.update-location-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.update-location-error {
+    margin-bottom: 14px;
+}
+
+.update-saved-path {
+    margin: 0;
+    color: var(--ink-soft);
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+
 .update-state {
     display: flex;
     flex-direction: column;

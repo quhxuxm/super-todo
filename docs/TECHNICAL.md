@@ -93,7 +93,7 @@ super-todo/
 - 项目：`create_list`、`update_list`、`reorder_lists`、`complete_list`、`delete_list`
 - GitHub 同步：`github_sync_get_settings`、`github_sync_save_settings`、`github_sync_now`
 - 图谱与界面：`export_graph_image`、`set_ui_language`、`set_graph_arrow_direction`、`save_graph_state`、`set_graph_fullscreen`
-- 自动更新：`updater::app_version`、`updater::check_update`、`updater::install_update`、`updater::update_progress`、`updater::relaunch_app`
+- 自动更新：`updater::app_version`、`updater::check_update`、`updater::install_update`、`updater::update_progress`、`updater::relaunch_app`、`updater::update_get_download_location`、`updater::update_choose_download_directory`、`updater::update_save_download_location`
 - 数据存储位置：`sqlite_get_location`、`sqlite_save_location`、`sqlite_choose_directory`
 - 任务 AI 动作：`save_task_ai_actions`、`run_task_ai_action`、`ai_detect_agents`、`ai_list_models`、`ai_list_all_models`、`ai_get_agent_settings`、`ai_save_agent_settings`
 
@@ -151,7 +151,7 @@ MCP 工具覆盖项目备注与任务 AI 动作：`update_project`、`get_task_a
 
 ## 自动更新与全自动发版
 
-三个桌面平台都使用 Tauri 2 内置 updater：启动时静默检查 GitHub Releases 上的更新 manifest，发现新版本会弹出提示；也可以随时从侧栏「设置 → 检查更新」手动检查。下载的安装包会先用内置公钥验签，通过后才会安装；macOS / Linux 安装完成后点「立即重启」生效，Windows 的 NSIS / MSI 安装器会自行重启应用。Android 端不参与此机制，仍通过应用市场或安装包更新。
+三个桌面平台都使用 Tauri 2 内置 updater：启动时静默检查 GitHub Releases 上的更新 manifest，发现新版本会弹出提示；也可以随时从侧栏「设置 → 检查更新」手动检查。下载的安装包会先用内置公钥验签，通过后写入安装包保存位置，再交给插件安装；macOS / Linux 安装完成后点「立即重启」生效，Windows 的 NSIS / MSI 安装器会自行重启应用。安装包保存位置默认为系统下载目录，可在更新弹窗中修改并持久化到 `app-settings.json` 的 `updateDownloadDir`；设置为空时恢复默认目录，保存前会校验绝对路径、目录创建与可写权限，下载得到的文件保留在目标目录。Android 端不参与此机制，仍通过应用市场或安装包更新。
 
 更新源固定为 GitHub Releases 的 `latest.json`：
 
