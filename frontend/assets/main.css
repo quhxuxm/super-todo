@@ -4856,6 +4856,7 @@ button:focus-visible {
 /* A project that owns prerequisites in another project: a dashed card that
    opens that project when clicked. */
 .graph-project {
+    align-items: stretch;
     border: 2px dashed #c3b4de;
     background: #faf7ff;
     box-shadow: 0 6px 16px rgba(72, 55, 108, 0.09);

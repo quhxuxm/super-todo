@@ -139,6 +139,8 @@ pub(crate) struct EdgeRoute {
     mode: Option<String>,
     #[serde(default)]
     points: Vec<(f32, f32)>,
+    #[serde(default)]
+    auto_routed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,6 +226,12 @@ fn node_rects_overlap(
             && candidate.1 < y + height + gap
             && candidate.1 + candidate_size.1 + gap > y
     })
+}
+
+/// Notes and AI results only belong on enlarged cards; shrinking the card in
+/// either direction hides them again.
+fn enlarged_node(size: (f32, f32)) -> bool {
+    size.1 >= NODE_HEIGHT * 1.5 && size.0 >= NODE_WIDTH * 1.1
 }
 
 fn freeze_graph_positions(
@@ -491,6 +499,92 @@ fn polyline_edge(
 ) -> (String, (f32, f32), (f32, f32)) {
     let points = polyline_chain(start, tip, bends);
     edge_from_points(&points)
+}
+
+/// Largest corner rounding applied to auto-routed connectors. A quarter of
+/// this radius moves the curve inward, so 24px keeps every bend at least 4px
+/// inside the router's 10px card clearance.
+const ROUTE_CORNER_RADIUS: f32 = 24.0;
+
+/// Rounds each corner of an obstacle-free orthogonal route with a quadratic
+/// curve. Unlike a spline through waypoints, the arc never overshoots its
+/// straight corridor, so routed connectors stay clear of task cards.
+fn rounded_route_edge(
+    start: (f32, f32),
+    tip: (f32, f32),
+    bends: &[(f32, f32)],
+) -> (String, (f32, f32), (f32, f32)) {
+    let points = polyline_chain(start, tip, bends);
+    let count = points.len();
+    if count < 3 {
+        return edge_from_points(&points);
+    }
+    let mut path = format!("M {:.1} {:.1}", points[0].0, points[0].1);
+    let mut cursor = points[0];
+    for index in 1..count - 1 {
+        let previous = points[index - 1];
+        let current = points[index];
+        let next = points[index + 1];
+        let in_dx = current.0 - previous.0;
+        let in_dy = current.1 - previous.1;
+        let out_dx = next.0 - current.0;
+        let out_dy = next.1 - current.1;
+        let len_in = (in_dx * in_dx + in_dy * in_dy).sqrt();
+        let len_out = (out_dx * out_dx + out_dy * out_dy).sqrt();
+        if len_in < 0.5 || len_out < 0.5 {
+            continue;
+        }
+        let (in_x, in_y) = (in_dx / len_in, in_dy / len_in);
+        let (out_x, out_y) = (out_dx / len_out, out_dy / len_out);
+        if (in_x * out_y - in_y * out_x).abs() < 1e-3 {
+            if (current.0 - cursor.0).powi(2) + (current.1 - cursor.1).powi(2) >= 0.01 {
+                path.push_str(&format!(" L {:.1} {:.1}", current.0, current.1));
+            }
+            cursor = current;
+            continue;
+        }
+        let radius = ROUTE_CORNER_RADIUS
+            .min(len_in * 0.5)
+            .min(len_out * 0.5);
+        let before = (
+            current.0 - in_x * radius,
+            current.1 - in_y * radius,
+        );
+        let after = (
+            current.0 + out_x * radius,
+            current.1 + out_y * radius,
+        );
+        if (before.0 - cursor.0).powi(2) + (before.1 - cursor.1).powi(2) >= 0.01 {
+            path.push_str(&format!(" L {:.1} {:.1}", before.0, before.1));
+        }
+        path.push_str(&format!(
+            " Q {:.1} {:.1}, {:.1} {:.1}",
+            current.0, current.1, after.0, after.1
+        ));
+        cursor = after;
+    }
+    if (tip.0 - cursor.0).powi(2) + (tip.1 - cursor.1).powi(2) >= 0.01 {
+        path.push_str(&format!(" L {:.1} {:.1}", tip.0, tip.1));
+    }
+    let mut start_forward = (1.0, 0.0);
+    for pair in points.windows(2) {
+        let dx = pair[1].0 - pair[0].0;
+        let dy = pair[1].1 - pair[0].1;
+        if dx * dx + dy * dy >= 1e-4 {
+            start_forward = unit_vector(dx, dy, (1.0, 0.0));
+            break;
+        }
+    }
+    let mut end_back = (-1.0, 0.0);
+    for pair in points.windows(2).rev() {
+        let dx = pair[0].0 - pair[1].0;
+        let dy = pair[0].1 - pair[1].1;
+        if dx * dx + dy * dy >= 1e-4 {
+            end_back = unit_vector(dx, dy, (-1.0, 0.0));
+            break;
+        }
+    }
+    (path, start_forward, end_back)
 }
 
 /// A smooth spline through every custom waypoint. Replacing the endpoint
@@ -808,9 +902,9 @@ fn clear_edge_route_bends(
 }
 
 /// Replaces every edge's bend points with obstacle-free orthogonal routes for
-/// the current arrangement. Straight polylines are used so the drawn segments
-/// stay exactly on the routed corridors instead of a spline cutting corners
-/// into task cards.
+/// the current arrangement. Connectors are drawn in curved style: auto-routed
+/// bends are smoothed with bounded corner radii that stay inside the routed
+/// clearance corridor, so the lines look softened without cutting into cards.
 fn apply_auto_edge_routes(
     mut edge_routes: Signal<HashMap<String, EdgeRoute>>,
     project_id: i64,
@@ -819,13 +913,17 @@ fn apply_auto_edge_routes(
     let mut routes = edge_routes();
     for route in routes.values_mut() {
         route.points.clear();
+        route.auto_routed = false;
     }
     for (key, bends) in routed {
         let entry = routes.entry(key.clone()).or_default();
-        entry.mode = Some(EdgeLineShape::Straight.as_str().to_string());
+        entry.mode = Some(EdgeLineShape::Curved.as_str().to_string());
         entry.points = bends.clone();
+        entry.auto_routed = true;
     }
-    routes.retain(|_, route| route.mode.is_some() || !route.points.is_empty());
+    routes.retain(|_, route| {
+        route.mode.is_some() || !route.points.is_empty() || route.auto_routed
+    });
     edge_routes.set(routes);
     store_graph_edge_routes(project_id, &edge_routes());
 }
@@ -1026,6 +1124,8 @@ struct ProjectNodeView {
     color: String,
     style: String,
     class: String,
+    notes_preview: Option<String>,
+    size: (f32, f32),
     x: f32,
     y: f32,
     waiting: usize,
@@ -3074,13 +3174,37 @@ fn GraphCanvasView(
         let Some(&(x, y)) = positions.get(&node_id) else {
             continue;
         };
-        let (name, color) = list_by_id
+        let (name, color, notes) = list_by_id
             .get(&link.project_id)
-            .map(|list| (list.name.clone(), list.color.clone()))
-            .unwrap_or_else(|| (tr("未分组", "Ungrouped").to_string(), "#a79e91".to_string()));
+            .map(|list| {
+                (
+                    list.name.clone(),
+                    list.color.clone(),
+                    list.notes.clone(),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    tr("未分组", "Ungrouped").to_string(),
+                    "#a79e91".to_string(),
+                    String::new(),
+                )
+            });
+        let size = size_of(node_id);
+        let (node_w, node_h) = size;
+        let notes_preview = if enlarged_node(size)
+            && !crate::richtext::plain_text(&notes).trim().is_empty()
+        {
+            Some(crate::richtext::sanitize(&notes))
+        } else {
+            None
+        };
         let mut class = String::from("graph-node graph-project");
         if selected_id == Some(node_id) || focused_id == Some(node_id) {
             class.push_str(" selected");
+        }
+        if topmost_nodes().contains(&node_id) {
+            class.push_str(" topmost");
         }
         let dimmed = focus_active && !related.contains(&node_id);
         if dimmed {
@@ -3092,9 +3216,11 @@ fn GraphCanvasView(
             name,
             color,
             style: format!(
-                "left: {x:.1}px; top: {y:.1}px; width: {NODE_WIDTH}px; height: {NODE_HEIGHT}px;"
+                "left: {x:.1}px; top: {y:.1}px; width: {node_w:.1}px; height: {node_h:.1}px;"
             ),
             class,
+            notes_preview,
+            size,
             x,
             y,
             waiting: link.waiting.len(),
@@ -3414,8 +3540,13 @@ fn GraphCanvasView(
                         last,
                         tip_gap.max(3.0),
                     );
-                    let (path, forward, back) =
-                        curved_spline_edge(start, tip, &stored_points);
+                    let (path, forward, back) = if stored_route
+                        .is_some_and(|route| route.auto_routed)
+                    {
+                        rounded_route_edge(start, tip, &stored_points)
+                    } else {
+                        curved_spline_edge(start, tip, &stored_points)
+                    };
                     let segments =
                         linear_route_segments(start, tip, &stored_points);
                     (path, start, tip, forward, back, stored_points, segments)
@@ -3624,10 +3755,7 @@ fn GraphCanvasView(
             class.push_str(" topmost");
         }
         let (node_w, node_h) = size_of(todo.id);
-        // Notes and AI results only belong on enlarged cards; shrinking the
-        // card in either direction hides them again.
-        let enlarged =
-            node_h >= NODE_HEIGHT * 1.5 && node_w >= NODE_WIDTH * 1.1;
+        let enlarged = enlarged_node((node_w, node_h));
         // Enlarged cards make room for the notes preview and the latest AI
         // action result summary.
         let notes_preview = if enlarged
@@ -4890,6 +5018,9 @@ fn GraphCanvasView(
                                     .min(points.len());
                                     points.insert(insert_at, clicked);
                                     let mut routes = edge_routes();
+                                    let auto_routed = routes
+                                        .get(&edge_key)
+                                        .is_some_and(|route| route.auto_routed);
                                     routes.insert(
                                         edge_key.clone(),
                                         EdgeRoute {
@@ -4897,6 +5028,7 @@ fn GraphCanvasView(
                                                 drag.edge_shape.as_str().to_string()
                                             ),
                                             points,
+                                            auto_routed,
                                         },
                                     );
                                     edge_routes.set(routes);
@@ -5433,7 +5565,9 @@ fn GraphCanvasView(
                             let project_id = project.project_id;
                             let project_x = project.x;
                             let project_y = project.y;
+                            let project_size = project.size;
                             let start_autoscroll = start_autoscroll.clone();
+                            let live_positions_for_resize = live_positions.clone();
                             let aria = tf(
                                 format!("双击打开项目：{}", project.name),
                                 format!("Double-click to open project: {}", project.name),
@@ -5561,6 +5695,42 @@ fn GraphCanvasView(
                                             span { class: "node-status project-node-waiting", "{waiting_label}" }
                                             span { class: "node-due project-node-prereq", "{prerequisites_label}" }
                                         }
+                                    }
+                                    if let Some(preview) = &project.notes_preview {
+                                        div {
+                                            class: "node-detail-preview has-notes",
+                                            onpointerdown: move |event| event.stop_propagation(),
+                                            onwheel: move |event| event.stop_propagation(),
+                                            div {
+                                                class: "node-notes-preview notes-rich",
+                                                dangerous_inner_html: "{preview}",
+                                            }
+                                        }
+                                    }
+                                    span {
+                                        class: "node-resize-handle",
+                                        title: {tr("拖拽调整项目卡片大小", "Drag to resize project card")},
+                                        aria_label: {tr("调整卡片大小", "Resize card")},
+                                        onpointerdown: move |event| {
+                                            event.stop_propagation();
+                                            if event.trigger_button() != Some(MouseButton::Primary) {
+                                                return;
+                                            }
+                                            event.prevent_default();
+                                            blur_canvas_input();
+                                            multi_selected.set(BTreeSet::new());
+                                            freeze_graph_positions(
+                                                manual_positions,
+                                                &live_positions_for_resize,
+                                                project_id,
+                                            );
+                                            let point = event.client_coordinates();
+                                            resize_state.set(Some(NodeResize {
+                                                id: node_id,
+                                                pointer: (point.x, point.y),
+                                                size: project_size,
+                                            }));
+                                        },
                                     }
                                 }
                             }
