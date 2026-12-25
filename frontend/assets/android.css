@@ -1444,6 +1444,7 @@ html:has(.android-shell) {
 .a-theme-card {
     display: flex;
     flex-direction: column;
+    align-items: stretch;
     gap: 8px;
     padding: 8px;
     border: 1.5px solid var(--a-line);
@@ -2266,4 +2267,10 @@ html:has(.android-shell) {
     .android-app .project-dialog-tag {
         display: none;
     }
+}
+
+.android-app input,
+.android-app textarea,
+.android-app select {
+    font-size: 16px;
 }

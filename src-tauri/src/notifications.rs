@@ -276,6 +276,21 @@ pub fn setup_android_channel(app: &AppHandle) {
     });
 }
 
+/// iOS local notifications require explicit authorization before the system
+/// displays them; prompt once at startup like the Android permission flow.
+#[cfg(target_os = "ios")]
+pub fn setup_ios_permission(app: &AppHandle) {
+    if app.try_state::<Notification<Wry>>().is_none() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(notification) = app.try_state::<Notification<Wry>>() {
+            let _ = notification.request_permission();
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

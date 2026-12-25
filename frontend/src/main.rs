@@ -304,7 +304,7 @@ fn App() -> Element {
         if let Ok(stamp) = api::external_change_stamp().await {
             external_stamp.set(stamp);
         }
-        if !api::is_android() {
+        if !api::is_mobile() {
             if let Ok(status) = api::agent_mcp_status().await {
                 mcp_status.set(status);
             }
@@ -323,7 +323,7 @@ fn App() -> Element {
                 );
             }
         }
-        if !api::is_android() {
+        if !api::is_mobile() {
             if let Ok(settings) = api::ai_get_agent_settings().await {
                 ai_agent_settings.set(settings);
             }
@@ -493,7 +493,7 @@ fn App() -> Element {
     });
 
     let open_update_modal = move |_| {
-        if !api::is_android() {
+        if !api::is_mobile() {
             update_error.set(None);
             update_installed.set(false);
             update_saved_path.set(None);
@@ -596,7 +596,7 @@ fn App() -> Element {
     };
 
     let open_storage_modal = move |_| {
-        if api::is_android() {
+        if api::is_mobile() {
             return;
         }
         storage_error.set(None);
@@ -1267,7 +1267,7 @@ fn App() -> Element {
 
     let today = date::today_iso();
     let today_text = date::today_label();
-    let android = api::is_android();
+    let mobile = api::is_mobile();
     let active = active_view();
     let search_value = search();
     let snapshot_value = snapshot();
@@ -1277,9 +1277,9 @@ fn App() -> Element {
     let sync_modal_open_value = sync_modal_open();
     let theme_modal_open_value = theme_modal_open();
     let language_modal_open_value = language_modal_open();
-    let mcp_modal_open_value = !api::is_android() && mcp_modal_open();
-    let update_modal_open_value = !api::is_android() && update_modal_open();
-    let storage_modal_open_value = !api::is_android() && storage_modal_open();
+    let mcp_modal_open_value = !api::is_mobile() && mcp_modal_open();
+    let update_modal_open_value = !api::is_mobile() && update_modal_open();
+    let storage_modal_open_value = !api::is_mobile() && storage_modal_open();
 
     let lists = snapshot_value
         .as_ref()
@@ -1397,7 +1397,7 @@ fn App() -> Element {
     };
     rsx! {
         document::Stylesheet { href: MAIN_CSS }
-        if android {
+        if mobile {
             document::Stylesheet { href: ANDROID_CSS }
         }
 
@@ -1440,8 +1440,8 @@ fn App() -> Element {
                 }
             }
         } else {
-            div { class: if android { "app-shell android-app" } else { "app-shell" },
-                if android {
+            div { class: if mobile { "app-shell android-app" } else { "app-shell" },
+                if mobile {
                     AndroidShell {
                         lists: lists.clone(),
                         todos: todos.clone(),
