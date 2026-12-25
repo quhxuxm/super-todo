@@ -1359,6 +1359,7 @@
     const projectBadge = add("span", "project-node-badge", projectEl, "Other");
     const projectWaiting = add("span", "node-status project-node-waiting", projectEl, "1 task");
     const projectPrereq = add("span", "node-due project-node-prereq", projectEl, "1 prereq");
+    const notesProbe = add("div", "node-notes-preview notes-rich", ready.el, "Notes");
 
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     host.appendChild(svg);
@@ -1466,6 +1467,9 @@
       projectWaitingText: computed(projectWaiting).color,
       projectPrereqBg: computed(projectPrereq).backgroundColor,
       projectPrereqText: computed(projectPrereq).color,
+      notesBg: effectiveBg(notesProbe),
+      notesBorder: computed(notesProbe).borderTopColor,
+      notesText: computed(notesProbe).color,
       doneColor: readEdge("edge-done").stroke,
       blockingColor: readEdge("edge-blocking").stroke,
       riskColor: readEdge("edge-blocking is-risk").stroke,
@@ -1488,12 +1492,19 @@
       const english = document.documentElement.lang === "en";
       const pal = probe.pal;
       const PAD = 36, HEAD = 92, LEGEND = 46, R = 16;
+      // Cards can be resized individually, so use each node's stored size
+      // instead of the default dimensions for bounds and drawing.
+      const nodeSize = (node) => ({
+        w: Number.isFinite(node.w) && node.w > 0 ? node.w : GRAPH_NODE_W,
+        h: Number.isFinite(node.h) && node.h > 0 ? node.h : GRAPH_NODE_H,
+      });
       let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
       for (const node of nodes) {
+        const { w, h } = nodeSize(node);
         minX = Math.min(minX, node.x);
         minY = Math.min(minY, node.y);
-        maxX = Math.max(maxX, node.x + GRAPH_NODE_W);
-        maxY = Math.max(maxY, node.y + GRAPH_NODE_H);
+        maxX = Math.max(maxX, node.x + w);
+        maxY = Math.max(maxY, node.y + h);
       }
       if (!isFinite(minX)) {
         minX = 0; minY = 0; maxX = GRAPH_NODE_W; maxY = GRAPH_NODE_H;
@@ -1549,6 +1560,60 @@
         }
         return lines;
       };
+      // Use the browser's own rich-text layout to get wrapped lines that match
+      // the on-screen notes preview (lists, paragraphs, bold, etc.).
+      const notesLines = (html, boxWidth) => {
+        if (!html) return [];
+        const probe = document.createElement("div");
+        probe.className = "node-notes-preview notes-rich";
+        probe.style.cssText =
+          "position:absolute;left:-99999px;top:0;width:" + boxWidth +
+          "px;box-sizing:border-box;opacity:0;pointer-events:none;";
+        probe.innerHTML = html;
+        // innerText omits generated list markers, so add them explicitly.
+        for (const list of probe.querySelectorAll("ol")) {
+          let index = parseInt(list.getAttribute("start") || "1", 10) || 1;
+          for (const li of list.children) {
+            if (li.tagName !== "LI") continue;
+            li.insertBefore(document.createTextNode(index + ". "), li.firstChild);
+            index += 1;
+          }
+        }
+        for (const list of probe.querySelectorAll("ul")) {
+          for (const li of list.children) {
+            if (li.tagName !== "LI") continue;
+            li.insertBefore(document.createTextNode("• "), li.firstChild);
+          }
+        }
+        document.body.appendChild(probe);
+        const text = probe.innerText || probe.textContent || "";
+        probe.remove();
+        return text.replace(/\r\n?/g, "\n").split("\n");
+      };
+      const drawNotes = (nx, ny, nw, nh, html) => {
+        if (!html || nh < 36) return;
+        roundRect(nx, ny, nw, nh, 9);
+        ctx.fillStyle = pal.notesBg;
+        ctx.fill();
+        ctx.strokeStyle = pal.notesBorder;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.save();
+        roundRect(nx, ny, nw, nh, 9);
+        ctx.clip();
+        ctx.font = "400 13px " + GRAPH_FONT;
+        ctx.fillStyle = pal.notesText;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        const maxW = nw - 20;
+        let ly = ny + 8;
+        for (const line of notesLines(html, nw)) {
+          if (ly > ny + nh - 8) break;
+          ctx.fillText(fitText(line, maxW), nx + 10, ly);
+          ly += 19.5;
+        }
+        ctx.restore();
+      };
 
       // header
       ctx.textAlign = "left";
@@ -1586,7 +1651,8 @@
       }
 
       for (const node of nodes) {
-        const x = node.x, y = node.y, w = GRAPH_NODE_W, h = GRAPH_NODE_H;
+        const x = node.x, y = node.y;
+        const { w, h } = nodeSize(node);
         ctx.save();
         ctx.globalAlpha = node.dimmed ? pal.dimmedOpacity : 1;
         if (node.project) {
@@ -1663,6 +1729,8 @@
             ctx.fillStyle = pal.projectPrereqText;
             ctx.fillText(fitText(preText, x + w - 13 - cursor), cursor + 2, chipY + 9);
           }
+          const projectNotesY = y + 12 + 40 + 8 + 17 + 8;
+          drawNotes(x + 13, projectNotesY, w - 26, y + h - 12 - projectNotesY, node.notes);
           ctx.restore();
           continue;
         }
@@ -1821,8 +1889,11 @@
           }
         });
 
-        // meta pinned to the bottom
-        const chipY = y + h - 13 - 17;
+        // On enlarged cards the meta sits under the header and the notes
+        // preview fills the rest; on normal cards the meta is pinned to bottom.
+        const notesTop = y + 92;
+        const hasNotes = h >= GRAPH_NODE_H * 1.5 && !!node.notes;
+        const chipY = hasNotes ? notesTop - 25 : y + h - 13 - 17;
         ctx.textBaseline = "middle";
         ctx.textAlign = "left";
         const listY = chipY - 11;
@@ -1868,6 +1939,9 @@
           ctx.fillStyle = chipText;
           ctx.fillText(text, cursor + 7, chipY + 9);
         }
+        if (hasNotes) {
+          drawNotes(x + 13, notesTop, w - 26, y + h - 12 - notesTop, node.notes);
+        }
         ctx.restore();
         ctx.restore();
       }
@@ -1904,7 +1978,8 @@
       ctx.restore();
 
       return (canvas.toDataURL("image/png").split(",")[1] || "");
-    } catch (_) {
+    } catch (err) {
+      console.error("graph PNG export failed", err);
       return "";
     } finally {
       probe.dispose();

@@ -1098,6 +1098,7 @@ struct GraphNodeView {
     notes_preview: Option<String>,
     /// Latest results for the risk and due triggers, shown on enlarged cards.
     ai_previews: Vec<NodeAiPreview>,
+    size: (f32, f32),
     x: f32,
     y: f32,
     completed: bool,
@@ -3847,6 +3848,7 @@ fn GraphCanvasView(
             ),
             notes_preview,
             ai_previews,
+            size: (node_w, node_h),
             x,
             y,
             completed: todo.completed,
@@ -4351,6 +4353,9 @@ fn GraphCanvasView(
                 serde_json::json!({
                     "x": node.x,
                     "y": node.y,
+                    "w": node.size.0,
+                    "h": node.size.1,
+                    "notes": node.notes_preview,
                     "title": node.title,
                     "list": node.list_name,
                     "listColor": node.list_color,
@@ -4375,6 +4380,9 @@ fn GraphCanvasView(
             export_nodes.push(serde_json::json!({
                 "x": project.x,
                 "y": project.y,
+                "w": project.size.0,
+                "h": project.size.1,
+                "notes": project.notes_preview,
                 "title": project.name,
                 "color": project.color,
                 "waiting": project.waiting,
