@@ -247,7 +247,7 @@ scripts\release.cmd 0.2.0 "本次更新说明"
 
 ### Android 自签名发布
 
-`build-android` job 在 `ubuntu-latest` 上安装 JDK 21、Android SDK Platform `android-37.0`、Build-Tools `37.0.0` 与 NDK `28.2.13676358`，调用 `scripts/build-android-release.sh --targets aarch64,armv7` 生成包含 arm64-v8a 与 armeabi-v7a 的通用 release APK，重命名为 `Super.Todo_<version>_android-universal.apk` 并随 Release 一起发布。该 APK 使用自签名证书，不参与桌面端的 `latest.json` 更新机制。
+`build-android` job 在 `ubuntu-latest` 上安装 JDK 21、Android SDK Platform `android-37.0`、Build-Tools `37.0.0` 与 NDK `28.2.13676358`，调用 `scripts/build-android-release.sh --targets aarch64,armv7` 生成包含 arm64-v8a 与 armeabi-v7a 的通用 release APK，重命名为 `Super.Todo_<version>_android-universal.apk` 并随 Release 一起发布。该 APK 使用自签名证书，不参与桌面端的 `latest.json` 更新机制。构建脚本注入的 release `signingConfig` 显式启用 v1 / v2 / v3 签名（`enableV1Signing` / `enableV2Signing` / `enableV3Signing`）：AGP 在 `minSdk >= 24` 时默认只打 v2 签名，部分国产 ROM 安装器或旧版安装器解析不到包信息（提示缺少 package info / packageInfo is null），同时带 JAR 签名可保证手工下载后直接安装。
 
 - **零配置**：未配置 secrets 时，workflow 每次运行都会临时生成一个新的自签名 keystore。APK 可以正常安装，但不同版本签名不同，用户升级时需要先卸载旧版。
 - **保持升级兼容（推荐一次配置）**：在本机运行 `./scripts/setup-android-signing.sh`，脚本会用 `keytool` 生成固定自签名 JKS（也支持 `--keystore` 复用已有密钥）并上传以下 secrets，之后每个 Release 的 APK 都用同一证书签名，可直接覆盖安装升级：
