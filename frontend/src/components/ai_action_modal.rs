@@ -1,8 +1,8 @@
 use dioxus::prelude::*;
 use super_todo_core::{
-    is_valid_datetime, next_ai_repeat_slot, AiRepeatSchedule, AiRunSource, AiRunStatus, AiTrigger,
-    SaveTaskAiActionsInput, TaskAiAction, TaskAiRun, Todo, AI_REPEAT_INTERVAL_MAX_MINUTES,
-    AI_REPEAT_INTERVAL_MIN_MINUTES,
+    date_part, is_valid_datetime, next_ai_repeat_slot, time_part, AiRepeatSchedule, AiRunSource,
+    AiRunStatus, AiTrigger, SaveTaskAiActionsInput, TaskAiAction, TaskAiRun, Todo,
+    AI_REPEAT_INTERVAL_MAX_MINUTES, AI_REPEAT_INTERVAL_MIN_MINUTES,
 };
 
 use crate::components::date_field::DateField;
@@ -849,6 +849,667 @@ fn AiActionCard(
                             div { class: "ai-history-list",
                                 for item in runs.iter().take(10) {
                                     div { key: "ai-history-{item.id}", class: "ai-history-row",
+                                        span { class: "ai-history-status {status_class(item.status)}",
+                                            {status_label(item.status)}
+                                        }
+                                        span { class: "ai-history-time",
+                                            if item.created_at > 0 {
+                                                {run_time_label(item.created_at)}
+                                            }
+                                        }
+                                        span { class: "ai-history-excerpt",
+                                            {excerpt(
+                                                if !item.result.trim().is_empty() { &item.result } else { &item.error },
+                                                70
+                                            )}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if enabled {
+                div { class: "ai-result-pending",
+                    Icon { name: "sparkle", size: 14 }
+                    span { {t("ai.result.enabled_waiting")} }
+                    button {
+                        r#type: "button",
+                        class: "ai-link-btn",
+                        disabled: busy,
+                        onclick: move |_| on_run.call(trigger),
+                        {t("ai.run_now")}
+                    }
+                }
+            } else {
+                div { class: "ai-result-pending muted",
+                    span { {t_args("ai.result.disabled_hint", &[label.to_string()])} }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mobile AI actions layout
+// ---------------------------------------------------------------------------
+
+fn short_datetime(value: &str) -> String {
+    let trimmed = value.trim();
+    let normalized = trimmed.replace(' ', "T");
+    if is_valid_datetime(&normalized) {
+        format!("{} {}", &normalized[5..10], &normalized[11..16])
+    } else {
+        trimmed.replace('T', " ")
+    }
+}
+
+fn mobile_trigger_value(value: Option<&str>, trigger: AiTrigger) -> String {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => value.replace('T', " "),
+        None => t(match trigger {
+            AiTrigger::Risk => "ai.time.unscheduled_risk",
+            AiTrigger::Due => "ai.time.unscheduled_due",
+            AiTrigger::Repeat => "ai.repeat.tab_time",
+        })
+        .to_string(),
+    }
+}
+
+fn short_trigger_summary(value: Option<&str>, fallback_key: &'static str) -> String {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => short_datetime(value),
+        None => t(fallback_key).to_string(),
+    }
+}
+
+fn short_end_datetime(start: &str, end: &str) -> String {
+    if date_part(start) == date_part(end) {
+        time_part(end)
+            .map(str::to_string)
+            .unwrap_or_else(|| short_datetime(end))
+    } else {
+        short_datetime(end)
+    }
+}
+
+fn preset_interval_label(minutes: u32) -> String {
+    match minutes {
+        60 => t_args("ai.repeat.hours", &["1".to_string()]),
+        120 => t_args("ai.repeat.hours", &["2".to_string()]),
+        _ => t_args("ai.repeat.minutes", &[minutes.to_string()]),
+    }
+}
+
+#[component]
+pub fn MobileAiActionsPanel(
+    todo_id: i64,
+    #[props(default)] risk_date: Option<String>,
+    #[props(default)] due_date: Option<String>,
+    draft: Signal<AiActionsDraft>,
+    runs: Vec<TaskAiRun>,
+    busy: bool,
+    error: Option<String>,
+    expanded: Signal<u8>,
+    on_run: EventHandler<AiTrigger>,
+    on_return_to_info: EventHandler<()>,
+) -> Element {
+    let mut draft = draft;
+    let mut expanded = expanded;
+    let mut risk_history = use_signal(|| false);
+    let mut due_history = use_signal(|| false);
+    let mut repeat_history = use_signal(|| false);
+
+    let risk_runs: Vec<TaskAiRun> = runs_for(&runs, todo_id, AiTrigger::Risk)
+        .into_iter()
+        .cloned()
+        .collect();
+    let due_runs: Vec<TaskAiRun> = runs_for(&runs, todo_id, AiTrigger::Due)
+        .into_iter()
+        .cloned()
+        .collect();
+    let repeat_runs: Vec<TaskAiRun> = runs_for(&runs, todo_id, AiTrigger::Repeat)
+        .into_iter()
+        .cloned()
+        .collect();
+    let risk_run_count = risk_runs.len();
+    let due_run_count = due_runs.len();
+    let repeat_run_count = repeat_runs.len();
+
+    let current_draft = draft();
+    let risk_enabled = current_draft.risk_enabled;
+    let due_enabled = current_draft.due_enabled;
+    let repeat_enabled = current_draft.repeat_enabled;
+    let risk_prompt = current_draft.risk_prompt.clone();
+    let due_prompt = current_draft.due_prompt.clone();
+    let repeat_prompt = current_draft.repeat_prompt.clone();
+    let repeat_start = current_draft.repeat_start.clone();
+    let repeat_end = current_draft.repeat_end.clone();
+    let repeat_interval_minutes = current_draft.repeat_interval_minutes;
+    let repeat_schedule = current_draft.repeat_schedule();
+    let repeat_due_error = current_draft.repeat_due_error(due_date.as_deref());
+
+    let risk_value = mobile_trigger_value(risk_date.as_deref(), AiTrigger::Risk);
+    let due_value = mobile_trigger_value(due_date.as_deref(), AiTrigger::Due);
+    let risk_summary = t_args(
+        "ai.mobile.risk_summary",
+        &[short_trigger_summary(risk_date.as_deref(), "ai.time.unscheduled_risk")],
+    );
+    let due_summary = t_args(
+        "ai.mobile.due_summary",
+        &[short_trigger_summary(due_date.as_deref(), "ai.time.unscheduled_due")],
+    );
+
+    let (repeat_next_label, repeat_summary, repeat_banner_sub) = match repeat_schedule.as_ref() {
+        Some(schedule) => {
+            let start_short = short_datetime(&schedule.start);
+            let end_short = short_end_datetime(&schedule.start, &schedule.end);
+            let interval = schedule.interval_minutes.to_string();
+            let summary = t_args(
+                "ai.mobile.repeat_summary",
+                &[interval.clone(), start_short.clone(), end_short.clone()],
+            );
+            let banner_sub = t_args(
+                "ai.mobile.repeat_banner_sub",
+                &[interval, start_short, end_short],
+            );
+            let now = date::local_now_minute();
+            let next = if now < schedule.start {
+                t_args(
+                    "ai.repeat.not_started",
+                    &[short_datetime(&schedule.start)],
+                )
+            } else {
+                match next_ai_repeat_slot(schedule, &now) {
+                    Some(slot) => t_args("ai.repeat.next", &[short_datetime(&slot)]),
+                    None => t("ai.repeat.next_none").to_string(),
+                }
+            };
+            (next, summary, banner_sub)
+        }
+        None => (
+            t("ai.repeat.incomplete").to_string(),
+            t("ai.repeat.tab_time").to_string(),
+            String::new(),
+        ),
+    };
+
+    let expanded_now = expanded();
+    let custom_interval = ![15u32, 30, 60, 120].contains(&repeat_interval_minutes);
+    let today = date::today_iso();
+
+    let risk_detail = rsx! {
+        div { class: "mai-info-strip",
+            Icon { name: "clock", size: 15 }
+            span { class: "mai-info-label", {t("ai.mobile.trigger_time")} }
+            span { class: "mai-info-value", "{risk_value}" }
+            button {
+                r#type: "button",
+                class: "mai-info-link",
+                onclick: move |_| on_return_to_info.call(()),
+                {t("ai.mobile.edit_in_info")}
+            }
+        }
+        div { class: "mai-section",
+            MobileAiPromptField {
+                label: t("ai.field.prompt").to_string(),
+                trigger: AiTrigger::Risk,
+                enabled: risk_enabled,
+                prompt: risk_prompt.clone(),
+                busy,
+                on_prompt: move |value: String| draft.write().risk_prompt = value,
+            }
+        }
+        div { class: "mai-section",
+            div { class: "mai-section-head",
+                span { class: "mai-section-label", {t("ai.mobile.latest_run")} }
+                span { class: "mai-section-hint",
+                    if risk_run_count == 0 {
+                        {t("ai.mobile.no_history")}
+                    } else {
+                        {t_args("ai.mobile.history_summary", &[risk_run_count.to_string()])}
+                    }
+                }
+            }
+            MobileAiRunBlock {
+                trigger: AiTrigger::Risk,
+                enabled: risk_enabled,
+                runs: risk_runs,
+                busy,
+                history_open: risk_history(),
+                on_run,
+                on_toggle_history: move |_| risk_history.toggle(),
+            }
+        }
+    };
+
+    let due_detail = rsx! {
+        div { class: "mai-info-strip",
+            Icon { name: "clock", size: 15 }
+            span { class: "mai-info-label", {t("ai.mobile.trigger_time")} }
+            span { class: "mai-info-value", "{due_value}" }
+            button {
+                r#type: "button",
+                class: "mai-info-link",
+                onclick: move |_| on_return_to_info.call(()),
+                {t("ai.mobile.edit_in_info")}
+            }
+        }
+        div { class: "mai-section",
+            MobileAiPromptField {
+                label: t("ai.field.prompt").to_string(),
+                trigger: AiTrigger::Due,
+                enabled: due_enabled,
+                prompt: due_prompt.clone(),
+                busy,
+                on_prompt: move |value: String| draft.write().due_prompt = value,
+            }
+        }
+        div { class: "mai-section",
+            div { class: "mai-section-head",
+                span { class: "mai-section-label", {t("ai.mobile.latest_run")} }
+                span { class: "mai-section-hint",
+                    if due_run_count == 0 {
+                        {t("ai.mobile.no_history")}
+                    } else {
+                        {t_args("ai.mobile.history_summary", &[due_run_count.to_string()])}
+                    }
+                }
+            }
+            MobileAiRunBlock {
+                trigger: AiTrigger::Due,
+                enabled: due_enabled,
+                runs: due_runs,
+                busy,
+                history_open: due_history(),
+                on_run,
+                on_toggle_history: move |_| due_history.toggle(),
+            }
+        }
+    };
+
+    let repeat_detail = rsx! {
+        if let Some(_schedule) = repeat_schedule.as_ref() {
+            div { class: "mai-next-banner",
+                span { class: "mai-next-icon", Icon { name: "clock", size: 18 } }
+                span { class: "mai-next-copy",
+                    div { class: "mai-next-title", "{repeat_next_label}" }
+                    div { class: "mai-next-sub", "{repeat_banner_sub}" }
+                }
+            }
+        } else {
+            div { class: "mai-next-banner missing",
+                span { class: "mai-next-icon", Icon { name: "repeat", size: 18 } }
+                span { class: "mai-next-copy",
+                    div { class: "mai-next-title", "{repeat_next_label}" }
+                }
+            }
+        }
+        div { class: "mai-section",
+            div { class: "mai-time-field",
+                div { class: "mai-time-head",
+                    span { class: "mai-section-label", {t("ai.repeat.start")} }
+                    span { class: "mai-time-hint", {t("ai.mobile.start_hint")} }
+                }
+                DateField {
+                    id: "ai-repeat-start".to_string(),
+                    label: t("ai.repeat.start").to_string(),
+                    value: repeat_start.clone(),
+                    today: today.clone(),
+                    compact: false,
+                    disabled: busy,
+                    on_change: move |value| draft.write().repeat_start = value,
+                }
+            }
+            div { class: "mai-time-field",
+                div { class: "mai-time-head",
+                    span { class: "mai-section-label", {t("ai.repeat.end")} }
+                    span { class: "mai-time-hint", {t("ai.mobile.end_hint")} }
+                }
+                DateField {
+                    id: "ai-repeat-end".to_string(),
+                    label: t("ai.repeat.end").to_string(),
+                    value: repeat_end.clone(),
+                    today: today.clone(),
+                    compact: false,
+                    disabled: busy,
+                    on_change: move |value| draft.write().repeat_end = value,
+                }
+            }
+            p { class: "mai-field-note", {t("ai.mobile.schedule_hint")} }
+            if let Some(message) = repeat_due_error.as_ref() {
+                p { class: "mai-field-note mai-error-text", role: "alert", "{message}" }
+            }
+        }
+        div { class: "mai-section",
+            div { class: "mai-section-head",
+                span { class: "mai-section-label", {t("ai.repeat.interval")} }
+                span { class: "mai-section-hint", {t_args("ai.repeat.minutes", &[repeat_interval_minutes.to_string()])} }
+            }
+            div { class: "mai-interval-grid",
+                for minutes in [15u32, 30, 60, 120] {
+                    button {
+                        key: "mai-interval-{minutes}",
+                        r#type: "button",
+                        class: if repeat_interval_minutes == minutes { "mai-interval-preset active" } else { "mai-interval-preset" },
+                        disabled: busy,
+                        onclick: move |_| draft.write().repeat_interval_minutes = minutes,
+                        {preset_interval_label(minutes)}
+                    }
+                }
+            }
+            div { class: if custom_interval { "mai-custom-row active" } else { "mai-custom-row" },
+                span { class: "mai-custom-label", {t("ai.mobile.custom_interval")} }
+                span { class: "mai-stepper",
+                    button {
+                        r#type: "button",
+                        disabled: busy || repeat_interval_minutes <= AI_REPEAT_INTERVAL_MIN_MINUTES,
+                        aria_label: "-",
+                        onclick: move |_| {
+                            let current = draft().repeat_interval_minutes;
+                            let next = current.saturating_sub(15).max(AI_REPEAT_INTERVAL_MIN_MINUTES);
+                            draft.write().repeat_interval_minutes = next;
+                        },
+                        "−"
+                    }
+                    input {
+                        class: "mai-stepper-input",
+                        r#type: "number",
+                        min: "{AI_REPEAT_INTERVAL_MIN_MINUTES}",
+                        max: "{AI_REPEAT_INTERVAL_MAX_MINUTES}",
+                        step: "1",
+                        value: "{repeat_interval_minutes}",
+                        disabled: busy,
+                        aria_label: t("ai.repeat.interval"),
+                        oninput: move |event| {
+                            if let Ok(value) = event.value().trim().parse::<u32>() {
+                                if (AI_REPEAT_INTERVAL_MIN_MINUTES..=AI_REPEAT_INTERVAL_MAX_MINUTES).contains(&value) {
+                                    draft.write().repeat_interval_minutes = value;
+                                }
+                            }
+                        },
+                    }
+                    button {
+                        r#type: "button",
+                        disabled: busy || repeat_interval_minutes >= AI_REPEAT_INTERVAL_MAX_MINUTES,
+                        aria_label: "+",
+                        onclick: move |_| {
+                            let current = draft().repeat_interval_minutes;
+                            let next = current.saturating_add(15).min(AI_REPEAT_INTERVAL_MAX_MINUTES);
+                            draft.write().repeat_interval_minutes = next;
+                        },
+                        "+"
+                    }
+                }
+                span { class: "mai-custom-unit", {t("ai.repeat.custom_unit")} }
+            }
+            if !repeat_enabled {
+                p { class: "mai-field-note", {t("ai.repeat.disabled_hint")} }
+            }
+        }
+        div { class: "mai-section",
+            MobileAiPromptField {
+                label: t("ai.field.prompt").to_string(),
+                trigger: AiTrigger::Repeat,
+                enabled: repeat_enabled,
+                prompt: repeat_prompt.clone(),
+                busy,
+                on_prompt: move |value: String| draft.write().repeat_prompt = value,
+            }
+        }
+        div { class: "mai-section",
+            div { class: "mai-section-head",
+                span { class: "mai-section-label", {t("ai.mobile.latest_run")} }
+                span { class: "mai-section-hint",
+                    if repeat_run_count == 0 {
+                        {t("ai.mobile.no_history")}
+                    } else {
+                        {t_args("ai.mobile.history_summary", &[repeat_run_count.to_string()])}
+                    }
+                }
+            }
+            MobileAiRunBlock {
+                trigger: AiTrigger::Repeat,
+                enabled: repeat_enabled,
+                runs: repeat_runs,
+                busy,
+                history_open: repeat_history(),
+                on_run,
+                on_toggle_history: move |_| repeat_history.toggle(),
+            }
+        }
+    };
+
+    rsx! {
+        div { class: "mai-panel",
+            if let Some(message) = error.as_ref() {
+                p { class: "mai-error", role: "alert", "{message}" }
+            }
+            MobileAiActionCard {
+                trigger: AiTrigger::Risk,
+                summary: risk_summary,
+                expanded: expanded_now == 0,
+                enabled: risk_enabled,
+                busy,
+                on_expand: move |_| {
+                    expanded.set(if expanded() == 0 { 255 } else { 0 });
+                },
+                on_toggle: move |_| {
+                    let next = !draft().risk_enabled;
+                    draft.write().risk_enabled = next;
+                },
+                detail: risk_detail,
+            }
+            MobileAiActionCard {
+                trigger: AiTrigger::Due,
+                summary: due_summary,
+                expanded: expanded_now == 1,
+                enabled: due_enabled,
+                busy,
+                on_expand: move |_| {
+                    expanded.set(if expanded() == 1 { 255 } else { 1 });
+                },
+                on_toggle: move |_| {
+                    let next = !draft().due_enabled;
+                    draft.write().due_enabled = next;
+                },
+                detail: due_detail,
+            }
+            MobileAiActionCard {
+                trigger: AiTrigger::Repeat,
+                summary: repeat_summary,
+                expanded: expanded_now == 2,
+                enabled: repeat_enabled,
+                busy,
+                on_expand: move |_| {
+                    expanded.set(if expanded() == 2 { 255 } else { 2 });
+                },
+                on_toggle: move |_| {
+                    let next = !draft().repeat_enabled;
+                    draft.write().repeat_enabled = next;
+                },
+                detail: repeat_detail,
+            }
+        }
+    }
+}
+
+#[component]
+fn MobileAiActionCard(
+    trigger: AiTrigger,
+    summary: String,
+    expanded: bool,
+    enabled: bool,
+    busy: bool,
+    on_expand: EventHandler<()>,
+    on_toggle: EventHandler<()>,
+    detail: Element,
+) -> Element {
+    let label = trigger_label(trigger);
+    let switch_label = t_args("ai.switch_label", &[label.to_string()]);
+    let kind_class = trigger_kind_class(trigger);
+    let icon_name = trigger_icon(trigger);
+    let mut card_class = format!("mai-card {kind_class}");
+    if expanded {
+        card_class.push_str(" expanded");
+    }
+    if !enabled {
+        card_class.push_str(" disabled");
+    }
+    rsx! {
+        div { class: "{card_class}",
+            div {
+                class: "mai-card-head",
+                onclick: move |_| on_expand.call(()),
+                span { class: "mai-kind-icon {kind_class}", Icon { name: icon_name, size: 19 } }
+                span { class: "mai-card-copy",
+                    span { class: "mai-card-name", "{label}" }
+                    span { class: "mai-card-sub", "{summary}" }
+                }
+                span { class: "mai-chevron", aria_hidden: "true",
+                    Icon { name: "chevron-down", size: 16 }
+                }
+                button {
+                    r#type: "button",
+                    class: if enabled { "switch on" } else { "switch" },
+                    role: "switch",
+                    aria_checked: if enabled { "true" } else { "false" },
+                    aria_label: "{switch_label}",
+                    title: "{switch_label}",
+                    disabled: busy,
+                    onclick: move |event| {
+                        event.stop_propagation();
+                        on_toggle.call(());
+                    },
+                }
+            }
+            if expanded {
+                div { class: "mai-card-divider" }
+                div { class: "mai-card-detail", {detail} }
+            }
+        }
+    }
+}
+
+#[component]
+fn MobileAiPromptField(
+    label: String,
+    trigger: AiTrigger,
+    enabled: bool,
+    prompt: String,
+    busy: bool,
+    on_prompt: EventHandler<String>,
+) -> Element {
+    let placeholder = match trigger {
+        AiTrigger::Risk => t("ai.prompt.placeholder_risk"),
+        AiTrigger::Due => t("ai.prompt.placeholder_due"),
+        AiTrigger::Repeat => t("ai.prompt.placeholder_repeat"),
+    };
+    let prompt_hint = if enabled {
+        t("ai.prompt.hint_enabled")
+    } else {
+        t("ai.prompt.hint_disabled")
+    };
+    rsx! {
+        div { class: "ai-prompt-field",
+            div { class: "ai-prompt-head",
+                span { class: "ai-prompt-label", "{label}" }
+                span { class: "ai-prompt-hint", "{prompt_hint}" }
+            }
+            textarea {
+                class: "ai-prompt-input",
+                rows: "3",
+                maxlength: "4000",
+                spellcheck: "false",
+                placeholder: "{placeholder}",
+                value: "{prompt}",
+                disabled: busy,
+                oninput: move |event| on_prompt.call(event.value()),
+            }
+            div { class: "ai-prompt-tags",
+                span { class: "ai-tag", {t("ai.prompt.tag_markdown")} }
+                span { class: "ai-tag", {t("ai.prompt.tag_context")} }
+            }
+        }
+    }
+}
+
+#[component]
+fn MobileAiRunBlock(
+    trigger: AiTrigger,
+    enabled: bool,
+    runs: Vec<TaskAiRun>,
+    busy: bool,
+    history_open: bool,
+    on_run: EventHandler<AiTrigger>,
+    on_toggle_history: EventHandler<()>,
+) -> Element {
+    let label = trigger_label(trigger);
+    let latest = runs.first().cloned();
+    let history_count = runs.len();
+    let active = latest.as_ref().is_some_and(|run| run.status.is_active());
+    rsx! {
+        div { class: "mai-run-block",
+            if let Some(run) = latest.as_ref() {
+                div { class: "ai-result-box {status_class(run.status)}",
+                    div { class: "ai-result-head",
+                        span { class: "ai-result-status {status_class(run.status)}",
+                            if run.status == AiRunStatus::Succeeded {
+                                Icon { name: "check", size: 12 }
+                            } else if run.status == AiRunStatus::Failed {
+                                Icon { name: "alert", size: 12 }
+                            } else {
+                                Icon { name: "sparkle", size: 12 }
+                            }
+                            {status_label(run.status)}
+                        }
+                        span { class: "ai-result-meta", {run_meta_label(run)} }
+                        span { class: "ai-result-recorded", {t("ai.result.recorded")} }
+                    }
+                    if !run.result.trim().is_empty() {
+                        pre { class: "ai-result-text", "{run.result}" }
+                    } else if run.status == AiRunStatus::Succeeded {
+                        div { class: "ai-result-empty", {t("ai.result.empty")} }
+                    }
+                    if !run.error.trim().is_empty() {
+                        pre { class: "ai-result-error", "{run.error}" }
+                    }
+                    div { class: "ai-result-foot",
+                        div { class: "ai-result-links",
+                            if enabled {
+                                button {
+                                    r#type: "button",
+                                    class: "ai-link-btn",
+                                    disabled: busy || active,
+                                    onclick: move |_| on_run.call(trigger),
+                                    if busy || active {
+                                        {t("ai.running_now")}
+                                    } else {
+                                        {t("ai.run_now")}
+                                    }
+                                }
+                            }
+                            if history_count > 0 {
+                                button {
+                                    r#type: "button",
+                                    class: "ai-link-btn",
+                                    onclick: move |_| on_toggle_history.call(()),
+                                    if history_open {
+                                        {t("ai.hide_history")}
+                                    } else {
+                                        {t_args("ai.history", &[history_count.to_string()])}
+                                    }
+                                }
+                            }
+                        }
+                        span { class: "ai-result-source", {source_label(run.source)} }
+                    }
+                    if history_open {
+                        div { class: "ai-history",
+                            div { class: "ai-history-title", {t("ai.history_title")} }
+                            div { class: "ai-history-list",
+                                for item in runs.iter().take(10) {
+                                    div { key: "mai-history-{item.id}", class: "ai-history-row",
                                         span { class: "ai-history-status {status_class(item.status)}",
                                             {status_label(item.status)}
                                         }

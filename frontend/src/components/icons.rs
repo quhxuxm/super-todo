@@ -25,6 +25,10 @@ pub fn Icon(name: &'static str, size: u32) -> Element {
                     circle { cx: "12", cy: "12", r: "4" }
                     path { d: "M12 2.5v2M12 19.5v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2.5 12h2M19.5 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" }
                 },
+                "clock" => rsx! {
+                    circle { cx: "12", cy: "12", r: "9" }
+                    path { d: "M12 7.2V12l3.2 1.9" }
+                },
                 "upcoming" | "calendar" => rsx! {
                     rect { x: "3.5", y: "5", width: "17", height: "15.5", rx: "3" }
                     path { d: "M8 3v4M16 3v4M3.5 10h17" }

@@ -13,6 +13,7 @@ use crate::api;
 use crate::components::ai_action_modal::{
     find_ai_action, latest_ai_run, run_meta_label, status_class, status_label, trigger_icon,
     trigger_kind_class, trigger_label, trigger_when_label, AiActionsDraft, AiActionsPanel,
+    MobileAiActionsPanel,
 };
 use crate::components::date_field::DateField;
 use crate::components::graph::DependencyChange;
@@ -1270,6 +1271,18 @@ fn EditTodoModal(
             Some(value)
         }
     };
+    let mobile = api::is_mobile();
+    let mobile_ai_expanded = use_signal(|| {
+        if ai_saved.risk_enabled {
+            0u8
+        } else if ai_saved.due_enabled {
+            1u8
+        } else if ai_saved.repeat_enabled {
+            2u8
+        } else {
+            0u8
+        }
+    });
     rsx! {
         div {
             class: "modal-overlay",
@@ -1686,18 +1699,40 @@ fn EditTodoModal(
                     }
                     }
                     div {
-                        class: if edit_tab() == 1 { "ai-tab-panel" } else { "ai-tab-panel hidden-panel" },
-                        AiActionsPanel {
-                            todo_id,
-                            risk_date: ai_risk_date,
-                            due_date: ai_due_date,
-                            draft: ai_draft,
-                            runs: ai_runs.clone(),
-                            busy: ai_busy,
-                            error: ai_error,
-                            on_save: move |_| {},
-                            on_run: move |trigger| on_run_ai_action.call((todo_id, trigger)),
-                            on_cancel: move |_| {},
+                        class: if edit_tab() == 1 {
+                            if mobile { "ai-tab-panel mai-tab-panel" } else { "ai-tab-panel" }
+                        } else {
+                            "ai-tab-panel hidden-panel"
+                        },
+                        if mobile {
+                            div { class: "mai-tab",
+                                MobileAiActionsPanel {
+                                    todo_id,
+                                    risk_date: ai_risk_date.clone(),
+                                    due_date: ai_due_date.clone(),
+                                    draft: ai_draft,
+                                    runs: ai_runs.clone(),
+                                    busy: ai_busy,
+                                    error: ai_error.clone(),
+                                    expanded: mobile_ai_expanded,
+                                    on_run: move |trigger| on_run_ai_action.call((todo_id, trigger)),
+                                    on_return_to_info: move |_| edit_tab.set(0),
+                                }
+                                p { class: "mai-field-note mai-config-hint", {t("ai.config_hint")} }
+                            }
+                        } else {
+                            AiActionsPanel {
+                                todo_id,
+                                risk_date: ai_risk_date.clone(),
+                                due_date: ai_due_date.clone(),
+                                draft: ai_draft,
+                                runs: ai_runs.clone(),
+                                busy: ai_busy,
+                                error: ai_error.clone(),
+                                on_save: move |_| {},
+                                on_run: move |trigger| on_run_ai_action.call((todo_id, trigger)),
+                                on_cancel: move |_| {},
+                            }
                         }
                     }
 

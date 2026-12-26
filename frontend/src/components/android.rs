@@ -9,6 +9,7 @@ use super_todo_core::{
 };
 
 use crate::components::ai_action_modal::{latest_run_for_task, status_label};
+use crate::components::date_field::DateField;
 use crate::components::icons::Icon;
 use crate::components::project_menu::ProjectPicker;
 use crate::components::theme_modal::Theme;
@@ -22,14 +23,6 @@ enum AndroidTab {
     Today,
     Graph,
     Profile,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DueChoice {
-    Today,
-    Tomorrow,
-    Later,
-    None,
 }
 
 #[derive(Clone, PartialEq)]
@@ -164,7 +157,8 @@ pub fn AndroidShell(
     let mut draft_title = use_signal(String::new);
     let mut draft_list = use_signal(|| INBOX_LIST_ID);
     let mut draft_priority = use_signal(|| Priority::Medium);
-    let mut draft_due = use_signal(|| DueChoice::Today);
+    let mut draft_due = use_signal(|| date::day_with_default_time(&today));
+    let mut draft_risk = use_signal(|| date::day_with_default_time(&today));
     let mut new_error = use_signal(|| None::<String>);
     let mut selected_day = use_signal(|| None::<String>);
     let mut project_picker = use_context::<Signal<Option<ProjectPicker>>>();
@@ -308,15 +302,18 @@ pub fn AndroidShell(
             .await;
         });
     };
-    let mut open_new = move || {
+    let today_for_open = today.clone();
+    let open_new = EventHandler::new(move |_: ()| {
+        let today_default = date::day_with_default_time(&today_for_open);
         draft_title.set(String::new());
         draft_list.set(default_list_id);
         draft_priority.set(Priority::Medium);
-        draft_due.set(DueChoice::Today);
+        draft_due.set(today_default.clone());
+        draft_risk.set(today_default);
         new_error.set(None);
         detail_id.set(None);
         new_open.set(true);
-    };
+    });
 
     let tab_value = tab();
     let (eyebrow, title) = match tab_value {
@@ -349,7 +346,7 @@ pub fn AndroidShell(
     let draft_list_value = draft_list();
     let draft_priority_value = draft_priority();
     let draft_due_value = draft_due();
-    let today_for_submit = today.clone();
+    let draft_risk_value = draft_risk();
 
     let project_filter_value = effective_project;
     let task_lists = lists.clone();
@@ -524,7 +521,7 @@ pub fn AndroidShell(
                                     body: t("android.empty.body").to_string(),
                                     action_label: tr("添加任务", "Add task").to_string(),
                                     action_icon: "plus",
-                                    on_action: move |_| open_new(),
+                                    on_action: move |_| open_new.call(()),
                                 }
                             }
                         } else {
@@ -649,7 +646,7 @@ pub fn AndroidShell(
                                 .to_string(),
                                 action_label: tr("添加任务", "Add task").to_string(),
                                 action_icon: "plus",
-                                on_action: move |_| open_new(),
+                                on_action: move |_| open_new.call(()),
                             }
                         } else {
                             if !day_open.is_empty() {
@@ -747,7 +744,7 @@ pub fn AndroidShell(
                                 new_open.set(false);
                                 detail_id.set(Some(id));
                             },
-                            on_new_task: move |_| open_new(),
+                            on_new_task: move |_| open_new.call(()),
                         }
                     }
                 } else {
@@ -979,7 +976,7 @@ pub fn AndroidShell(
                     class: "a-fab",
                     r#type: "button",
                     aria_label: tr("新建任务", "New task"),
-                    onclick: move |_| open_new(),
+                    onclick: move |_| open_new.call(()),
                     Icon { name: "plus", size: 26 }
                 }
                 button {
@@ -1085,44 +1082,46 @@ pub fn AndroidShell(
                     }
                     div { class: "a-field",
                         label { {tr("截止日期", "Due date")} }
-                        div { class: "a-choices",
-                            for (choice, label) in [
-                                (DueChoice::Today, tr("今天", "Today")),
-                                (DueChoice::Tomorrow, tr("明天", "Tomorrow")),
-                                (DueChoice::Later, tr("稍后", "Later")),
-                                (DueChoice::None, tr("不设日期", "No date")),
-                            ] {
-                                button {
-                                    key: "new-due-{label}",
-                                    class: if draft_due_value == choice { "a-choice active" } else { "a-choice" },
-                                    r#type: "button",
-                                    onclick: move |_| draft_due.set(choice),
-                                    "{label}"
+                        DateField {
+                            id: "android-new-due".to_string(),
+                            label: tr("截止日期", "Due date").to_string(),
+                            value: draft_due_value.clone(),
+                            today: today.clone(),
+                            compact: false,
+                            on_change: move |value: String| {
+                                let previous_due = draft_due();
+                                let previous_risk = draft_risk();
+                                draft_due.set(value.clone());
+                                if previous_risk.trim().is_empty() || previous_risk == previous_due {
+                                    draft_risk.set(value);
                                 }
-                            }
+                            },
+                        }
+                    }
+                    div { class: "a-field",
+                        label { {tr("风险阈值", "Risk threshold")} }
+                        DateField {
+                            id: "android-new-risk".to_string(),
+                            label: tr("风险阈值", "Risk threshold").to_string(),
+                            value: draft_risk_value.clone(),
+                            today: today.clone(),
+                            compact: false,
+                            on_change: move |value: String| draft_risk.set(value),
                         }
                     }
                     button {
                         class: "a-btn-primary",
                         r#type: "button",
                         onclick: move |_| {
-                            let due_date = match draft_due() {
-                                DueChoice::Today => {
-                                    Some(date::day_with_default_time(&today_for_submit))
-                                }
-                                DueChoice::Tomorrow => Some(date::day_with_default_time(
-                                    &date::add_days(&today_for_submit, 1),
-                                )),
-                                DueChoice::Later => Some(date::day_with_default_time(
-                                    &date::add_days(&today_for_submit, 7),
-                                )),
-                                DueChoice::None => None,
-                            };
+                            let due_value = draft_due();
+                            let risk_value = draft_risk();
+                            let due_date = (!due_value.trim().is_empty()).then_some(due_value.as_str());
+                            let risk_date = (!risk_value.trim().is_empty()).then_some(risk_value.as_str());
                             let clean = match clean_todo_fields(
                                 &draft_title(),
                                 "",
-                                due_date.as_deref(),
-                                None,
+                                due_date,
+                                risk_date,
                             ) {
                                 Ok(clean) => clean,
                                 Err(message) => {
@@ -1130,14 +1129,13 @@ pub fn AndroidShell(
                                     return;
                                 }
                             };
-                            let risk_date = clean.due_date.clone();
                             let list_id = draft_list();
                             on_create.call(CreateTodoInput {
                                 title: clean.title,
                                 notes: String::new(),
                                 priority: draft_priority(),
                                 due_date: clean.due_date,
-                                risk_date,
+                                risk_date: clean.risk_date,
                                 external: false,
                                 list_id,
                             });

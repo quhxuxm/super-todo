@@ -2274,3 +2274,740 @@ html:has(.android-shell) {
 .android-app select {
     font-size: 16px;
 }
+
+/* Android new-task date and risk controls */
+.android-shell .date-field.date-field-card {
+    height: 50px;
+    padding: 0 14px 0 10px;
+    border: 1px solid var(--a-line);
+    border-radius: 15px;
+    color: var(--a-ink);
+    background: var(--a-surface);
+    box-shadow: none;
+}
+
+.android-shell .date-field.date-field-card:hover,
+.android-shell .date-field.date-field-card:focus-within {
+    border-color: var(--a-accent);
+    background: var(--a-surface);
+    box-shadow: 0 0 0 3px var(--a-accent-soft);
+}
+
+.android-shell .date-field-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
+    color: var(--a-accent);
+    background: var(--a-accent-soft);
+}
+
+.android-shell .date-field-value {
+    color: var(--a-ink);
+    font-size: 15px;
+}
+
+.android-shell .date-field.is-empty .date-field-value {
+    color: var(--a-muted);
+    font-size: 15px;
+}
+
+.android-shell .date-field-hint {
+    color: var(--a-muted);
+    font-size: 11.5px;
+}
+
+.android-shell .date-field-clear {
+    color: var(--a-muted);
+    background: color-mix(in srgb, var(--a-ink) 7%, transparent);
+}
+
+.android-shell .date-field-clear:hover {
+    color: var(--a-ink);
+    background: color-mix(in srgb, var(--a-ink) 13%, transparent);
+}
+
+.android-shell .date-picker-overlay {
+    --card: var(--a-surface);
+    --line: var(--a-line);
+    --ink: var(--a-ink);
+    --ink-soft: var(--a-ink-2);
+    --muted: var(--a-muted);
+    --coral: var(--a-accent);
+    --coral-deep: var(--a-accent-2);
+    --coral-soft: var(--a-accent-soft);
+    --t-overlay: rgba(15, 12, 10, 0.55);
+    --t-border: var(--a-line);
+    --t-surface-2: var(--a-surface-2);
+    --t-surface-3: var(--a-bg-2);
+    --t-input: var(--a-surface-2);
+    --t-accent: var(--a-accent);
+    --t-accent-soft: var(--a-accent);
+    --t-accent-hover: #ffffff;
+    --t-accent-ring: var(--a-accent-soft);
+    --t-primary: var(--a-accent-2);
+    --t-primary-hover: var(--a-accent);
+}
+
+.android-shell .date-picker-card {
+    box-shadow: 0 30px 80px rgba(20, 15, 10, 0.36),
+        inset 0 2px 0 rgba(255, 255, 255, 0.35);
+}
+
+.android-shell .date-picker-month {
+    font-family: inherit;
+}
+
+.android-shell .date-picker-day.selected {
+    box-shadow: 0 6px 14px color-mix(in srgb, var(--a-accent) 32%, transparent);
+}
+/* ==========================================================================
+   Mobile AI actions tab panel (Android / iOS shared)
+   ========================================================================== */
+
+.mai-tab {
+    --ink: var(--a-ink);
+    --ink-soft: var(--a-ink-2);
+    --muted: var(--a-muted);
+    --line: var(--a-line);
+    --line-strong: color-mix(in srgb, var(--a-ink) 20%, var(--a-line));
+    --coral: var(--a-accent);
+    --coral-deep: var(--a-accent-2);
+    --coral-soft: var(--a-accent-soft);
+    --t-border: var(--a-line);
+    --t-border-strong: color-mix(in srgb, var(--a-ink) 20%, var(--a-line));
+    --t-surface: var(--a-surface);
+    --t-surface-2: var(--a-surface-2);
+    --t-surface-3: var(--a-bg-2);
+    --t-input: var(--a-surface);
+    --t-success: var(--a-green);
+    --t-success-soft: var(--a-green-soft);
+    --t-danger: var(--a-red);
+    --t-danger-soft: var(--a-red-soft);
+    --t-warning: var(--a-amber);
+    --t-warning-soft: var(--a-amber-soft);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    color: var(--a-ink);
+}
+
+.mai-tab .mai-card:last-child {
+    margin-bottom: 0;
+}
+
+.mai-config-hint {
+    margin: 10px 1px 0;
+}
+
+.mai-panel {
+    display: flex;
+    flex-direction: column;
+}
+
+.mai-error {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 10px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--a-red-soft);
+    color: var(--a-red);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.5;
+}
+
+.mai-card {
+    flex: none;
+    margin-bottom: 10px;
+    border: 1px solid var(--a-line);
+    border-radius: 17px;
+    background: var(--a-surface);
+    transition: border-color 0.18s, box-shadow 0.18s, background 0.18s;
+}
+
+.mai-card.expanded {
+    background: var(--a-surface);
+}
+
+.mai-card.risk.expanded {
+    border-color: color-mix(in srgb, var(--a-amber) 48%, var(--a-line));
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--a-amber) 10%, transparent);
+}
+
+.mai-card.due.expanded {
+    border-color: color-mix(in srgb, var(--a-accent) 52%, var(--a-line));
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--a-accent) 10%, transparent);
+}
+
+.mai-card.repeat.expanded {
+    border-color: color-mix(in srgb, var(--a-green) 46%, var(--a-line));
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--a-green) 10%, transparent);
+}
+
+.mai-card.disabled:not(.expanded) {
+    background: var(--a-surface-2);
+}
+
+.mai-card-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 12px 12px 13px;
+    cursor: pointer;
+    user-select: none;
+}
+
+.mai-kind-icon {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 38px;
+    height: 38px;
+    border-radius: 12px;
+}
+
+.mai-kind-icon.risk {
+    background: var(--a-amber-soft);
+    color: var(--a-amber);
+}
+
+.mai-kind-icon.due {
+    background: var(--a-accent-soft);
+    color: var(--a-accent-2);
+}
+
+.mai-kind-icon.repeat {
+    background: var(--a-green-soft);
+    color: var(--a-green);
+}
+
+.mai-card.disabled .mai-kind-icon {
+    filter: saturate(0.25);
+    opacity: 0.78;
+}
+
+.mai-card-copy {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.mai-card-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 14.5px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    line-height: 1.25;
+    color: var(--a-ink);
+}
+
+.mai-card.disabled .mai-card-name {
+    color: var(--a-ink-2);
+}
+
+.mai-card-sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
+    color: var(--a-muted);
+}
+
+.mai-chevron {
+    flex: none;
+    display: inline-flex;
+    color: #b1a79a;
+    transition: transform 0.2s ease;
+}
+
+.mai-card.expanded .mai-chevron {
+    transform: rotate(180deg);
+}
+
+.mai-card-head .switch {
+    position: relative;
+    flex: none;
+    width: 44px;
+    height: 26px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: #d8cfc2;
+    cursor: pointer;
+    opacity: 1;
+    transition: background 0.18s ease;
+}
+
+.mai-card-head .switch::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
+    transition: left 0.18s ease;
+}
+
+.mai-card-head .switch.on {
+    background: var(--a-accent);
+}
+
+.mai-card-head .switch.on::after {
+    left: 21px;
+}
+
+.mai-card-head .switch:disabled {
+    opacity: 0.6;
+}
+
+.mai-card-divider {
+    height: 1px;
+    margin: 0 13px;
+    background: var(--a-line);
+}
+
+.mai-card-detail {
+    padding: 12px 13px 14px;
+}
+
+.mai-info-strip {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-bottom: 13px;
+    padding: 10px 11px;
+    border: 1px solid var(--a-line);
+    border-radius: 12px;
+    background: var(--a-surface-2);
+    color: var(--a-ink-2);
+    font-size: 12px;
+}
+
+.mai-info-strip > .icon {
+    color: var(--a-muted);
+}
+
+.mai-info-label {
+    flex: none;
+    color: var(--a-muted);
+}
+
+.mai-info-value {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 650;
+}
+
+.mai-info-link {
+    flex: none;
+    margin-left: auto;
+    padding: 0;
+    color: var(--a-accent-2);
+    font-size: 11.5px;
+    font-weight: 650;
+}
+
+.mai-section {
+    margin-bottom: 14px;
+}
+
+.mai-section:last-child {
+    margin-bottom: 0;
+}
+
+.mai-section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 0 1px 7px;
+}
+
+.mai-section-label {
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--a-ink-2);
+}
+
+.mai-section-hint {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 10.5px;
+    color: var(--a-muted);
+}
+
+/* Prompt inside mobile drawer */
+.mai-tab .ai-prompt-field {
+    display: block;
+}
+
+.mai-tab .ai-prompt-head {
+    margin: 0 1px 7px;
+    gap: 10px;
+}
+
+.mai-tab .ai-prompt-label {
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--a-ink-2);
+}
+
+.mai-tab .ai-prompt-hint {
+    flex: none;
+    font-size: 10.5px;
+    color: var(--a-muted);
+    white-space: nowrap;
+}
+
+.mai-tab .ai-prompt-input {
+    min-height: 104px;
+    padding: 11px 12px;
+    border: 1px solid var(--line-strong, #d8ccbc);
+    border-radius: 13px;
+    background: var(--a-surface);
+    color: var(--a-ink);
+    font-size: 13.5px;
+    line-height: 1.62;
+    box-shadow: none;
+}
+
+.mai-tab .ai-prompt-input:focus {
+    outline: none;
+    border-color: var(--a-accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--a-accent) 13%, transparent);
+}
+
+.mai-card.disabled .ai-prompt-input {
+    background: var(--a-surface-2);
+    border-color: var(--a-line);
+    color: var(--a-ink-2);
+}
+
+.mai-tab .ai-prompt-tags {
+    gap: 6px;
+    margin-top: 8px;
+}
+
+.mai-tab .ai-tag {
+    padding: 3px 8px;
+    border: 0;
+    background: var(--a-surface-2);
+    color: var(--a-muted);
+    font-size: 10.5px;
+    font-weight: 600;
+}
+
+/* Repeat schedule */
+.mai-next-banner {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 12px;
+    padding: 10px 11px;
+    border: 1px solid color-mix(in srgb, var(--a-green) 22%, var(--a-line));
+    border-radius: 13px;
+    background: color-mix(in srgb, var(--a-green-soft) 74%, #fff);
+}
+
+.mai-next-banner.missing {
+    border-color: var(--a-line);
+    background: var(--a-surface-2);
+}
+
+.mai-next-icon {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 10px;
+    background: var(--a-surface);
+    color: var(--a-green);
+    box-shadow: 0 1px 3px rgba(30, 80, 55, 0.12);
+}
+
+.mai-next-banner.missing .mai-next-icon {
+    color: var(--a-muted);
+    box-shadow: none;
+}
+
+.mai-next-copy {
+    flex: 1;
+    min-width: 0;
+}
+
+.mai-next-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--a-green);
+}
+
+.mai-next-banner.missing .mai-next-title {
+    color: var(--a-ink-2);
+    font-weight: 600;
+}
+
+.mai-next-sub {
+    margin-top: 2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 10.5px;
+    color: var(--a-muted);
+}
+
+.mai-time-field + .mai-time-field {
+    margin-top: 10px;
+}
+
+.mai-time-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 0 1px 6px;
+}
+
+.mai-time-hint {
+    flex: none;
+    font-size: 10px;
+    color: var(--a-muted);
+}
+
+.mai-tab .date-field.date-field-card {
+    height: 54px;
+    padding: 0 12px 0 10px;
+    border: 1px solid var(--a-line);
+    border-radius: 15px;
+    background: var(--a-surface);
+    color: var(--a-ink);
+    box-shadow: none;
+}
+
+.mai-tab .date-field.date-field-card:hover,
+.mai-tab .date-field.date-field-card:focus-within {
+    border-color: var(--a-accent);
+    background: var(--a-surface);
+    box-shadow: 0 0 0 3px var(--a-accent-soft);
+}
+
+.mai-tab .date-field-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
+    background: var(--a-green-soft);
+    color: var(--a-green);
+}
+
+.mai-tab .date-field-value {
+    color: var(--a-ink);
+    font-size: 14px;
+    font-weight: 700;
+}
+
+.mai-tab .date-field.is-empty .date-field-value {
+    color: var(--a-muted);
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.mai-tab .date-field-hint {
+    color: var(--a-muted);
+    font-size: 11px;
+}
+
+.mai-tab .date-field-clear {
+    color: var(--a-muted);
+    background: color-mix(in srgb, var(--a-ink) 7%, transparent);
+}
+
+.mai-field-note {
+    margin: 7px 1px 0;
+    color: var(--a-muted);
+    font-size: 10.5px;
+    line-height: 1.55;
+}
+
+.mai-error-text {
+    color: var(--a-red);
+    font-weight: 650;
+}
+
+.mai-interval-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.mai-interval-preset {
+    height: 42px;
+    border: 1px solid var(--a-line);
+    border-radius: 12px;
+    background: var(--a-surface);
+    color: var(--a-ink-2);
+    font-size: 12.5px;
+    font-weight: 650;
+    transition: border-color 0.15s, background 0.15s, color 0.15s, box-shadow 0.15s;
+}
+
+.mai-interval-preset.active {
+    border-color: color-mix(in srgb, var(--a-accent) 62%, var(--a-line));
+    background: var(--a-accent-soft);
+    color: var(--a-accent-2);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--a-accent) 10%, transparent);
+}
+
+.mai-custom-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 44px;
+    margin-top: 8px;
+    padding: 0 9px 0 13px;
+    border: 1px solid var(--a-line);
+    border-radius: 12px;
+    background: var(--a-surface);
+    color: var(--a-ink-2);
+    font-size: 12.5px;
+    font-weight: 620;
+}
+
+.mai-custom-row.active {
+    border-color: color-mix(in srgb, var(--a-accent) 62%, var(--a-line));
+    background: var(--a-accent-soft);
+    color: var(--a-accent-2);
+}
+
+.mai-custom-label {
+    flex: 1;
+}
+
+.mai-stepper {
+    display: inline-flex;
+    align-items: center;
+    height: 32px;
+    overflow: hidden;
+    border: 1px solid var(--line-strong, #d8ccbc);
+    border-radius: 9px;
+    background: var(--a-surface);
+}
+
+.mai-stepper button {
+    width: 28px;
+    height: 100%;
+    color: var(--a-muted);
+    font-size: 16px;
+    line-height: 1;
+}
+
+.mai-stepper button:disabled {
+    opacity: 0.4;
+}
+
+.mai-stepper-input {
+    width: 40px;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    border-right: 1px solid var(--a-line);
+    border-left: 1px solid var(--a-line);
+    outline: none;
+    background: transparent;
+    color: var(--a-ink);
+    font-size: 13px;
+    font-weight: 700;
+    text-align: center;
+    -moz-appearance: textfield;
+}
+
+.mai-stepper-input::-webkit-outer-spin-button,
+.mai-stepper-input::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+
+.mai-custom-unit {
+    color: var(--a-muted);
+    font-size: 11.5px;
+}
+
+/* Latest run */
+.mai-run-block .ai-result-box {
+    margin-top: 0;
+    padding: 10px 11px;
+    border-radius: 13px;
+}
+
+.mai-run-block .ai-result-box.ai-done {
+    border-color: color-mix(in srgb, var(--a-green) 25%, var(--a-line));
+    background: color-mix(in srgb, var(--a-green-soft) 42%, #fff);
+}
+
+.mai-run-block .ai-result-box.ai-failed {
+    border-color: color-mix(in srgb, var(--a-red) 30%, var(--a-line));
+    background: color-mix(in srgb, var(--a-red-soft) 48%, #fff);
+}
+
+.mai-run-block .ai-result-box.ai-pending {
+    border-color: color-mix(in srgb, var(--a-accent) 30%, var(--a-line));
+    background: color-mix(in srgb, var(--a-accent-soft) 45%, #fff);
+}
+
+.mai-run-block .ai-result-head {
+    gap: 6px 8px;
+}
+
+.mai-run-block .ai-result-status {
+    font-size: 11px;
+}
+
+.mai-run-block .ai-result-meta {
+    font-size: 10.5px;
+}
+
+.mai-run-block .ai-result-recorded {
+    display: none;
+}
+
+.mai-run-block .ai-result-text,
+.mai-run-block .ai-result-error {
+    margin-top: 7px;
+    max-height: 220px;
+    font-size: 12px;
+    line-height: 1.6;
+}
+
+.mai-run-block .ai-result-foot {
+    flex-wrap: wrap;
+    margin-top: 8px;
+}
+
+.mai-run-block .ai-link-btn {
+    color: var(--a-accent-2);
+    font-size: 11.5px;
+}
+
+.mai-run-block .ai-result-pending {
+    flex-wrap: wrap;
+    margin-top: 0;
+    padding: 9px 10px;
+    border-radius: 11px;
+    font-size: 12px;
+}
+
+/* Fixed footer */

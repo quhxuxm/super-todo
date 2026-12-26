@@ -512,6 +512,62 @@
       return { title, notes, dueDate, riskDate };
     }
 
+    function cleanAiDateTime(value, label) {
+      const text = value ? String(value).trim() : "";
+      if (!text) return null;
+      const match = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}))?$/.exec(text);
+      if (!match) throw `${label}格式应为 YYYY-MM-DDTHH:MM`;
+      const year = Number(match[1]);
+      const month = Number(match[2]);
+      const day = Number(match[3]);
+      const hour = match[4] === undefined ? 0 : Number(match[4]);
+      const minute = match[5] === undefined ? 0 : Number(match[5]);
+      const valid =
+        year >= 1 &&
+        month >= 1 &&
+        month <= 12 &&
+        day >= 1 &&
+        day <= new Date(year, month, 0).getDate() &&
+        hour <= 23 &&
+        minute <= 59;
+      if (!valid) throw `${label}格式应为 YYYY-MM-DDTHH:MM`;
+      return `${match[1]}-${match[2]}-${match[3]}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+    }
+
+    function cleanAiAction(todo, trigger, value) {
+      const prompt = String(value.prompt || "").trim();
+      if ([...prompt].length > 4000) throw "AI 动作说明不能超过 4000 个字符";
+      const enabled = !!value.enabled;
+      if (enabled && !prompt) throw "启用 AI 动作前请填写动作说明";
+      if (trigger !== "repeat") {
+        return { enabled, prompt, repeatStart: null, repeatEnd: null, intervalMinutes: null };
+      }
+      const repeatStart = cleanAiDateTime(value.repeatStart, "日期时间");
+      const repeatEnd = cleanAiDateTime(value.repeatEnd, "日期时间");
+      let intervalMinutes = null;
+      if (value.intervalMinutes !== undefined && value.intervalMinutes !== null) {
+        const minutes = Number(value.intervalMinutes);
+        if (!Number.isInteger(minutes) || minutes < 1 || minutes > 10080) {
+          throw "执行间隔必须在 1 到 10080 分钟之间";
+        }
+        intervalMinutes = minutes;
+      }
+      if (repeatStart && repeatEnd && repeatEnd <= repeatStart) {
+        throw "结束时间必须晚于开始时间";
+      }
+      if (enabled) {
+        if (!repeatStart) throw "重复执行需要设置开始时间";
+        if (!repeatEnd) throw "重复执行需要设置结束时间";
+        if (intervalMinutes === null) throw "重复执行需要设置执行间隔";
+      }
+      const due = cleanAiDateTime(todo.dueDate, "日期时间");
+      if (due) {
+        if (repeatStart && repeatStart > due) throw "重复开始时间不能超过任务的截止时间";
+        if (repeatEnd && repeatEnd > due) throw "重复结束时间不能超过任务的截止时间";
+      }
+      return { enabled, prompt, repeatStart, repeatEnd, intervalMinutes };
+    }
+
     function ensureList(db, id) {
       if (!db.lists.some((list) => list.id === id)) throw "所选项目不存在";
     }
@@ -1166,28 +1222,27 @@
           const input = args.input || {};
           const todo = db.todos.find((item) => item.id === input.todoId);
           if (!todo) throw "任务不存在或已被删除";
-          for (const trigger of ["risk", "due"]) {
-            const value = input[trigger] || {};
-            const enabled = !!value.enabled;
-            const prompt = String(value.prompt || "").trim();
-            if (enabled && !prompt) throw "启用 AI 动作前请填写动作说明";
+          for (const trigger of ["risk", "due", "repeat"]) {
+            const clean = cleanAiAction(todo, trigger, input[trigger] || {});
             const existing = db.aiActions.find(
               (action) => action.todoId === input.todoId && action.trigger === trigger
             );
             if (existing) {
-              existing.enabled = enabled;
-              existing.prompt = prompt;
+              existing.enabled = clean.enabled;
+              existing.prompt = clean.prompt;
+              existing.repeatStart = clean.repeatStart;
+              existing.repeatEnd = clean.repeatEnd;
+              existing.intervalMinutes = clean.intervalMinutes;
               existing.updatedAt = ts;
             } else {
               db.aiActions.push({
                 todoId: input.todoId,
                 trigger,
-                enabled,
-                prompt,
+                ...clean,
                 updatedAt: ts,
               });
             }
-            if (!enabled) {
+            if (!clean.enabled) {
               db.aiRuns.forEach((run) => {
                 if (
                   run.todoId === input.todoId &&
@@ -1206,7 +1261,9 @@
           const todo = db.todos.find((item) => item.id === args.todoId);
           if (!todo) throw "任务不存在或已被删除";
           const trigger = args.trigger;
-          if (trigger !== "risk" && trigger !== "due") throw "无效的 AI 触发时机";
+          if (trigger !== "risk" && trigger !== "due" && trigger !== "repeat") {
+            throw "无效的 AI 触发时机";
+          }
           const action = db.aiActions.find(
             (item) => item.todoId === args.todoId && item.trigger === trigger
           );
