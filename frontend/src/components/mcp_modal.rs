@@ -85,6 +85,9 @@ pub fn McpModal(
 
     let current_models = models.get(&effective_selected).cloned().unwrap_or_default();
     let current_models_for_menu = current_models.clone();
+    let agent_dirty = agent_checked != agent_settings.enabled
+        || selected_agent() != agent_settings.agent
+        || selected_model() != agent_settings.model;
 
     let toggle_model_menu = move |_| {
         if model_open() {
@@ -188,7 +191,11 @@ pub fn McpModal(
                             disabled: busy,
                             onclick: move |_| on_start.call(()),
                             {if busy {
-                                tr("处理中…", "Working…")
+                                if status.enabled {
+                                    tr("配置中…", "Configuring…")
+                                } else {
+                                    tr("启动并配置中…", "Starting & configuring…")
+                                }
                             } else if status.enabled {
                                 tr("重新配置 Agent", "Reconfigure agents")
                             } else {
@@ -424,12 +431,13 @@ pub fn McpModal(
                                 rsx! {
                             button {
                                 r#type: "button",
-                                class: "btn-primary",
-                                disabled: agent_saving,
+                                class: if !agent_dirty && !agent_saving { "btn-primary mcp-agent-saved" } else { "btn-primary" },
+                                disabled: agent_saving || !agent_dirty,
                                 onclick: move |_| {
-                                    if agent_saving {
+                                    if agent_saving || !agent_dirty {
                                         return;
                                     }
+                                    selected_agent.set(save_agent.clone());
                                     on_save_agent.call(AiAgentSettings {
                                         enabled: agent_enabled(),
                                         agent: save_agent.clone(),
@@ -438,6 +446,9 @@ pub fn McpModal(
                                 },
                                 if agent_saving {
                                     {t("mcp.agent.saving")}
+                                } else if !agent_dirty {
+                                    Icon { name: "check", size: 13 }
+                                    {t("mcp.agent.saved_button")}
                                 } else {
                                     {t("mcp.agent.save")}
                                 }

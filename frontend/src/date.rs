@@ -3,7 +3,7 @@
 //! part for arithmetic and read "today" from the browser's local clock (which
 //! follows the user's system timezone).
 
-use super_todo_core::date_part;
+use super_todo_core::{date_part, PICKER_DEFAULT_TIME};
 
 use crate::i18n::{is_en, tf, tr};
 
@@ -75,6 +75,15 @@ pub fn today_iso() -> String {
         now.get_month() + 1,
         now.get_date()
     )
+}
+
+/// Combine a calendar day with the default due/risk time (10:00).
+pub fn day_with_default_time(day: &str) -> String {
+    if day.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{}T{}", date_part(day), PICKER_DEFAULT_TIME)
+    }
 }
 
 /// A friendly sidebar/header date such as `12月15日 · 周二`.

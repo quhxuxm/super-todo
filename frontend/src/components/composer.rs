@@ -14,6 +14,7 @@ pub fn Composer(
     list_id: Signal<i64>,
     priority: Signal<Priority>,
     due_date: Signal<String>,
+    risk_date: Signal<String>,
     today: String,
     submitting: bool,
     error: Option<String>,
@@ -23,11 +24,13 @@ pub fn Composer(
     let mut list_id = list_id;
     let mut priority = priority;
     let mut due_date = due_date;
+    let mut risk_date = risk_date;
 
     let current_title = title();
     let selected_list = list_id();
     let selected_priority = priority();
     let current_due = due_date();
+    let current_risk = risk_date();
 
     rsx! {
         form {
@@ -49,6 +52,7 @@ pub fn Composer(
                     value: "{current_title}",
                     oninput: move |event| title.set(event.value()),
                 }
+                span { class: "composer-hint", {t("composer.hint")} }
                 button {
                     class: "btn-primary add-btn",
                     r#type: "submit",
@@ -92,11 +96,25 @@ pub fn Composer(
                     label: tr("截止日期", "Due date").to_string(),
                     value: current_due.clone(),
                     today: today.clone(),
-                    compact: true,
-                    on_change: move |value| due_date.set(value),
+                    compact: false,
+                    on_change: move |value: String| {
+                        let previous_due = due_date();
+                        let previous_risk = risk_date();
+                        due_date.set(value.clone());
+                        if previous_risk.trim().is_empty() || previous_risk == previous_due {
+                            risk_date.set(value);
+                        }
+                    },
                 }
 
-                span { class: "composer-hint", {t("composer.hint")} }
+                DateField {
+                    id: "quick-risk".to_string(),
+                    label: tr("风险阈值", "Risk threshold").to_string(),
+                    value: current_risk.clone(),
+                    today: today.clone(),
+                    compact: false,
+                    on_change: move |value| risk_date.set(value),
+                }
             }
 
             if let Some(message) = error {

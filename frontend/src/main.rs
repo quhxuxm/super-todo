@@ -214,6 +214,7 @@ fn App() -> Element {
     let mut quick_list = use_signal(|| INBOX_LIST_ID);
     let mut quick_priority = use_signal(|| Priority::Medium);
     let mut quick_due = use_signal(String::new);
+    let mut quick_risk = use_signal(String::new);
     let mut composer_error = use_signal(|| None::<String>);
     let mut submitting = use_signal(|| false);
 
@@ -691,20 +692,26 @@ fn App() -> Element {
         match &view {
             View::Today => {
                 quick_list.set(INBOX_LIST_ID);
-                quick_due.set(today_now);
+                let due = date::day_with_default_time(&today_now);
+                quick_due.set(due.clone());
+                quick_risk.set(due);
             }
             View::Upcoming => {
                 quick_list.set(INBOX_LIST_ID);
-                quick_due.set(date::add_days(&today_now, 1));
+                let due = date::day_with_default_time(&date::add_days(&today_now, 1));
+                quick_due.set(due.clone());
+                quick_risk.set(due);
             }
             View::List(id) => {
                 quick_list.set(*id);
                 quick_due.set(String::new());
+                quick_risk.set(String::new());
                 graph_project.set(*id);
             }
             View::All | View::Completed | View::Graph => {
                 quick_list.set(INBOX_LIST_ID);
                 quick_due.set(String::new());
+                quick_risk.set(String::new());
             }
         }
         let focus_search = matches!(view, View::Completed | View::Graph);
@@ -732,10 +739,21 @@ fn App() -> Element {
         let view = active_view();
         let today_now = date::today_iso();
         let mut due = quick_due();
+        let mut risk = quick_risk();
         if due.trim().is_empty() {
             match view {
-                View::Today => due = today_now,
-                View::Upcoming => due = date::add_days(&today_now, 1),
+                View::Today => {
+                    due = date::day_with_default_time(&today_now);
+                    if risk.trim().is_empty() {
+                        risk = due.clone();
+                    }
+                }
+                View::Upcoming => {
+                    due = date::day_with_default_time(&date::add_days(&today_now, 1));
+                    if risk.trim().is_empty() {
+                        risk = due.clone();
+                    }
+                }
                 _ => {}
             }
         }
@@ -744,7 +762,12 @@ fn App() -> Element {
         } else {
             Some(due.as_str())
         };
-        let clean = match clean_todo_fields(&quick_title(), "", due_opt, None) {
+        let risk_opt = if risk.trim().is_empty() {
+            None
+        } else {
+            Some(risk.as_str())
+        };
+        let clean = match clean_todo_fields(&quick_title(), "", due_opt, risk_opt) {
             Ok(clean) => clean,
             Err(message) => {
                 composer_error.set(Some(message));
@@ -764,13 +787,12 @@ fn App() -> Element {
             }
         };
         composer_error.set(None);
-        let risk_date = clean.due_date.clone();
         let input = CreateTodoInput {
             title: clean.title,
             notes: String::new(),
             priority: quick_priority(),
             due_date: clean.due_date,
-            risk_date,
+            risk_date: clean.risk_date,
             external: false,
             list_id,
         };
@@ -783,6 +805,7 @@ fn App() -> Element {
                 quick_priority.set(Priority::Medium);
                 if !matches!(active_view(), View::Today | View::Upcoming) {
                     quick_due.set(String::new());
+                    quick_risk.set(String::new());
                 }
                 focus_id("quick-add-input");
                 auto_sync();
@@ -1088,6 +1111,7 @@ fn App() -> Element {
                         quick_list.set(id);
                         quick_priority.set(Priority::Medium);
                         quick_due.set(String::new());
+                        quick_risk.set(String::new());
                         search.set(String::new());
                         composer_error.set(None);
                         focus_id("quick-add-input");
@@ -1133,6 +1157,7 @@ fn App() -> Element {
                         active_view.set(View::All);
                         search.set(String::new());
                         quick_due.set(String::new());
+                        quick_risk.set(String::new());
                         composer_error.set(None);
                     }
                     if quick_list() == list_id {
@@ -1641,6 +1666,7 @@ fn App() -> Element {
                                         list_id: quick_list,
                                         priority: quick_priority,
                                         due_date: quick_due,
+                                        risk_date: quick_risk,
                                         today: today.clone(),
                                         submitting: submitting(),
                                         error: composer_error(),

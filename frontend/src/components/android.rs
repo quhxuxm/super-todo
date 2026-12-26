@@ -1107,9 +1107,15 @@ pub fn AndroidShell(
                         r#type: "button",
                         onclick: move |_| {
                             let due_date = match draft_due() {
-                                DueChoice::Today => Some(today_for_submit.clone()),
-                                DueChoice::Tomorrow => Some(date::add_days(&today_for_submit, 1)),
-                                DueChoice::Later => Some(date::add_days(&today_for_submit, 7)),
+                                DueChoice::Today => {
+                                    Some(date::day_with_default_time(&today_for_submit))
+                                }
+                                DueChoice::Tomorrow => Some(date::day_with_default_time(
+                                    &date::add_days(&today_for_submit, 1),
+                                )),
+                                DueChoice::Later => Some(date::day_with_default_time(
+                                    &date::add_days(&today_for_submit, 7),
+                                )),
                                 DueChoice::None => None,
                             };
                             let clean = match clean_todo_fields(

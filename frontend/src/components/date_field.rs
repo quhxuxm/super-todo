@@ -1,4 +1,6 @@
 use dioxus::prelude::*;
+use dioxus::web::WebEventExt;
+use wasm_bindgen::JsCast;
 use super_todo_core::{date_part, time_part, PICKER_DEFAULT_TIME};
 
 use crate::components::icons::Icon;
@@ -142,7 +144,21 @@ pub fn DateField(
         }
 
         if is_open && !disabled {
-            div { class: "date-picker-overlay",
+            dialog {
+                class: "date-picker-overlay",
+                onmounted: move |event| {
+                    if let Some(dialog) = event
+                        .data()
+                        .try_as_web_event()
+                        .and_then(|element| element.dyn_into::<web_sys::HtmlDialogElement>().ok())
+                    {
+                        let _ = dialog.show_modal();
+                    }
+                },
+                oncancel: move |event| {
+                    event.prevent_default();
+                    open.set(false);
+                },
                 div { class: "date-picker-backdrop", onclick: move |_| open.set(false) }
 
                 div { class: "date-picker-card", role: "dialog", aria_label: tf(format!("选择{label}"), format!("Pick {label}")),

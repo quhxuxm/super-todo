@@ -1136,8 +1136,8 @@ fn EditTodoModal(
 
     use_effect(move || focus_selector_if_desktop("#edit-title"));
 
-    let today_chip = today.clone();
-    let tomorrow_chip = date::add_days(&today, 1);
+    let today_chip = date::day_with_default_time(&today);
+    let tomorrow_chip = date::day_with_default_time(&date::add_days(&today, 1));
 
     let current_title = title();
     let current_notes = notes();
@@ -1811,8 +1811,8 @@ fn CreateTaskModal(
 
     use_effect(move || focus_selector("#create-title"));
 
-    let today_chip = today.clone();
-    let tomorrow_chip = date::add_days(&today, 1);
+    let today_chip = date::day_with_default_time(&today);
+    let tomorrow_chip = date::day_with_default_time(&date::add_days(&today, 1));
 
     let current_title = title();
     let current_notes = notes();

@@ -446,7 +446,7 @@ pub fn validate_risk_date(raw: Option<&str>) -> Result<Option<String>, String> {
 pub const LEGACY_MIGRATED_TIME: &str = "00:00";
 
 /// Default time offered by the date/time picker when creating a new value.
-pub const PICKER_DEFAULT_TIME: &str = "09:00";
+pub const PICKER_DEFAULT_TIME: &str = "10:00";
 
 fn validate_optional_datetime(raw: Option<&str>, label: &str) -> Result<Option<String>, String> {
     let Some(raw) = raw else {
