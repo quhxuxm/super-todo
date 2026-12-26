@@ -687,12 +687,28 @@ fn tauri_ipc_smoke_test() {
             "input": {
                 "todoId": task_id,
                 "risk": { "enabled": true, "prompt": "分析这个任务的风险" },
-                "due": { "enabled": false, "prompt": "" }
+                "due": { "enabled": false, "prompt": "" },
+                "repeat": {
+                    "enabled": true,
+                    "prompt": "定时检查进展",
+                    "repeatStart": "2099-12-20T09:00",
+                    "repeatEnd": "2099-12-20T18:00",
+                    "intervalMinutes": 30
+                }
             }
         }),
     )
     .expect("save ai actions");
-    assert_eq!(ai_snapshot["aiActions"].as_array().unwrap().len(), 2);
+    assert_eq!(ai_snapshot["aiActions"].as_array().unwrap().len(), 3);
+    let repeat_action = ai_snapshot["aiActions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["trigger"] == "repeat")
+        .expect("repeat action present");
+    assert_eq!(repeat_action["repeatStart"], json!("2099-12-20T09:00"));
+    assert_eq!(repeat_action["repeatEnd"], json!("2099-12-20T18:00"));
+    assert_eq!(repeat_action["intervalMinutes"], json!(30));
     let risk_action = ai_snapshot["aiActions"]
         .as_array()
         .unwrap()

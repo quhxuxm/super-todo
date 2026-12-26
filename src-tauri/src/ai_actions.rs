@@ -688,6 +688,12 @@ pub fn tick_state(state: &AppState) -> bool {
         };
 
         for trigger in due_ai_triggers(&snapshot, &now_local) {
+            let skip_repeat = trigger.trigger == AiTrigger::Repeat
+                && snapshot.ai_runs.iter().any(|run| {
+                    run.todo_id == trigger.todo_id
+                        && run.trigger == AiTrigger::Repeat
+                        && run.status.is_active()
+                });
             match db.create_ai_run(
                 trigger.todo_id,
                 trigger.trigger,
@@ -695,7 +701,12 @@ pub fn tick_state(state: &AppState) -> bool {
                 Some(&trigger.scheduled_for),
                 trigger.prompt,
             ) {
-                Ok(Some(_)) => changed = true,
+                Ok(Some(run)) => {
+                    changed = true;
+                    if skip_repeat {
+                        let _ = db.cancel_ai_run(run.id);
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => eprintln!("[super-todo] could not create AI run: {error}"),
             }
@@ -829,6 +840,7 @@ fn build_agent_prompt(snapshot: &AppSnapshot, run: &TaskAiRun) -> String {
     let trigger = match run.trigger {
         AiTrigger::Risk => t("ai.trigger.risk"),
         AiTrigger::Due => t("ai.trigger.due"),
+        AiTrigger::Repeat => t("ai.trigger.repeat"),
     };
     t_args(
         "ai.prompt.context",

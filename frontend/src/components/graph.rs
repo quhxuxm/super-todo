@@ -22,7 +22,7 @@ use super_todo_core::{
 use crate::api;
 use crate::components::ai_action_modal::{
     excerpt, latest_ai_run, latest_run_for_task, run_meta_label, status_class, status_label,
-    trigger_label,
+    trigger_icon, trigger_kind_class, trigger_label,
 };
 use crate::components::icons::Icon;
 use crate::i18n::{t, tf, tr};
@@ -3784,10 +3784,8 @@ fn GraphCanvasView(
                         status_label(run.status).to_string()
                     };
                     let summary = excerpt(&text, 56);
-                    let (icon, kind_class) = match trigger {
-                        AiTrigger::Risk => ("alert", "risk"),
-                        AiTrigger::Due => ("calendar", "due"),
-                    };
+                    let icon = trigger_icon(trigger);
+                    let kind_class = trigger_kind_class(trigger);
                     Some(NodeAiPreview {
                         expanded: expanded_ai().contains(&key),
                         key,

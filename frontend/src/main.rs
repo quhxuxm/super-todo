@@ -1857,6 +1857,7 @@ fn App() -> Element {
                                                                         ai_latest: latest_run_for_task(&ai_runs, todo.id).cloned(),
                                                                         ai_risk: latest_ai_run(&ai_runs, todo.id, AiTrigger::Risk).cloned(),
                                                                         ai_due: latest_ai_run(&ai_runs, todo.id, AiTrigger::Due).cloned(),
+                                                                        ai_repeat: latest_ai_run(&ai_runs, todo.id, AiTrigger::Repeat).cloned(),
                                                                         ai_configured: ai_actions.iter().any(|action| action.todo_id == todo.id && action.enabled),
                                                                         on_toggle: move |id| toggle_todo(id),
                                                                         on_edit: move |todo| open_modal(ModalState::EditTodo { todo, ai_tab: false }),

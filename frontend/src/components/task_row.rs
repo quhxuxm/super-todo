@@ -3,7 +3,8 @@ use gloo_timers::future::TimeoutFuture;
 use super_todo_core::{is_at_risk, AiRunStatus, AiTrigger, Priority, TaskAiRun, Todo, TodoList};
 
 use crate::components::ai_action_modal::{
-    excerpt, run_meta_label, status_class, status_label, trigger_label,
+    excerpt, run_meta_label, status_class, status_label, trigger_icon, trigger_kind_class,
+    trigger_label,
 };
 use crate::components::icons::Icon;
 use crate::date;
@@ -21,6 +22,7 @@ pub fn TaskRow(
     ai_latest: Option<TaskAiRun>,
     ai_risk: Option<TaskAiRun>,
     ai_due: Option<TaskAiRun>,
+    ai_repeat: Option<TaskAiRun>,
     ai_configured: bool,
     on_toggle: EventHandler<i64>,
     on_edit: EventHandler<Todo>,
@@ -98,6 +100,7 @@ pub fn TaskRow(
     let ai_sections: Vec<(AiTrigger, TaskAiRun)> = [
         (AiTrigger::Risk, ai_risk),
         (AiTrigger::Due, ai_due),
+        (AiTrigger::Repeat, ai_repeat),
     ]
     .into_iter()
     .filter_map(|(trigger, run)| run.map(|run| (trigger, run)))
@@ -303,10 +306,8 @@ pub fn TaskRow(
                                 let status = status_label(run.status);
                                 let class = status_class(run.status);
                                 let meta = run_meta_label(run);
-                                let (icon, kind_class) = match trigger {
-                                    AiTrigger::Risk => ("alert", "risk"),
-                                    AiTrigger::Due => ("calendar", "due"),
-                                };
+                                let icon = trigger_icon(*trigger);
+                                let kind_class = trigger_kind_class(*trigger);
                                 let toggle_key = key.clone();
                                 let chevron_icon = if expanded { "chevron-up" } else { "chevron-down" };
                                 let head_title = if expanded {

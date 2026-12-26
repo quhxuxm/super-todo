@@ -110,6 +110,29 @@ async fn http_transport_handles_initialize_and_tool_calls() {
     .await;
     assert!(task.contains("建议先处理法务审核") && task.contains("aiRiskAction"), "get_task missing AI result: {task}");
 
+    let repeat = post(
+        port,
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"set_task_ai_action","arguments":{"taskId":1,"trigger":"repeat","enabled":true,"prompt":"定时检查进展","repeatStart":"2026-12-20T09:00","repeatEnd":"2026-12-20T18:00","intervalMinutes":30}}}"#,
+    )
+    .await;
+    assert!(
+        repeat.contains("repeat") && repeat.contains("定时检查进展") && repeat.contains("2026-12-20T09:00"),
+        "set_task_ai_action repeat failed: {repeat}"
+    );
+
+    let repeat_task = post(
+        port,
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_task","arguments":{"id":1}}}"#,
+    )
+    .await;
+    assert!(
+        repeat_task.contains("aiRepeatAction")
+            && repeat_task.contains("intervalMinutes")
+            && repeat_task.contains("定时检查进展")
+            && repeat_task.contains("2026-12-20T18:00"),
+        "get_task missing repeat action: {repeat_task}"
+    );
+
     cancel.cancel();
     let _ = handle.await;
 }

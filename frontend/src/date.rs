@@ -54,6 +54,18 @@ fn full_date(year: i64, month: i64, day: i64) -> String {
     }
 }
 
+pub fn local_now_minute() -> String {
+    let now = js_sys::Date::new_0();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}",
+        now.get_full_year(),
+        now.get_month() + 1,
+        now.get_date(),
+        now.get_hours(),
+        now.get_minutes()
+    )
+}
+
 /// Local calendar date for right now, in `YYYY-MM-DD`.
 pub fn today_iso() -> String {
     let now = js_sys::Date::new_0();

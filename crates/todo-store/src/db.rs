@@ -4,13 +4,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use super_todo_core::{
-    clean_ai_prompt, clean_color, clean_list_name, clean_list_notes, clean_todo_fields,
-    normalize_datetime,
-    sort_todos, t, t_args, validate_dependency_ids, would_create_cycle, AiRunSource, AiRunStatus,
-    AiTrigger, AppSnapshot, CreateListInput, CreateTodoInput, GraphArrowDirection, Priority,
-    RestoreCompletionInput, RestoreTodoInput, SaveTaskAiActionsInput, TaskAiAction,
-    TaskAiActionInput, TaskAiRun, Todo, TodoDependency, TodoList, ToggleTodoResult,
-    UpdateListInput, UpdateTodoInput, INBOX_LIST_ID,
+    clean_ai_action, clean_ai_action_with_due, clean_color, clean_list_name, clean_list_notes,
+    clean_todo_fields, normalize_datetime, sort_todos, t, t_args, validate_dependency_ids,
+    would_create_cycle,
+    AiRunSource, AiRunStatus, AiTrigger, AppSnapshot, CleanAiActionInput, CreateListInput,
+    CreateTodoInput, GraphArrowDirection, Priority, RestoreCompletionInput, RestoreTodoInput,
+    SaveTaskAiActionsInput, TaskAiAction, TaskAiActionInput, TaskAiRun, Todo, TodoDependency,
+    TodoList, ToggleTodoResult, UpdateListInput, UpdateTodoInput, INBOX_LIST_ID,
 };
 
 const DEFAULT_LISTS: [(i64, &str, &str, i64); 3] = [
@@ -67,18 +67,21 @@ CREATE TABLE IF NOT EXISTS app_settings (
 );
 
 CREATE TABLE IF NOT EXISTS task_ai_actions (
-    todo_id      INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
-    trigger_kind TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due')),
-    enabled      INTEGER NOT NULL DEFAULT 0,
-    prompt       TEXT    NOT NULL DEFAULT '',
-    updated_at   INTEGER NOT NULL,
+    todo_id          INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+    trigger_kind     TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due', 'repeat')),
+    enabled          INTEGER NOT NULL DEFAULT 0,
+    prompt           TEXT    NOT NULL DEFAULT '',
+    repeat_start     TEXT,
+    repeat_end       TEXT,
+    interval_minutes INTEGER CHECK (interval_minutes IS NULL OR (interval_minutes BETWEEN 1 AND 10080)),
+    updated_at       INTEGER NOT NULL,
     PRIMARY KEY (todo_id, trigger_kind)
 );
 
 CREATE TABLE IF NOT EXISTS task_ai_runs (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     todo_id       INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
-    trigger_kind  TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due')),
+    trigger_kind  TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due', 'repeat')),
     source        TEXT    NOT NULL DEFAULT 'trigger' CHECK (source IN ('trigger', 'manual')),
     scheduled_for TEXT,
     status        TEXT    NOT NULL DEFAULT 'pending'
@@ -99,7 +102,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_task_ai_runs_trigger_unique
     WHERE source = 'trigger' AND scheduled_for IS NOT NULL;
 "#;
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 const TODO_COLUMNS: &str =
     "id, title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date, external";
@@ -185,12 +188,73 @@ impl Database {
                 [INBOX_LIST_ID],
             )
             .map_err(db_error)?;
+        if previous_version > 0 && previous_version < 10 {
+            self.rebuild_ai_tables_for_repeat()?;
+        }
         if previous_version < SCHEMA_VERSION {
             self.conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(db_error)?;
         }
         Ok(())
+    }
+
+    fn rebuild_ai_tables_for_repeat(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 DROP TABLE IF EXISTS task_ai_actions_new;
+                 CREATE TABLE task_ai_actions_new (
+                     todo_id          INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+                     trigger_kind     TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due', 'repeat')),
+                     enabled          INTEGER NOT NULL DEFAULT 0,
+                     prompt           TEXT    NOT NULL DEFAULT '',
+                     repeat_start     TEXT,
+                     repeat_end       TEXT,
+                     interval_minutes INTEGER CHECK (interval_minutes IS NULL OR (interval_minutes BETWEEN 1 AND 10080)),
+                     updated_at       INTEGER NOT NULL,
+                     PRIMARY KEY (todo_id, trigger_kind)
+                 );
+                 INSERT INTO task_ai_actions_new
+                     (todo_id, trigger_kind, enabled, prompt, repeat_start, repeat_end, interval_minutes, updated_at)
+                 SELECT todo_id, trigger_kind, enabled, prompt, NULL, NULL, NULL, updated_at
+                 FROM task_ai_actions;
+                 DROP TABLE task_ai_actions;
+                 ALTER TABLE task_ai_actions_new RENAME TO task_ai_actions;
+
+                 DROP TABLE IF EXISTS task_ai_runs_new;
+                 CREATE TABLE task_ai_runs_new (
+                     id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                     todo_id       INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+                     trigger_kind  TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due', 'repeat')),
+                     source        TEXT    NOT NULL DEFAULT 'trigger' CHECK (source IN ('trigger', 'manual')),
+                     scheduled_for TEXT,
+                     status        TEXT    NOT NULL DEFAULT 'pending'
+                                   CHECK (status IN ('pending', 'running', 'succeeded', 'failed', 'cancelled')),
+                     prompt        TEXT    NOT NULL DEFAULT '',
+                     result        TEXT    NOT NULL DEFAULT '',
+                     error         TEXT    NOT NULL DEFAULT '',
+                     agent         TEXT    NOT NULL DEFAULT '',
+                     created_at    INTEGER NOT NULL,
+                     started_at    INTEGER,
+                     finished_at   INTEGER
+                 );
+                 INSERT INTO task_ai_runs_new
+                     (id, todo_id, trigger_kind, source, scheduled_for, status, prompt,
+                      result, error, agent, created_at, started_at, finished_at)
+                 SELECT id, todo_id, trigger_kind, source, scheduled_for, status, prompt,
+                        result, error, agent, created_at, started_at, finished_at
+                 FROM task_ai_runs;
+                 DROP TABLE task_ai_runs;
+                 ALTER TABLE task_ai_runs_new RENAME TO task_ai_runs;
+                 CREATE INDEX IF NOT EXISTS idx_task_ai_runs_todo ON task_ai_runs(todo_id);
+                 CREATE INDEX IF NOT EXISTS idx_task_ai_runs_status ON task_ai_runs(status);
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_task_ai_runs_trigger_unique
+                     ON task_ai_runs(todo_id, trigger_kind, scheduled_for)
+                     WHERE source = 'trigger' AND scheduled_for IS NOT NULL;
+                 COMMIT;",
+            )
+            .map_err(db_error)
     }
 
     fn ensure_column(&self, table: &str, column: &str, definition: &str) -> Result<(), String> {
@@ -296,33 +360,28 @@ impl Database {
         &mut self,
         input: SaveTaskAiActionsInput,
     ) -> Result<AppSnapshot, String> {
-        let risk_prompt = clean_ai_prompt(input.risk.enabled, &input.risk.prompt)?;
-        let due_prompt = clean_ai_prompt(input.due.enabled, &input.due.prompt)?;
-        self.ensure_task_exists(input.todo_id)?;
+        let task_due_date = self.task_due_date(input.todo_id)?;
+        let risk = clean_ai_action(AiTrigger::Risk, &input.risk)?;
+        let due = clean_ai_action(AiTrigger::Due, &input.due)?;
+        let repeat = clean_ai_action_with_due(
+            AiTrigger::Repeat,
+            &input.repeat,
+            task_due_date.as_deref(),
+        )?;
         let now = now_ms();
         let tx = self.conn.transaction().map_err(db_error)?;
         let mut changed = false;
-        changed |= upsert_ai_action_tx(
-            &tx,
-            input.todo_id,
-            AiTrigger::Risk,
-            input.risk.enabled,
-            risk_prompt,
-            now,
-        )?;
-        changed |= upsert_ai_action_tx(
-            &tx,
-            input.todo_id,
-            AiTrigger::Due,
-            input.due.enabled,
-            due_prompt,
-            now,
-        )?;
-        if !input.risk.enabled {
+        changed |= upsert_ai_action_tx(&tx, input.todo_id, AiTrigger::Risk, &risk, now)?;
+        changed |= upsert_ai_action_tx(&tx, input.todo_id, AiTrigger::Due, &due, now)?;
+        changed |= upsert_ai_action_tx(&tx, input.todo_id, AiTrigger::Repeat, &repeat, now)?;
+        if !risk.enabled {
             changed |= cancel_pending_ai_runs_tx(&tx, input.todo_id, Some(AiTrigger::Risk), now)?;
         }
-        if !input.due.enabled {
+        if !due.enabled {
             changed |= cancel_pending_ai_runs_tx(&tx, input.todo_id, Some(AiTrigger::Due), now)?;
+        }
+        if !repeat.enabled {
+            changed |= cancel_pending_ai_runs_tx(&tx, input.todo_id, Some(AiTrigger::Repeat), now)?;
         }
         Self::commit_change(tx, changed)?;
         self.snapshot()
@@ -334,13 +393,12 @@ impl Database {
         trigger: AiTrigger,
         input: TaskAiActionInput,
     ) -> Result<AppSnapshot, String> {
-        let prompt = clean_ai_prompt(input.enabled, &input.prompt)?;
-        self.ensure_task_exists(todo_id)?;
+        let task_due_date = self.task_due_date(todo_id)?;
+        let clean = clean_ai_action_with_due(trigger, &input, task_due_date.as_deref())?;
         let now = now_ms();
         let tx = self.conn.transaction().map_err(db_error)?;
-        let mut changed =
-            upsert_ai_action_tx(&tx, todo_id, trigger, input.enabled, prompt, now)?;
-        if !input.enabled {
+        let mut changed = upsert_ai_action_tx(&tx, todo_id, trigger, &clean, now)?;
+        if !clean.enabled {
             changed |= cancel_pending_ai_runs_tx(&tx, todo_id, Some(trigger), now)?;
         }
         Self::commit_change(tx, changed)?;
@@ -919,6 +977,7 @@ impl Database {
                 .map_err(db_error)?;
             reopened.saturating_sub(1)
         } else {
+            stop_repeat_ai_actions_tx(&tx, id, now)?;
             tx.execute(
                 "UPDATE todos SET completed = 1, completed_at = ?1, updated_at = ?1 WHERE id = ?2",
                 params![now, id],
@@ -982,6 +1041,12 @@ impl Database {
             ));
         }
 
+        let completed_ids: Vec<i64> = input
+            .states
+            .iter()
+            .filter(|state| state.completed)
+            .map(|state| state.id)
+            .collect();
         let now = now_ms();
         let tx = self.conn.transaction().map_err(db_error)?;
         let mut changed = false;
@@ -1000,6 +1065,9 @@ impl Database {
                 )
                 .map_err(db_error)?;
             changed |= updated > 0;
+        }
+        for todo_id in completed_ids {
+            changed |= stop_repeat_ai_actions_tx(&tx, todo_id, now)?;
         }
         Self::commit_change(tx, changed)?;
         self.snapshot()
@@ -1202,16 +1270,29 @@ impl Database {
     /// prerequisites so a whole project can be closed out at once.
     pub fn complete_list(&mut self, id: i64) -> Result<AppSnapshot, String> {
         self.ensure_list(id)?;
+        let open_ids: Vec<i64> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM todos WHERE list_id = ?1 AND completed = 0")
+                .map_err(db_error)?;
+            let rows = stmt.query_map([id], |row| row.get(0)).map_err(db_error)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?
+        };
         let now = now_ms();
         let tx = self.conn.transaction().map_err(db_error)?;
-        let changed = tx
+        let mut changed = false;
+        for todo_id in open_ids {
+            changed |= stop_repeat_ai_actions_tx(&tx, todo_id, now)?;
+        }
+        changed |= tx
             .execute(
                 "UPDATE todos SET completed = 1, completed_at = ?1, updated_at = ?1 \
                  WHERE list_id = ?2 AND completed = 0",
                 params![now, id],
             )
-            .map_err(db_error)?;
-        Self::commit_change(tx, changed > 0)?;
+            .map_err(db_error)?
+            > 0;
+        Self::commit_change(tx, changed)?;
         self.snapshot()
     }
 
@@ -1305,23 +1386,26 @@ impl Database {
     }
 
     fn ensure_task_exists(&self, todo_id: i64) -> Result<(), String> {
-        let exists: Option<i64> = self
+        self.task_due_date(todo_id).map(|_| ())
+    }
+
+    fn task_due_date(&self, todo_id: i64) -> Result<Option<String>, String> {
+        let due: Option<Option<String>> = self
             .conn
-            .query_row("SELECT id FROM todos WHERE id = ?1", [todo_id], |row| row.get(0))
+            .query_row("SELECT due_date FROM todos WHERE id = ?1", [todo_id], |row| {
+                row.get(0)
+            })
             .optional()
             .map_err(db_error)?;
-        if exists.is_some() {
-            Ok(())
-        } else {
-            Err(t("db.task.missing").to_string())
-        }
+        due.ok_or_else(|| t("db.task.missing").to_string())
     }
 
     fn load_ai_actions(&self) -> Result<Vec<TaskAiAction>, String> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT todo_id, trigger_kind, enabled, prompt, updated_at
+                "SELECT todo_id, trigger_kind, enabled, prompt, updated_at,
+                        repeat_start, repeat_end, interval_minutes
                  FROM task_ai_actions ORDER BY todo_id ASC, trigger_kind ASC",
             )
             .map_err(db_error)?;
@@ -1334,6 +1418,9 @@ impl Database {
                     enabled: row.get::<_, i64>(2)? != 0,
                     prompt: row.get(3)?,
                     updated_at: row.get(4)?,
+                    repeat_start: row.get(5)?,
+                    repeat_end: row.get(6)?,
+                    interval_minutes: row.get::<_, Option<i64>>(7)?.map(|value| value as u32),
                 })
             })
             .map_err(db_error)?;
@@ -1536,40 +1623,80 @@ fn upsert_ai_action_tx(
     tx: &Transaction<'_>,
     todo_id: i64,
     trigger: AiTrigger,
-    enabled: bool,
-    prompt: String,
+    input: &CleanAiActionInput,
     now: i64,
 ) -> Result<bool, String> {
-    let existing: Option<(i64, String)> = tx
+    let existing: Option<(i64, String, Option<String>, Option<String>, Option<i64>)> = tx
         .query_row(
-            "SELECT enabled, prompt FROM task_ai_actions
+            "SELECT enabled, prompt, repeat_start, repeat_end, interval_minutes
+             FROM task_ai_actions
              WHERE todo_id = ?1 AND trigger_kind = ?2",
             params![todo_id, trigger.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()
         .map_err(db_error)?;
-    let unchanged = existing
-        .as_ref()
-        .is_some_and(|(stored_enabled, stored_prompt)| {
-            *stored_enabled != 0 && enabled && stored_prompt == &prompt
-                || *stored_enabled == 0 && !enabled && stored_prompt == &prompt
-        });
+    let unchanged = existing.as_ref().is_some_and(
+        |(stored_enabled, stored_prompt, stored_start, stored_end, stored_interval)| {
+            (*stored_enabled != 0) == input.enabled
+                && stored_prompt == &input.prompt
+                && stored_start.as_deref() == input.repeat_start.as_deref()
+                && stored_end.as_deref() == input.repeat_end.as_deref()
+                && stored_interval.map(|value| value as u32) == input.interval_minutes
+        },
+    );
     if unchanged {
         return Ok(false);
     }
     tx.execute(
         "INSERT INTO task_ai_actions
-            (todo_id, trigger_kind, enabled, prompt, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+            (todo_id, trigger_kind, enabled, prompt, updated_at,
+             repeat_start, repeat_end, interval_minutes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(todo_id, trigger_kind) DO UPDATE SET
             enabled = excluded.enabled,
             prompt = excluded.prompt,
-            updated_at = excluded.updated_at",
-        params![todo_id, trigger.as_str(), i64::from(enabled), prompt, now],
+            updated_at = excluded.updated_at,
+            repeat_start = excluded.repeat_start,
+            repeat_end = excluded.repeat_end,
+            interval_minutes = excluded.interval_minutes",
+        params![
+            todo_id,
+            trigger.as_str(),
+            i64::from(input.enabled),
+            input.prompt,
+            now,
+            input.repeat_start,
+            input.repeat_end,
+            input.interval_minutes.map(i64::from),
+        ],
     )
     .map_err(db_error)?;
     Ok(true)
+}
+
+fn stop_repeat_ai_actions_tx(
+    tx: &Transaction<'_>,
+    todo_id: i64,
+    now: i64,
+) -> Result<bool, String> {
+    let disabled = tx
+        .execute(
+            "UPDATE task_ai_actions SET enabled = 0, updated_at = ?1
+             WHERE todo_id = ?2 AND trigger_kind = 'repeat' AND enabled = 1",
+            params![now, todo_id],
+        )
+        .map_err(db_error)?;
+    let cancelled = cancel_pending_ai_runs_tx(tx, todo_id, None, now)?;
+    Ok(disabled > 0 || cancelled)
 }
 
 fn cancel_pending_ai_runs_tx(
@@ -2707,14 +2834,24 @@ mod tests {
                 risk: TaskAiActionInput {
                     enabled: true,
                     prompt: " 分析风险 ".into(),
+                    ..Default::default()
                 },
                 due: TaskAiActionInput {
                     enabled: false,
                     prompt: "".into(),
+                    ..Default::default()
                 },
+                repeat: TaskAiActionInput::default(),
             })
             .unwrap();
-        assert_eq!(snapshot.ai_actions.len(), 2);
+        assert_eq!(snapshot.ai_actions.len(), 3);
+        let repeat = snapshot
+            .ai_actions
+            .iter()
+            .find(|action| action.todo_id == task_id && action.trigger == AiTrigger::Repeat)
+            .unwrap();
+        assert!(!repeat.enabled);
+        assert!(repeat.repeat_start.is_none());
         let risk = snapshot
             .ai_actions
             .iter()
@@ -2750,8 +2887,10 @@ mod tests {
             risk: TaskAiActionInput {
                 enabled: false,
                 prompt: "分析风险".into(),
+                ..Default::default()
             },
             due: TaskAiActionInput::default(),
+            repeat: TaskAiActionInput::default(),
         })
         .unwrap();
         let snapshot = db.snapshot().unwrap();
@@ -2763,9 +2902,342 @@ mod tests {
             TaskAiActionInput {
                 enabled: true,
                 prompt: "   ".into(),
+                ..Default::default()
             },
         );
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn repeat_actions_persist_schedule_and_cancel_pending_slots() {
+        let mut db = Database::open_in_memory().unwrap();
+        let task_id = create_task(&mut db, "重复执行任务");
+        let snapshot = db
+            .save_task_ai_action(
+                task_id,
+                AiTrigger::Repeat,
+                TaskAiActionInput {
+                    enabled: true,
+                    prompt: "检查进展".into(),
+                    repeat_start: Some("2026-12-18T09:00".into()),
+                    repeat_end: Some("2026-12-18T18:00".into()),
+                    interval_minutes: Some(30),
+                },
+            )
+            .unwrap();
+        let action = snapshot
+            .ai_actions
+            .iter()
+            .find(|action| action.todo_id == task_id && action.trigger == AiTrigger::Repeat)
+            .unwrap();
+        assert!(action.enabled);
+        assert_eq!(action.repeat_start.as_deref(), Some("2026-12-18T09:00"));
+        assert_eq!(action.repeat_end.as_deref(), Some("2026-12-18T18:00"));
+        assert_eq!(action.interval_minutes, Some(30));
+
+        let run = db
+            .create_ai_run(
+                task_id,
+                AiTrigger::Repeat,
+                AiRunSource::Trigger,
+                Some("2026-12-18T09:30"),
+                "检查进展".into(),
+            )
+            .unwrap()
+            .expect("repeat run created");
+        let skipped = db
+            .create_ai_run(
+                task_id,
+                AiTrigger::Repeat,
+                AiRunSource::Trigger,
+                Some("2026-12-18T10:00"),
+                "检查进展".into(),
+            )
+            .unwrap()
+            .expect("next repeat slot recorded");
+        db.cancel_ai_run(skipped.id).unwrap();
+        let snapshot = db.snapshot().unwrap();
+        assert_eq!(snapshot.ai_runs.len(), 2);
+        assert_eq!(
+            snapshot
+                .ai_runs
+                .iter()
+                .find(|item| item.id == run.id)
+                .unwrap()
+                .status,
+            AiRunStatus::Pending
+        );
+        assert_eq!(
+            snapshot
+                .ai_runs
+                .iter()
+                .find(|item| item.id == skipped.id)
+                .unwrap()
+                .status,
+            AiRunStatus::Cancelled
+        );
+
+        let snapshot = db
+            .save_task_ai_action(
+                task_id,
+                AiTrigger::Repeat,
+                TaskAiActionInput {
+                    enabled: false,
+                    prompt: "检查进展".into(),
+                    repeat_start: Some("2026-12-18T09:00".into()),
+                    repeat_end: Some("2026-12-18T18:00".into()),
+                    interval_minutes: Some(30),
+                },
+            )
+            .unwrap();
+        assert!(snapshot
+            .ai_runs
+            .iter()
+            .all(|run| run.status != AiRunStatus::Pending));
+
+        let invalid = db.save_task_ai_action(
+            task_id,
+            AiTrigger::Repeat,
+            TaskAiActionInput {
+                enabled: true,
+                prompt: "检查".into(),
+                repeat_start: Some("2026-12-18T18:00".into()),
+                repeat_end: Some("2026-12-18T09:00".into()),
+                interval_minutes: Some(30),
+            },
+        );
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn completing_task_stops_repeat_action_and_pending_runs() {
+        let mut db = Database::open_in_memory().unwrap();
+        let task_id = create_task(&mut db, "完成后停止重复");
+        db.save_task_ai_action(
+            task_id,
+            AiTrigger::Repeat,
+            TaskAiActionInput {
+                enabled: true,
+                prompt: "检查进展".into(),
+                repeat_start: Some("2026-12-18T09:00".into()),
+                repeat_end: Some("2026-12-18T18:00".into()),
+                interval_minutes: Some(30),
+            },
+        )
+        .unwrap();
+        let pending = db
+            .create_ai_run(
+                task_id,
+                AiTrigger::Repeat,
+                AiRunSource::Trigger,
+                Some("2026-12-18T10:00"),
+                "检查进展".into(),
+            )
+            .unwrap()
+            .expect("pending repeat run created");
+        let snapshot = db.toggle_todo(task_id).unwrap().snapshot;
+        assert!(snapshot.todos.iter().any(|todo| todo.id == task_id && todo.completed));
+        let repeat = snapshot
+            .ai_actions
+            .iter()
+            .find(|action| action.todo_id == task_id && action.trigger == AiTrigger::Repeat)
+            .unwrap();
+        assert!(!repeat.enabled);
+        assert_eq!(
+            snapshot
+                .ai_runs
+                .iter()
+                .find(|run| run.id == pending.id)
+                .unwrap()
+                .status,
+            AiRunStatus::Cancelled
+        );
+
+        // Reopening the task does not silently resume the stopped repeat.
+        let reopened = db.toggle_todo(task_id).unwrap().snapshot;
+        let repeat = reopened
+            .ai_actions
+            .iter()
+            .find(|action| action.todo_id == task_id && action.trigger == AiTrigger::Repeat)
+            .unwrap();
+        assert!(!repeat.enabled);
+    }
+
+    #[test]
+    fn completing_project_stops_repeat_actions_and_pending_runs() {
+        let mut db = Database::open_in_memory().unwrap();
+        let task_id = create_task(&mut db, "项目完成后停止重复");
+        db.save_task_ai_action(
+            task_id,
+            AiTrigger::Repeat,
+            TaskAiActionInput {
+                enabled: true,
+                prompt: "检查进展".into(),
+                repeat_start: Some("2026-12-18T09:00".into()),
+                repeat_end: Some("2026-12-18T18:00".into()),
+                interval_minutes: Some(30),
+            },
+        )
+        .unwrap();
+        let pending = db
+            .create_ai_run(
+                task_id,
+                AiTrigger::Repeat,
+                AiRunSource::Trigger,
+                Some("2026-12-18T10:00"),
+                "检查进展".into(),
+            )
+            .unwrap()
+            .expect("pending repeat run created");
+        let snapshot = db.complete_list(INBOX_LIST_ID).unwrap();
+        assert!(snapshot.todos.iter().all(|todo| todo.completed));
+        assert!(snapshot
+            .ai_actions
+            .iter()
+            .filter(|action| action.trigger == AiTrigger::Repeat)
+            .all(|action| !action.enabled));
+        assert_eq!(
+            snapshot
+                .ai_runs
+                .iter()
+                .find(|run| run.id == pending.id)
+                .unwrap()
+                .status,
+            AiRunStatus::Cancelled
+        );
+    }
+
+    #[test]
+    fn repeat_schedule_cannot_exceed_task_due_time() {
+        let mut db = Database::open_in_memory().unwrap();
+        let task_id = create_task(&mut db, "有截止时间的重复任务");
+        let snapshot = db
+            .update_todo(UpdateTodoInput {
+                id: task_id,
+                title: "有截止时间的重复任务".into(),
+                notes: String::new(),
+                priority: Priority::Medium,
+                due_date: Some("2026-12-18T17:30".into()),
+                risk_date: None,
+                external: false,
+                list_id: INBOX_LIST_ID,
+                depends_on_ids: None,
+            })
+            .unwrap();
+        assert_eq!(
+            snapshot
+                .todos
+                .iter()
+                .find(|todo| todo.id == task_id)
+                .unwrap()
+                .due_date
+                .as_deref(),
+            Some("2026-12-18T17:30")
+        );
+        let base = TaskAiActionInput {
+            enabled: true,
+            prompt: "检查进展".into(),
+            repeat_start: Some("2026-12-18T09:00".into()),
+            repeat_end: Some("2026-12-18T17:00".into()),
+            interval_minutes: Some(30),
+        };
+        assert!(db
+            .save_task_ai_action(task_id, AiTrigger::Repeat, base.clone())
+            .is_ok());
+
+        let mut after_due = base.clone();
+        after_due.repeat_end = Some("2026-12-18T18:00".into());
+        assert!(db
+            .save_task_ai_action(task_id, AiTrigger::Repeat, after_due)
+            .is_err());
+
+        let mut start_after_due = base.clone();
+        start_after_due.repeat_start = Some("2026-12-18T18:00".into());
+        assert!(db
+            .save_task_ai_action(task_id, AiTrigger::Repeat, start_after_due)
+            .is_err());
+    }
+
+    #[test]
+    fn migration_to_repeat_schema_preserves_ai_actions_and_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repeat-migration.db");
+        {
+            let mut db = Database::open(&path).unwrap();
+            let task_id = create_task(&mut db, "迁移任务");
+            db.conn
+                .execute_batch(&format!(
+                    "DROP TABLE task_ai_runs;
+                     DROP TABLE task_ai_actions;
+                     CREATE TABLE task_ai_actions (
+                         todo_id      INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+                         trigger_kind TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due')),
+                         enabled      INTEGER NOT NULL DEFAULT 0,
+                         prompt       TEXT    NOT NULL DEFAULT '',
+                         updated_at   INTEGER NOT NULL,
+                         PRIMARY KEY (todo_id, trigger_kind)
+                     );
+                     CREATE TABLE task_ai_runs (
+                         id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                         todo_id       INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+                         trigger_kind  TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due')),
+                         source        TEXT    NOT NULL DEFAULT 'trigger' CHECK (source IN ('trigger', 'manual')),
+                         scheduled_for TEXT,
+                         status        TEXT    NOT NULL DEFAULT 'pending'
+                                       CHECK (status IN ('pending', 'running', 'succeeded', 'failed', 'cancelled')),
+                         prompt        TEXT    NOT NULL DEFAULT '',
+                         result        TEXT    NOT NULL DEFAULT '',
+                         error         TEXT    NOT NULL DEFAULT '',
+                         agent         TEXT    NOT NULL DEFAULT '',
+                         created_at    INTEGER NOT NULL,
+                         started_at    INTEGER,
+                         finished_at   INTEGER
+                     );
+                     INSERT INTO task_ai_actions (todo_id, trigger_kind, enabled, prompt, updated_at)
+                     VALUES ({task_id}, 'risk', 1, '旧动作', 1);
+                     INSERT INTO task_ai_runs
+                         (todo_id, trigger_kind, source, scheduled_for, status, prompt, created_at)
+                     VALUES ({task_id}, 'risk', 'trigger', '2026-12-18T18:00', 'pending', '旧动作', 1);
+                     PRAGMA user_version = 9;"
+                ))
+                .unwrap();
+        }
+        let mut db = Database::open(&path).unwrap();
+        let snapshot = db.snapshot().unwrap();
+        assert_eq!(snapshot.ai_actions.len(), 1);
+        assert_eq!(snapshot.ai_actions[0].prompt, "旧动作");
+        assert_eq!(snapshot.ai_runs.len(), 1);
+        assert_eq!(snapshot.ai_runs[0].trigger, AiTrigger::Risk);
+        assert_eq!(snapshot.ai_runs[0].status, AiRunStatus::Pending);
+        let task_id = snapshot.todos[0].id;
+        db.save_task_ai_action(
+            task_id,
+            AiTrigger::Repeat,
+            TaskAiActionInput {
+                enabled: true,
+                prompt: "新动作".into(),
+                repeat_start: Some("2026-12-18T09:00".into()),
+                repeat_end: Some("2026-12-18T10:00".into()),
+                interval_minutes: Some(15),
+            },
+        )
+        .unwrap();
+        let snapshot = db.snapshot().unwrap();
+        assert_eq!(snapshot.ai_actions.len(), 2);
+        assert!(snapshot
+            .ai_actions
+            .iter()
+            .any(|action| action.trigger == AiTrigger::Repeat
+                && action.repeat_start.as_deref() == Some("2026-12-18T09:00")));
+        db.create_ai_run(
+            task_id,
+            AiTrigger::Repeat,
+            AiRunSource::Trigger,
+            Some("2026-12-18T09:00"),
+            "新动作".into(),
+        )
+        .unwrap()
+        .expect("repeat run after migration");
     }
 
     #[test]
@@ -2778,6 +3250,7 @@ mod tests {
             TaskAiActionInput {
                 enabled: true,
                 prompt: "总结任务".into(),
+                ..Default::default()
             },
         )
         .unwrap();

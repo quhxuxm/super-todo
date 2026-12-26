@@ -1,8 +1,11 @@
 use dioxus::prelude::*;
 use super_todo_core::{
-    AiRunSource, AiRunStatus, AiTrigger, SaveTaskAiActionsInput, TaskAiAction, TaskAiRun, Todo,
+    is_valid_datetime, next_ai_repeat_slot, AiRepeatSchedule, AiRunSource, AiRunStatus, AiTrigger,
+    SaveTaskAiActionsInput, TaskAiAction, TaskAiRun, Todo, AI_REPEAT_INTERVAL_MAX_MINUTES,
+    AI_REPEAT_INTERVAL_MIN_MINUTES,
 };
 
+use crate::components::date_field::DateField;
 use crate::components::icons::Icon;
 use crate::date;
 use crate::i18n::{t, t_args};
@@ -51,7 +54,54 @@ pub fn trigger_label(trigger: AiTrigger) -> &'static str {
     t(match trigger {
         AiTrigger::Risk => "ai.trigger.risk",
         AiTrigger::Due => "ai.trigger.due",
+        AiTrigger::Repeat => "ai.trigger.repeat",
     })
+}
+
+pub fn trigger_kind_class(trigger: AiTrigger) -> &'static str {
+    match trigger {
+        AiTrigger::Risk => "risk",
+        AiTrigger::Due => "due",
+        AiTrigger::Repeat => "repeat",
+    }
+}
+
+pub fn trigger_icon(trigger: AiTrigger) -> &'static str {
+    match trigger {
+        AiTrigger::Risk => "alert",
+        AiTrigger::Due => "calendar",
+        AiTrigger::Repeat => "repeat",
+    }
+}
+
+fn display_minute(value: &str) -> String {
+    value.trim().replace('T', " ")
+}
+
+pub fn repeat_window_label(action: Option<&TaskAiAction>) -> String {
+    let Some(schedule) = action.and_then(AiRepeatSchedule::from_action) else {
+        return t("ai.repeat.tab_time").to_string();
+    };
+    t_args(
+        "ai.repeat.window",
+        &[
+            display_minute(&schedule.start),
+            display_minute(&schedule.end),
+            schedule.interval_minutes.to_string(),
+        ],
+    )
+}
+
+pub fn trigger_when_label(
+    todo: &Todo,
+    action: Option<&TaskAiAction>,
+    trigger: AiTrigger,
+) -> String {
+    match trigger {
+        AiTrigger::Risk => trigger_date_label(todo.risk_date.as_deref(), trigger),
+        AiTrigger::Due => trigger_date_label(todo.due_date.as_deref(), trigger),
+        AiTrigger::Repeat => repeat_window_label(action),
+    }
 }
 
 pub fn trigger_date_label(value: Option<&str>, trigger: AiTrigger) -> String {
@@ -60,6 +110,7 @@ pub fn trigger_date_label(value: Option<&str>, trigger: AiTrigger) -> String {
         None => t(match trigger {
             AiTrigger::Risk => "ai.time.unscheduled_risk",
             AiTrigger::Due => "ai.time.unscheduled_due",
+            AiTrigger::Repeat => "ai.repeat.tab_time",
         })
         .to_string(),
     }
@@ -130,31 +181,103 @@ pub struct AiActionsDraft {
     pub risk_prompt: String,
     pub due_enabled: bool,
     pub due_prompt: String,
+    pub repeat_enabled: bool,
+    pub repeat_prompt: String,
+    pub repeat_start: String,
+    pub repeat_end: String,
+    pub repeat_interval_minutes: u32,
 }
 
 impl AiActionsDraft {
-    pub fn from_actions(risk: Option<&TaskAiAction>, due: Option<&TaskAiAction>) -> Self {
+    pub fn from_actions(
+        risk: Option<&TaskAiAction>,
+        due: Option<&TaskAiAction>,
+        repeat: Option<&TaskAiAction>,
+    ) -> Self {
         Self {
             risk_enabled: risk.is_some_and(|action| action.enabled),
             risk_prompt: risk.map(|action| action.prompt.clone()).unwrap_or_default(),
             due_enabled: due.is_some_and(|action| action.enabled),
             due_prompt: due.map(|action| action.prompt.clone()).unwrap_or_default(),
+            repeat_enabled: repeat.is_some_and(|action| action.enabled),
+            repeat_prompt: repeat
+                .map(|action| action.prompt.clone())
+                .unwrap_or_default(),
+            repeat_start: repeat
+                .and_then(|action| action.repeat_start.clone())
+                .unwrap_or_default(),
+            repeat_end: repeat
+                .and_then(|action| action.repeat_end.clone())
+                .unwrap_or_default(),
+            repeat_interval_minutes: repeat
+                .and_then(|action| action.interval_minutes)
+                .unwrap_or(30),
         }
     }
 
     pub fn to_input(&self, todo_id: i64) -> SaveTaskAiActionsInput {
+        let repeat_start = clean_schedule_input(&self.repeat_start);
+        let repeat_end = clean_schedule_input(&self.repeat_end);
         SaveTaskAiActionsInput {
             todo_id,
             risk: super_todo_core::TaskAiActionInput {
                 enabled: self.risk_enabled,
                 prompt: self.risk_prompt.clone(),
+                ..Default::default()
             },
             due: super_todo_core::TaskAiActionInput {
                 enabled: self.due_enabled,
                 prompt: self.due_prompt.clone(),
+                ..Default::default()
+            },
+            repeat: super_todo_core::TaskAiActionInput {
+                enabled: self.repeat_enabled,
+                prompt: self.repeat_prompt.clone(),
+                repeat_start: (!repeat_start.is_empty()).then_some(repeat_start),
+                repeat_end: (!repeat_end.is_empty()).then_some(repeat_end),
+                interval_minutes: Some(self.repeat_interval_minutes),
             },
         }
     }
+
+    pub fn repeat_schedule(&self) -> Option<AiRepeatSchedule> {
+        let start = clean_schedule_input(&self.repeat_start);
+        let end = clean_schedule_input(&self.repeat_end);
+        let interval = self.repeat_interval_minutes;
+        if !is_valid_datetime(&start)
+            || !is_valid_datetime(&end)
+            || end <= start
+            || !(AI_REPEAT_INTERVAL_MIN_MINUTES..=AI_REPEAT_INTERVAL_MAX_MINUTES).contains(&interval)
+        {
+            return None;
+        }
+        Some(AiRepeatSchedule {
+            start,
+            end,
+            interval_minutes: interval,
+        })
+    }
+
+    pub fn repeat_due_error(&self, due_date: Option<&str>) -> Option<String> {
+        let due = clean_schedule_input(due_date?);
+        if !is_valid_datetime(&due) {
+            return None;
+        }
+        let start = clean_schedule_input(&self.repeat_start);
+        if is_valid_datetime(&start) && start.as_str() > due.as_str() {
+            return Some(t("error.ai.repeat_start_after_due").to_string());
+        }
+        let end = clean_schedule_input(&self.repeat_end);
+        if is_valid_datetime(&end) && end.as_str() > due.as_str() {
+            return Some(t("error.ai.repeat_end_after_due").to_string());
+        }
+        None
+    }
+}
+
+fn clean_schedule_input(value: &str) -> String {
+    let normalized = value.trim().replace(' ', "T");
+    normalized.get(..16).unwrap_or(&normalized).to_string()
 }
 
 #[component]
@@ -162,6 +285,7 @@ pub fn AiActionsModal(
     todo: Todo,
     risk_action: Option<TaskAiAction>,
     due_action: Option<TaskAiAction>,
+    repeat_action: Option<TaskAiAction>,
     runs: Vec<TaskAiRun>,
     busy: bool,
     error: Option<String>,
@@ -170,8 +294,13 @@ pub fn AiActionsModal(
     on_close: EventHandler<()>,
 ) -> Element {
     let task_title = todo.title.clone();
-    let saved = AiActionsDraft::from_actions(risk_action.as_ref(), due_action.as_ref());
-    let has_saved = risk_action.is_some() || due_action.is_some();
+    let saved = AiActionsDraft::from_actions(
+        risk_action.as_ref(),
+        due_action.as_ref(),
+        repeat_action.as_ref(),
+    );
+    let has_saved =
+        risk_action.is_some() || due_action.is_some() || repeat_action.is_some();
     let draft = use_signal({
         let initial = saved.clone();
         move || initial
@@ -265,6 +394,7 @@ pub fn AiActionsPanel(
     let mut draft = draft;
     let mut risk_history = use_signal(|| false);
     let mut due_history = use_signal(|| false);
+    let mut repeat_history = use_signal(|| false);
     let mut active_tab = use_signal(|| 0u8);
 
     let risk_runs: Vec<TaskAiRun> = runs_for(&runs, todo_id, AiTrigger::Risk)
@@ -275,9 +405,43 @@ pub fn AiActionsPanel(
         .into_iter()
         .cloned()
         .collect();
+    let repeat_runs: Vec<TaskAiRun> = runs_for(&runs, todo_id, AiTrigger::Repeat)
+        .into_iter()
+        .cloned()
+        .collect();
 
     let risk_time = trigger_date_label(risk_date.as_deref(), AiTrigger::Risk);
     let due_time = trigger_date_label(due_date.as_deref(), AiTrigger::Due);
+    let current_draft = draft();
+    let current_repeat_schedule = current_draft.repeat_schedule();
+    let repeat_due_error = current_draft.repeat_due_error(due_date.as_deref());
+    let repeat_time = current_repeat_schedule
+        .as_ref()
+        .map(|schedule| {
+            t_args(
+                "ai.repeat.window",
+                &[
+                    display_minute(&schedule.start),
+                    display_minute(&schedule.end),
+                    schedule.interval_minutes.to_string(),
+                ],
+            )
+        })
+        .unwrap_or_else(|| t("ai.repeat.tab_time").to_string());
+    let repeat_next_label = match current_repeat_schedule.as_ref() {
+        Some(schedule) => {
+            let now = date::local_now_minute();
+            if now < schedule.start {
+                t_args("ai.repeat.not_started", &[display_minute(&schedule.start)])
+            } else {
+                match next_ai_repeat_slot(schedule, &now) {
+                    Some(slot) => t_args("ai.repeat.next", &[display_minute(&slot)]),
+                    None => t("ai.repeat.next_none").to_string(),
+                }
+            }
+        }
+        None => t("ai.repeat.incomplete").to_string(),
+    };
 
     rsx! {
         div { class: "ai-panel",
@@ -312,6 +476,19 @@ pub fn AiActionsPanel(
                     }
                     span { class: if draft().due_enabled { "ai-trigger-tab-dot on" } else { "ai-trigger-tab-dot" } }
                 }
+                button {
+                    r#type: "button",
+                    role: "tab",
+                    class: if active_tab() == 2 { "ai-trigger-tab active" } else { "ai-trigger-tab" },
+                    aria_selected: if active_tab() == 2 { "true" } else { "false" },
+                    onclick: move |_| active_tab.set(2),
+                    span { class: "ai-kind-icon repeat", Icon { name: "repeat", size: 15 } }
+                    span { class: "ai-trigger-tab-copy",
+                        span { class: "ai-trigger-tab-name", {trigger_label(AiTrigger::Repeat)} }
+                        span { class: "ai-trigger-tab-time", "{repeat_time}" }
+                    }
+                    span { class: if draft().repeat_enabled { "ai-trigger-tab-dot on" } else { "ai-trigger-tab-dot" } }
+                }
             }
 
             if active_tab() == 0 {
@@ -330,8 +507,16 @@ pub fn AiActionsPanel(
                     on_prompt: move |value: String| draft.write().risk_prompt = value,
                     on_run: move |trigger| on_run.call(trigger),
                     on_toggle_history: move |_| risk_history.toggle(),
+                    repeat_start: draft().repeat_start,
+                    repeat_end: draft().repeat_end,
+                    repeat_interval_minutes: draft().repeat_interval_minutes,
+                    repeat_hint: String::new(),
+                    on_repeat_start: move |_| {},
+                    on_repeat_end: move |_| {},
+                    on_repeat_interval: move |_| {},
+                    repeat_due_error: None,
                 }
-            } else {
+            } else if active_tab() == 1 {
                 AiActionCard {
                     trigger: AiTrigger::Due,
                     time_label: due_time,
@@ -347,6 +532,49 @@ pub fn AiActionsPanel(
                     on_prompt: move |value: String| draft.write().due_prompt = value,
                     on_run: move |trigger| on_run.call(trigger),
                     on_toggle_history: move |_| due_history.toggle(),
+                    repeat_start: draft().repeat_start,
+                    repeat_end: draft().repeat_end,
+                    repeat_interval_minutes: draft().repeat_interval_minutes,
+                    repeat_hint: String::new(),
+                    on_repeat_start: move |_| {},
+                    on_repeat_end: move |_| {},
+                    on_repeat_interval: move |_| {},
+                    repeat_due_error: None,
+                }
+            } else {
+                AiActionCard {
+                    trigger: AiTrigger::Repeat,
+                    time_label: repeat_time,
+                    enabled: draft().repeat_enabled,
+                    prompt: draft().repeat_prompt,
+                    runs: repeat_runs,
+                    busy: busy,
+                    history_open: repeat_history(),
+                    on_toggle: move |_| {
+                        let next = !draft().repeat_enabled;
+                        draft.write().repeat_enabled = next;
+                    },
+                    on_prompt: move |value: String| draft.write().repeat_prompt = value,
+                    on_run: move |trigger| on_run.call(trigger),
+                    on_toggle_history: move |_| repeat_history.toggle(),
+                    repeat_start: current_draft.repeat_start.clone(),
+                    repeat_end: current_draft.repeat_end.clone(),
+                    repeat_interval_minutes: current_draft.repeat_interval_minutes,
+                    repeat_hint: if current_repeat_schedule.is_some() {
+                        repeat_next_label.clone()
+                    } else {
+                        t("ai.repeat.incomplete").to_string()
+                    },
+                    on_repeat_start: move |value: String| {
+                        draft.write().repeat_start = value;
+                    },
+                    on_repeat_end: move |value: String| {
+                        draft.write().repeat_end = value;
+                    },
+                    on_repeat_interval: move |value: u32| {
+                        draft.write().repeat_interval_minutes = value;
+                    },
+                    repeat_due_error: repeat_due_error.clone(),
                 }
             }
 
@@ -370,9 +598,9 @@ pub fn AiActionsPanel(
                     button {
                         r#type: "button",
                         class: "btn-primary",
-                        disabled: busy || !dirty,
+                        disabled: busy || !dirty || repeat_due_error.is_some(),
                         onclick: move |_| {
-                            if busy || !dirty {
+                            if busy || !dirty || repeat_due_error.is_some() {
                                 return;
                             }
                             on_save.call(draft().to_input(todo_id));
@@ -405,26 +633,30 @@ fn AiActionCard(
     on_prompt: EventHandler<String>,
     on_run: EventHandler<AiTrigger>,
     on_toggle_history: EventHandler<()>,
+    repeat_start: String,
+    repeat_end: String,
+    repeat_interval_minutes: u32,
+    repeat_hint: String,
+    on_repeat_start: EventHandler<String>,
+    on_repeat_end: EventHandler<String>,
+    on_repeat_interval: EventHandler<u32>,
+    #[props(default)]
+    repeat_due_error: Option<String>,
 ) -> Element {
     let label = trigger_label(trigger);
     let switch_label = t_args("ai.switch_label", &[label.to_string()]);
     let placeholder = match trigger {
         AiTrigger::Risk => t("ai.prompt.placeholder_risk"),
         AiTrigger::Due => t("ai.prompt.placeholder_due"),
+        AiTrigger::Repeat => t("ai.prompt.placeholder_repeat"),
     };
     let prompt_hint = if enabled {
         t("ai.prompt.hint_enabled")
     } else {
         t("ai.prompt.hint_disabled")
     };
-    let kind_class = match trigger {
-        AiTrigger::Risk => "risk",
-        AiTrigger::Due => "due",
-    };
-    let icon_name = match trigger {
-        AiTrigger::Risk => "alert",
-        AiTrigger::Due => "calendar",
-    };
+    let kind_class = trigger_kind_class(trigger);
+    let icon_name = trigger_icon(trigger);
     let latest = runs.first().cloned();
     let history_count = runs.len();
     let active = latest
@@ -456,13 +688,94 @@ fn AiActionCard(
                 }
             }
 
+            if trigger == AiTrigger::Repeat {
+                div { class: "ai-repeat-schedule",
+                    div { class: "ai-repeat-schedule-head",
+                        span {
+                    class: "ai-repeat-schedule-title",
+                    title: t("ai.repeat.schedule_hint"),
+                            Icon { name: "repeat", size: 14 }
+                            {t("ai.repeat.schedule")}
+                        }
+                        span { class: "ai-repeat-next", "{repeat_hint}" }
+                    }
+                    div { class: "ai-repeat-grid",
+                        div { class: "ai-repeat-field",
+                            span { class: "ai-repeat-label", {t("ai.repeat.start")} }
+                            DateField {
+                                id: "ai-repeat-start".to_string(),
+                                label: t("ai.repeat.start").to_string(),
+                                value: repeat_start.clone(),
+                                today: date::today_iso(),
+                                compact: false,
+                                disabled: busy,
+                                on_change: move |value| on_repeat_start.call(value),
+                            }
+                        }
+                        div { class: "ai-repeat-field",
+                            span { class: "ai-repeat-label", {t("ai.repeat.end")} }
+                            DateField {
+                                id: "ai-repeat-end".to_string(),
+                                label: t("ai.repeat.end").to_string(),
+                                value: repeat_end.clone(),
+                                today: date::today_iso(),
+                                compact: false,
+                                disabled: busy,
+                                on_change: move |value| on_repeat_end.call(value),
+                            }
+                        }
+                    }
+                    div { class: "ai-repeat-interval",
+                        span { class: "ai-repeat-label", {t("ai.repeat.interval")} }
+                        div { class: "ai-repeat-presets",
+                            for minutes in [15u32, 30, 60, 120] {
+                                button {
+                                    key: "ai-repeat-preset-{minutes}",
+                                    r#type: "button",
+                                    class: if repeat_interval_minutes == minutes { "ai-repeat-preset active" } else { "ai-repeat-preset" },
+                                    disabled: busy,
+                                    onclick: move |_| on_repeat_interval.call(minutes),
+                                    {t_args("ai.repeat.minutes", &[minutes.to_string()])}
+                                }
+                            }
+                            label { class: if [15u32, 30, 60, 120].contains(&repeat_interval_minutes) { "ai-repeat-custom" } else { "ai-repeat-custom active" },
+                                span { {t("ai.repeat.custom")} }
+                                input {
+                                    class: "ai-repeat-number",
+                                    r#type: "number",
+                                    min: "{AI_REPEAT_INTERVAL_MIN_MINUTES}",
+                                    max: "{AI_REPEAT_INTERVAL_MAX_MINUTES}",
+                                    step: "1",
+                                    value: "{repeat_interval_minutes}",
+                                    disabled: busy,
+                                    oninput: move |event| {
+                                        if let Ok(value) = event.value().trim().parse::<u32>() {
+                                            if (AI_REPEAT_INTERVAL_MIN_MINUTES..=AI_REPEAT_INTERVAL_MAX_MINUTES).contains(&value) {
+                                                on_repeat_interval.call(value);
+                                            }
+                                        }
+                                    },
+                                }
+                                span { {t("ai.repeat.custom_unit")} }
+                            }
+                        }
+                    }
+                    if !enabled {
+                        p { class: "ai-repeat-hint", {t("ai.repeat.disabled_hint")} }
+                    }
+                    if let Some(message) = repeat_due_error.as_ref() {
+                        p { class: "ai-repeat-hint ai-repeat-due-error", role: "alert", "{message}" }
+                    }
+                }
+            }
+
             div { class: "ai-prompt-head",
                 span { class: "ai-prompt-label", {t("ai.prompt.label")} }
                 span { class: "ai-prompt-hint", "{prompt_hint}" }
             }
             textarea {
                 class: "ai-prompt-input",
-                rows: "4",
+                rows: "3",
                 maxlength: "4000",
                 spellcheck: "false",
                 placeholder: "{placeholder}",
@@ -533,21 +846,23 @@ fn AiActionCard(
                     if history_open {
                         div { class: "ai-history",
                             div { class: "ai-history-title", {t("ai.history_title")} }
-                            for item in runs.iter().take(10) {
-                                div { key: "ai-history-{item.id}", class: "ai-history-row",
-                                    span { class: "ai-history-status {status_class(item.status)}",
-                                        {status_label(item.status)}
-                                    }
-                                    span { class: "ai-history-time",
-                                        if item.created_at > 0 {
-                                            {run_time_label(item.created_at)}
+                            div { class: "ai-history-list",
+                                for item in runs.iter().take(10) {
+                                    div { key: "ai-history-{item.id}", class: "ai-history-row",
+                                        span { class: "ai-history-status {status_class(item.status)}",
+                                            {status_label(item.status)}
                                         }
-                                    }
-                                    span { class: "ai-history-excerpt",
-                                        {excerpt(
-                                            if !item.result.trim().is_empty() { &item.result } else { &item.error },
-                                            70
-                                        )}
+                                        span { class: "ai-history-time",
+                                            if item.created_at > 0 {
+                                                {run_time_label(item.created_at)}
+                                            }
+                                        }
+                                        span { class: "ai-history-excerpt",
+                                            {excerpt(
+                                                if !item.result.trim().is_empty() { &item.result } else { &item.error },
+                                                70
+                                            )}
+                                        }
                                     }
                                 }
                             }

@@ -138,13 +138,18 @@ pub struct TaskIdArgs {
 pub struct SetTaskAiActionArgs {
     /// Id of the task.
     pub task_id: i64,
-    /// Trigger moment: risk or due.
     pub trigger: String,
     /// Whether this AI action is enabled.
     pub enabled: bool,
     /// Instructions sent to the AI agent when the trigger fires.
     #[serde(default)]
     pub prompt: String,
+    #[serde(default)]
+    pub repeat_start: Option<String>,
+    #[serde(default)]
+    pub repeat_end: Option<String>,
+    #[serde(default)]
+    pub interval_minutes: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -152,7 +157,6 @@ pub struct SetTaskAiActionArgs {
 pub struct ClearTaskAiActionArgs {
     /// Id of the task.
     pub task_id: i64,
-    /// Trigger moment: risk or due.
     pub trigger: String,
 }
 
@@ -162,7 +166,6 @@ pub struct ListAiActionsArgs {
     /// Filter by status: pending (default), running, succeeded, failed, cancelled or all.
     #[serde(default)]
     pub status: Option<String>,
-    /// Filter by trigger moment: risk or due.
     #[serde(default)]
     pub trigger: Option<String>,
     /// Only requests for this task id.

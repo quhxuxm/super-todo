@@ -21,6 +21,8 @@ pub fn DateField(
     today: String,
     compact: bool,
     on_change: EventHandler<String>,
+    #[props(default)]
+    disabled: bool,
 ) -> Element {
     let is_empty = value.trim().is_empty();
     let initial_source = if is_empty {
@@ -53,7 +55,7 @@ pub fn DateField(
     } else {
         date::date_field_summary(&value, &today)
     };
-    let field_class = if compact {
+    let mut field_class = String::from(if compact {
         if is_empty {
             "date-field date-field-card compact is-empty"
         } else {
@@ -63,7 +65,10 @@ pub fn DateField(
         "date-field date-field-card is-empty"
     } else {
         "date-field date-field-card"
-    };
+    });
+    if disabled {
+        field_class.push_str(" disabled");
+    }
     let icon_size = if compact { 15 } else { 19 };
     let chevron_size = if compact { 12 } else { 16 };
 
@@ -82,15 +87,20 @@ pub fn DateField(
         div {
             class: "{field_class}",
             role: "button",
-            tabindex: "0",
+            tabindex: if disabled { "-1" } else { "0" },
+            aria_disabled: if disabled { "true" } else { "false" },
             title: if compact { hint.clone() } else { String::new() },
             aria_label: tf(format!("选择{label}"), format!("Pick {label}")),
             onclick: {
                 let source = open_source.clone();
-                move |_| open_date_picker(&source, open, view_year, view_month, selected_time)
+                move |_| {
+                    if !disabled {
+                        open_date_picker(&source, open, view_year, view_month, selected_time);
+                    }
+                }
             },
             onkeydown: move |event| {
-                if event.key() == Key::Enter {
+                if !disabled && event.key() == Key::Enter {
                     event.prevent_default();
                     open_date_picker(&open_source, open, view_year, view_month, selected_time);
                 }
@@ -102,7 +112,7 @@ pub fn DateField(
                 span { class: "date-field-value", "{main}" }
                 span { class: "date-field-hint", "{hint}" }
             }
-            if !is_empty {
+            if !is_empty && !disabled {
                 button {
                     class: "date-field-clear",
                     r#type: "button",
@@ -125,12 +135,13 @@ pub fn DateField(
                 tabindex: "-1",
                 aria_hidden: "true",
                 value: "{value}",
+                disabled: disabled,
                 oninput: move |event| on_change.call(event.value()),
                 onchange: move |event| on_change.call(event.value()),
             }
         }
 
-        if is_open {
+        if is_open && !disabled {
             div { class: "date-picker-overlay",
                 div { class: "date-picker-backdrop", onclick: move |_| open.set(false) }
 

@@ -75,6 +75,9 @@ struct AiRunSummary {
 struct TaskAiActionSummary {
     enabled: bool,
     prompt: String,
+    repeat_start: Option<String>,
+    repeat_end: Option<String>,
+    interval_minutes: Option<u32>,
     latest_run: Option<AiRunSummary>,
 }
 
@@ -97,6 +100,7 @@ struct TaskSummary {
     at_risk: bool,
     ai_risk_action: Option<TaskAiActionSummary>,
     ai_due_action: Option<TaskAiActionSummary>,
+    ai_repeat_action: Option<TaskAiActionSummary>,
 }
 
 #[derive(Serialize)]
@@ -105,6 +109,9 @@ struct AiActionConfigView {
     trigger: String,
     enabled: bool,
     prompt: String,
+    repeat_start: Option<String>,
+    repeat_end: Option<String>,
+    interval_minutes: Option<u32>,
     updated_at: i64,
 }
 
@@ -239,6 +246,9 @@ fn task_ai_action_summary(
     Some(TaskAiActionSummary {
         enabled: action.is_some_and(|action| action.enabled),
         prompt: action.map(|action| action.prompt.clone()).unwrap_or_default(),
+        repeat_start: action.and_then(|action| action.repeat_start.clone()),
+        repeat_end: action.and_then(|action| action.repeat_end.clone()),
+        interval_minutes: action.and_then(|action| action.interval_minutes),
         latest_run: latest,
     })
 }
@@ -291,6 +301,7 @@ fn task_summary(snapshot: &AppSnapshot, task: &Todo) -> TaskSummary {
         at_risk,
         ai_risk_action: task_ai_action_summary(snapshot, task.id, AiTrigger::Risk),
         ai_due_action: task_ai_action_summary(snapshot, task.id, AiTrigger::Due),
+        ai_repeat_action: task_ai_action_summary(snapshot, task.id, AiTrigger::Repeat),
     }
 }
 
@@ -762,7 +773,7 @@ impl TodoMcpServer {
 
     #[tool(
         name = "get_task_ai_actions",
-        description = "Get a task's AI action configuration for risk/due triggers together with all execution runs and recorded results.",
+        description = "Get a task's AI action configuration for risk, due and repeat triggers together with all execution runs and recorded results.",
         annotations(read_only_hint = true)
     )]
     async fn get_task_ai_actions(&self, Parameters(args): Parameters<TaskIdArgs>) -> Result<CallToolResult, ErrorData> {
@@ -778,6 +789,9 @@ impl TodoMcpServer {
                 trigger: action.trigger.as_str().to_string(),
                 enabled: action.enabled,
                 prompt: action.prompt.clone(),
+                repeat_start: action.repeat_start.clone(),
+                repeat_end: action.repeat_end.clone(),
+                interval_minutes: action.interval_minutes,
                 updated_at: action.updated_at,
             })
             .collect();
@@ -797,7 +811,7 @@ impl TodoMcpServer {
 
     #[tool(
         name = "set_task_ai_action",
-        description = "Configure an AI action for a task. trigger is risk or due; when that time is reached the prompt is queued for an AI agent to execute. Returns the updated snapshot."
+        description = "Configure an AI action for a task. trigger is risk, due or repeat; risk/due fire when that time is reached, while repeat fires every intervalMinutes inside repeatStart..repeatEnd (inclusive end) and skips overlapping slots. Returns the updated snapshot."
     )]
     async fn set_task_ai_action(&self, Parameters(args): Parameters<SetTaskAiActionArgs>) -> Result<CallToolResult, ErrorData> {
         let Some(trigger) = AiTrigger::from_str(&args.trigger) else {
@@ -810,6 +824,9 @@ impl TodoMcpServer {
                 TaskAiActionInput {
                     enabled: args.enabled,
                     prompt: args.prompt.clone(),
+                    repeat_start: args.repeat_start.clone(),
+                    repeat_end: args.repeat_end.clone(),
+                    interval_minutes: args.interval_minutes,
                 },
             )
         })?;
@@ -830,7 +847,7 @@ impl TodoMcpServer {
 
     #[tool(
         name = "list_ai_actions",
-        description = "List task AI action execution requests. Defaults to pending requests; filter by status (pending, running, succeeded, failed, cancelled, all), trigger (risk/due) or task id. Includes task context and the prompt to execute.",
+        description = "List task AI action execution requests. Defaults to pending requests; filter by status (pending, running, succeeded, failed, cancelled, all), trigger (risk/due/repeat) or task id. Includes task context and the prompt to execute.",
         annotations(read_only_hint = true)
     )]
     async fn list_ai_actions(&self, Parameters(args): Parameters<ListAiActionsArgs>) -> Result<CallToolResult, ErrorData> {

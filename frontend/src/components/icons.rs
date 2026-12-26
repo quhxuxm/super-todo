@@ -73,6 +73,12 @@ pub fn Icon(name: &'static str, size: u32) -> Element {
                     rect { x: "4", y: "13.6", width: "6.4", height: "6.4", rx: "1.7" }
                     rect { x: "13.6", y: "13.6", width: "6.4", height: "6.4", rx: "1.7" }
                 },
+                "repeat" => rsx! {
+                    path { d: "M17 2.5l3.5 3.5L17 9.5" }
+                    path { d: "M3.5 11V9.5a3.5 3.5 0 0 1 3.5-3.5h13.5" }
+                    path { d: "M7 21.5L3.5 18 7 14.5" }
+                    path { d: "M20.5 13v1.5a3.5 3.5 0 0 1-3.5 3.5H3.5" }
+                },
                 "sparkle" => rsx! {
                     path { d: "M11 3l1.8 5.2L18 10l-5.2 1.8L11 17l-1.8-5.2L4 10l5.2-1.8L11 3z" }
                     path { d: "M18.5 15l.9 2.6 2.6.9-2.6.9-.9 2.6-.9-2.6-2.6-.9 2.6-.9.9-2.6z" }

@@ -11,8 +11,8 @@ use super_todo_core::{
 
 use crate::api;
 use crate::components::ai_action_modal::{
-    find_ai_action, latest_ai_run, run_meta_label, status_class, status_label, trigger_date_label,
-    trigger_label, AiActionsDraft, AiActionsPanel,
+    find_ai_action, latest_ai_run, run_meta_label, status_class, status_label, trigger_icon,
+    trigger_kind_class, trigger_label, trigger_when_label, AiActionsDraft, AiActionsPanel,
 };
 use crate::components::date_field::DateField;
 use crate::components::graph::DependencyChange;
@@ -1007,27 +1007,15 @@ fn TaskOverviewModal(
                             }
                         }
                     }
-                    for trigger in [AiTrigger::Risk, AiTrigger::Due] {
+                    for trigger in AiTrigger::ALL {
                         {
                             let action = find_ai_action(&ai_actions, todo_id, trigger);
                             let enabled = action.is_some_and(|action| action.enabled);
                             let latest = latest_ai_run(&ai_runs, todo_id, trigger).cloned();
-                            let when = trigger_date_label(
-                                match trigger {
-                                    AiTrigger::Risk => todo.risk_date.as_deref(),
-                                    AiTrigger::Due => todo.due_date.as_deref(),
-                                },
-                                trigger,
-                            );
+                            let when = trigger_when_label(&todo, action, trigger);
                             let trigger_key = trigger.as_str();
-                            let kind_class = match trigger {
-                                AiTrigger::Risk => "risk",
-                                AiTrigger::Due => "due",
-                            };
-                            let icon_name = match trigger {
-                                AiTrigger::Risk => "alert",
-                                AiTrigger::Due => "calendar",
-                            };
+                            let kind_class = trigger_kind_class(trigger);
+                            let icon_name = trigger_icon(trigger);
                             rsx! {
                                 div { key: "detail-ai-{trigger_key}", class: if latest.as_ref().is_some_and(|run| run.status == super_todo_core::AiRunStatus::Succeeded) { "task-detail-ai-card done" } else { "task-detail-ai-card" },
                                     div { class: "task-detail-ai-card-head",
@@ -1260,6 +1248,7 @@ fn EditTodoModal(
     let ai_saved = AiActionsDraft::from_actions(
         find_ai_action(&ai_actions, todo_id, AiTrigger::Risk),
         find_ai_action(&ai_actions, todo_id, AiTrigger::Due),
+        find_ai_action(&ai_actions, todo_id, AiTrigger::Repeat),
     );
     let ai_draft = use_signal({
         let initial = ai_saved.clone();
@@ -1286,7 +1275,14 @@ fn EditTodoModal(
             class: "modal-overlay",
             div { class: "modal-backdrop", onclick: move |_| { if !busy { on_close.call(()); } } }
 
-            div { class: "modal-card edit-modal", role: "dialog", aria_label: tr("编辑任务", "Edit task"),
+            div {
+                class: if edit_tab() == 1 {
+                    "modal-card edit-modal ai-tab-active"
+                } else {
+                    "modal-card edit-modal"
+                },
+                role: "dialog",
+                aria_label: tr("编辑任务", "Edit task"),
                 div { class: "modal-head",
                     div {
                         div { class: "modal-eyebrow", "EDIT TASK" }
@@ -1334,6 +1330,12 @@ fn EditTodoModal(
                             Ok(clean) => {
                                 form_error.set(None);
                                 let current_ai = ai_draft();
+                                if let Some(message) =
+                                    current_ai.repeat_due_error(clean.due_date.as_deref())
+                                {
+                                    form_error.set(Some(message));
+                                    return;
+                                }
                                 let ai_input = if current_ai != ai_saved {
                                     Some(current_ai.to_input(todo_id))
                                 } else {
@@ -1685,7 +1687,6 @@ fn EditTodoModal(
                     }
                     div {
                         class: if edit_tab() == 1 { "ai-tab-panel" } else { "ai-tab-panel hidden-panel" },
-                        p { class: "ai-tab-hint", {t("ai.intro")} }
                         AiActionsPanel {
                             todo_id,
                             risk_date: ai_risk_date,
