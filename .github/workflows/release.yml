@@ -512,3 +512,6 @@ jobs:
           else
             gh release create "$TAG" release-assets/* --title "Super Todo $TAG" --notes-file release-notes.md
           fi
+          # The updater reads releases/latest/download/latest.json, so make sure
+          # this release is the "Latest" one even when it already existed as a draft.
+          gh release edit "$TAG" --latest
