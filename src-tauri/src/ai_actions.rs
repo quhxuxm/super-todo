@@ -907,6 +907,39 @@ fn apply_agent_env(command: &mut Command, agent: &ResolvedAgent) {
     }
 }
 
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Codex `--output-schema` file forcing the final message to be the JSON
+/// result envelope used to decide whether an AI action actually succeeded.
+fn write_codex_result_schema() -> Option<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let path = std::env::temp_dir().join(format!(
+        "super-todo-ai-result-{}-{nanos}.json",
+        std::process::id()
+    ));
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "success": { "type": "boolean" },
+            "result": { "type": "string" },
+            "error": { "type": "string" }
+        },
+        "required": ["success", "result", "error"],
+        "additionalProperties": false
+    });
+    std::fs::write(&path, schema.to_string()).ok()?;
+    Some(path)
+}
+
 fn execute_agent(
     agent: &ResolvedAgent,
     prompt: &str,
@@ -916,10 +949,16 @@ fn execute_agent(
 ) -> CommandOutcome {
     let mut command = agent_command(&agent.path);
     let model = model.trim();
+    let schema_guard = if agent.kind == AgentKind::Codex {
+        write_codex_result_schema().map(TempFileGuard)
+    } else {
+        None
+    };
     let uses_stdin = match agent.kind {
         AgentKind::Codex => {
             command.args([
                 "exec",
+                "--json",
                 "--skip-git-repo-check",
                 "--color",
                 "never",
@@ -927,6 +966,9 @@ fn execute_agent(
                 "--sandbox",
                 "read-only",
             ]);
+            if let Some(guard) = schema_guard.as_ref() {
+                command.arg("--output-schema").arg(&guard.0);
+            }
             if !model.is_empty() {
                 command.args(["--model", model]);
             }
@@ -934,7 +976,7 @@ fn execute_agent(
             true
         }
         AgentKind::Opencode => {
-            command.args(["run", "--standalone", "--auto", "--format", "default"]);
+            command.args(["run", "--standalone", "--auto", "--format", "json"]);
             if !model.is_empty() {
                 command.args(["--model", model]);
             }
@@ -945,7 +987,7 @@ fn execute_agent(
             command.args([
                 "-p",
                 "--output-format",
-                "text",
+                "json",
                 "--no-session-persistence",
                 "--tools",
                 "",
@@ -1041,19 +1083,14 @@ fn execute_agent(
     }
     let status = status.unwrap();
     if status.success() {
-        if stdout.is_empty() && is_auth_error(&stderr) {
-            return CommandOutcome {
-                succeeded: false,
-                output: String::new(),
-                error: stderr,
-            };
-        }
-        let output = if stdout.is_empty() { stderr } else { stdout };
-        CommandOutcome {
-            succeeded: true,
-            output,
-            error: String::new(),
-        }
+        return match agent.kind {
+            AgentKind::Codex => parse_codex_json(&stdout)
+                .unwrap_or_else(|| verify_plain_output(&stdout, &stderr)),
+            AgentKind::Opencode => parse_opencode_json(&stdout)
+                .unwrap_or_else(|| verify_plain_output(&stdout, &stderr)),
+            AgentKind::WorkBuddy => parse_workbuddy_json(&stdout)
+                .unwrap_or_else(|| verify_plain_output(&stdout, &stderr)),
+        };
     } else {
         let base = t_args(
             "ai.error.exit_failed",
@@ -1070,6 +1107,638 @@ fn execute_agent(
             error,
         }
     }
+}
+
+/// Verifies that an agent process which exited with code 0 actually produced
+/// the requested action result. Exit status alone is not enough: agents may
+/// exit 0 after a failed turn, after printing an error, or with no output.
+fn verify_plain_output(stdout: &str, stderr: &str) -> CommandOutcome {
+    let output = stdout.trim();
+    if output.is_empty() {
+        let stderr = stderr.trim();
+        let error = if stderr.is_empty() {
+            t("ai.error.empty_result").to_string()
+        } else {
+            stderr.to_string()
+        };
+        return CommandOutcome {
+            succeeded: false,
+            output: String::new(),
+            error,
+        };
+    }
+    verify_result_text(output)
+}
+
+struct ActionEnvelope {
+    success: bool,
+    result: String,
+    error: String,
+}
+
+fn strip_code_fence(text: &str) -> &str {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let rest = rest
+            .trim_start_matches(|ch: char| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+            .trim_start();
+        if let Some(end) = rest.rfind("```") {
+            return rest[..end].trim();
+        }
+        return rest;
+    }
+    trimmed
+}
+
+fn parse_result_envelope(text: &str) -> Option<ActionEnvelope> {
+    let unfenced = strip_code_fence(text);
+    let value = serde_json::from_str::<serde_json::Value>(unfenced)
+        .ok()
+        .or_else(|| {
+            let start = unfenced.find('{')?;
+            let end = unfenced.rfind('}')?;
+            if end <= start {
+                return None;
+            }
+            serde_json::from_str::<serde_json::Value>(&unfenced[start..=end]).ok()
+        })?;
+    let object = value.as_object()?;
+    let success = object.get("success").and_then(|value| value.as_bool())?;
+    let result = object
+        .get("result")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let error = object
+        .get("error")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some(ActionEnvelope {
+        success,
+        result,
+        error,
+    })
+}
+
+fn verify_result_text(text: &str) -> CommandOutcome {
+    let trimmed = text.trim();
+    if let Some(envelope) = parse_result_envelope(trimmed) {
+        if !envelope.success {
+            let error = if !envelope.error.is_empty() {
+                envelope.error
+            } else if !envelope.result.is_empty() {
+                envelope.result.clone()
+            } else {
+                t("ai.error.agent_failed").to_string()
+            };
+            return CommandOutcome {
+                succeeded: false,
+                output: envelope.result,
+                error,
+            };
+        }
+        if envelope.result.trim().is_empty() {
+            let error = if !envelope.error.is_empty() {
+                envelope.error
+            } else {
+                t("ai.error.empty_result").to_string()
+            };
+            return CommandOutcome {
+                succeeded: false,
+                output: String::new(),
+                error,
+            };
+        }
+        if !envelope.error.trim().is_empty() {
+            return CommandOutcome {
+                succeeded: false,
+                output: envelope.result,
+                error: envelope.error,
+            };
+        }
+        if let Some(error) = output_failure_reason(&envelope.result) {
+            return CommandOutcome {
+                succeeded: false,
+                output: envelope.result,
+                error,
+            };
+        }
+        return CommandOutcome {
+            succeeded: true,
+            output: envelope.result,
+            error: String::new(),
+        };
+    }
+    if trimmed.is_empty() {
+        return CommandOutcome {
+            succeeded: false,
+            output: String::new(),
+            error: t("ai.error.empty_result").to_string(),
+        };
+    }
+    if let Some(error) = output_failure_reason(trimmed) {
+        return CommandOutcome {
+            succeeded: false,
+            output: trimmed.to_string(),
+            error,
+        };
+    }
+    CommandOutcome {
+        succeeded: true,
+        output: trimmed.to_string(),
+        error: String::new(),
+    }
+}
+
+fn output_failure_reason(output: &str) -> Option<String> {
+    let trimmed = output.trim();
+    if is_auth_error(trimmed) && trimmed.lines().count() <= 5 {
+        return Some(trimmed.to_string());
+    }
+    if incomplete_result_marker(trimmed).is_some() {
+        return Some(trimmed.to_string());
+    }
+    let first_line = trimmed.lines().next().unwrap_or("").trim();
+    let lower = first_line.to_ascii_lowercase();
+    let lower = lower.trim_start_matches(['[', '!', '*', ' ']).trim_start();
+    const ERROR_PREFIXES: &[&str] = &[
+        "error:",
+        "error：",
+        "[error]",
+        "fatal:",
+        "fatal error:",
+        "[fatal]",
+        "failed:",
+        "failure:",
+        "exception:",
+        "traceback (most recent call last):",
+        "panic:",
+        "authentication required",
+        "unauthorized",
+        "permission denied",
+        "rate limit",
+        "rate_limit",
+        "quota exceeded",
+        "insufficient quota",
+        "invalid api key",
+        "connection error",
+        "network error",
+    ];
+    if ERROR_PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+        return Some(first_line.to_string());
+    }
+    const ZH_ERROR_PREFIXES: &[&str] = &[
+        "错误:",
+        "错误：",
+        "失败:",
+        "失败：",
+        "执行失败:",
+        "执行失败：",
+        "执行失败!",
+        "执行失败！",
+        "请求失败:",
+        "请求失败：",
+    ];
+    if ZH_ERROR_PREFIXES
+        .iter()
+        .any(|prefix| first_line.starts_with(prefix))
+    {
+        return Some(first_line.to_string());
+    }
+    let head: String = trimmed
+        .chars()
+        .take(240)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    const REFUSALS: &[&str] = &[
+        "i'm sorry, but i can't",
+        "i am sorry, but i can't",
+        "i'm sorry, i can't",
+        "i cannot complete",
+        "i can't complete",
+        "i'm unable to",
+        "i am unable to",
+        "unable to complete",
+        "not able to complete",
+        "i cannot perform",
+        "i can't perform",
+    ];
+    if REFUSALS.iter().any(|phrase| head.starts_with(phrase)) {
+        return Some(first_line.to_string());
+    }
+    let zh_head: String = trimmed.chars().take(80).collect();
+    const ZH_REFUSALS: &[&str] = &[
+        "抱歉，我无法",
+        "抱歉,我无法",
+        "很抱歉",
+        "对不起，我无法",
+        "对不起,我无法",
+    ];
+    if ZH_REFUSALS.iter().any(|phrase| zh_head.starts_with(phrase)) {
+        return Some(first_line.to_string());
+    }
+    None
+}
+
+/// Strong phrases showing the agent could not actually reach the requested
+/// result (for example because a site required login). These are matched
+/// anywhere in the result, including inside a JSON envelope that wrongly
+/// claims success.
+fn incomplete_result_marker(text: &str) -> Option<&'static str> {
+    const ZH_MARKERS: &[&str] = &[
+        "无法核实",
+        "无法确认",
+        "无法确定",
+        "无法访问",
+        "无法打开",
+        "无法读取",
+        "无法获取",
+        "无法查看",
+        "无法验证",
+        "无法判断",
+        "无法登录",
+        "无法检索",
+        "无法搜索",
+        "未能核实",
+        "未能确认",
+        "未能确定",
+        "未能访问",
+        "未能打开",
+        "未能读取",
+        "未能获取",
+        "未能查看",
+        "未能验证",
+        "未能检索",
+        "未能搜索",
+        "不能核实",
+        "不能确认",
+        "不能确定",
+        "不能访问",
+        "不能打开",
+        "不能读取",
+        "不能获取",
+        "不能查看",
+        "需要登录",
+        "要求登录",
+        "需要完成双重验证",
+        "要求完成双重验证",
+        "需要双重验证",
+        "需要身份验证",
+        "登录后才能",
+        "权限不足",
+        "没有权限",
+        "拒绝访问",
+    ];
+    if let Some(marker) = ZH_MARKERS.iter().find(|marker| text.contains(**marker)) {
+        return Some(*marker);
+    }
+    let lower = text.to_ascii_lowercase();
+    const EN_MARKERS: &[&str] = &[
+        "unable to verify",
+        "unable to confirm",
+        "unable to access",
+        "unable to open",
+        "unable to read",
+        "unable to retrieve",
+        "unable to view",
+        "unable to determine",
+        "cannot verify",
+        "cannot confirm",
+        "cannot access",
+        "cannot open",
+        "cannot read",
+        "cannot retrieve",
+        "cannot view",
+        "cannot determine",
+        "can't verify",
+        "can't confirm",
+        "can't access",
+        "can't open",
+        "can't read",
+        "can't retrieve",
+        "can't view",
+        "could not verify",
+        "could not confirm",
+        "could not access",
+        "could not open",
+        "could not read",
+        "could not retrieve",
+        "could not view",
+        "could not determine",
+        "couldn't verify",
+        "couldn't confirm",
+        "couldn't access",
+        "couldn't open",
+        "couldn't read",
+        "failed to verify",
+        "failed to confirm",
+        "failed to access",
+        "failed to open",
+        "failed to read",
+        "login required",
+        "requires login",
+        "need to log in",
+        "authentication required",
+        "requires two-factor",
+        "access denied",
+        "permission denied",
+    ];
+    EN_MARKERS
+        .iter()
+        .find(|marker| lower.contains(**marker))
+        .copied()
+}
+
+fn structured_outcome(message: String, failure: Option<String>) -> CommandOutcome {
+    if let Some(error) = failure {
+        return CommandOutcome {
+            succeeded: false,
+            output: message,
+            error,
+        };
+    }
+    if message.trim().is_empty() {
+        return CommandOutcome {
+            succeeded: false,
+            output: String::new(),
+            error: t("ai.error.empty_result").to_string(),
+        };
+    }
+    verify_result_text(&message)
+}
+
+fn event_error_detail(value: &serde_json::Value) -> String {
+    value
+        .pointer("/error/data/message")
+        .and_then(|v| v.as_str())
+        .or_else(|| value.pointer("/error/message").and_then(|v| v.as_str()))
+        .or_else(|| value.get("message").and_then(|v| v.as_str()))
+        .or_else(|| value.get("error").and_then(|v| v.as_str()))
+        .or_else(|| value.pointer("/error/name").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// Parses Codex `exec --json` JSONL events. Success requires a completed turn
+/// with a non-empty agent message and no `turn.failed` / `error` event.
+fn parse_codex_json(stdout: &str) -> Option<CommandOutcome> {
+    const KINDS: &[&str] = &[
+        "thread.started",
+        "turn.started",
+        "item.started",
+        "item.updated",
+        "item.completed",
+        "turn.completed",
+        "turn.failed",
+        "error",
+    ];
+    let mut recognized = false;
+    let mut message = String::new();
+    let mut failure: Option<String> = None;
+    for line in stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(kind) = value.get("type").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !KINDS.contains(&kind) {
+            continue;
+        }
+        recognized = true;
+        match kind {
+            "item.completed" => {
+                let item = value.get("item");
+                if item
+                    .and_then(|item| item.get("type"))
+                    .and_then(|v| v.as_str())
+                    == Some("agent_message")
+                {
+                    if let Some(text) = item
+                        .and_then(|item| item.get("text"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let text = text.trim();
+                        if !text.is_empty() {
+                            message = text.to_string();
+                        }
+                    }
+                }
+            }
+            "turn.failed" | "error" => {
+                let detail = event_error_detail(&value);
+                failure.get_or_insert_with(|| {
+                    if detail.is_empty() {
+                        t("ai.error.agent_failed").to_string()
+                    } else {
+                        detail.clone()
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+    if !recognized {
+        return None;
+    }
+    Some(structured_outcome(message, failure))
+}
+
+/// Parses OpenCode `run --format json` JSONL events. Success requires non-empty
+/// assistant text and no `error` event.
+fn parse_opencode_json(stdout: &str) -> Option<CommandOutcome> {
+    const KINDS: &[&str] = &[
+        "step_start",
+        "step_finish",
+        "text",
+        "reasoning",
+        "tool_use",
+        "retry",
+        "background_wait",
+        "error",
+    ];
+    let mut recognized = false;
+    let mut message = String::new();
+    let mut failure: Option<String> = None;
+    for line in stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(kind) = value.get("type").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !KINDS.contains(&kind) {
+            continue;
+        }
+        recognized = true;
+        match kind {
+            "text" => {
+                if let Some(text) = value.pointer("/part/text").and_then(|v| v.as_str()) {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        message = text.to_string();
+                    }
+                }
+            }
+            "error" => {
+                let detail = event_error_detail(&value);
+                failure.get_or_insert_with(|| {
+                    if detail.is_empty() {
+                        t("ai.error.agent_failed").to_string()
+                    } else {
+                        detail.clone()
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+    if !recognized {
+        return None;
+    }
+    Some(structured_outcome(message, failure))
+}
+
+/// Parses CodeBuddy/WorkBuddy `--output-format json` output (a result frame,
+/// a JSON array of messages, or JSONL stream frames). Success requires a
+/// non-error result frame with non-empty result text.
+fn parse_workbuddy_json(stdout: &str) -> Option<CommandOutcome> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let frames: Vec<serde_json::Value> =
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            match value {
+                serde_json::Value::Array(items) => items,
+                serde_json::Value::Object(_) => vec![value],
+                _ => return None,
+            }
+        } else {
+            let mut items = Vec::new();
+            let mut recognized = false;
+            for line in trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+            {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                if value.get("type").is_some()
+                    || value.get("is_error").is_some()
+                    || value.get("result").is_some()
+                {
+                    recognized = true;
+                    items.push(value);
+                }
+            }
+            if !recognized {
+                return None;
+            }
+            items
+        };
+
+    let mut result_frame: Option<&serde_json::Value> = None;
+    let mut response_frame: Option<&serde_json::Value> = None;
+    let mut recognized = false;
+    for frame in &frames {
+        let Some(object) = frame.as_object() else {
+            continue;
+        };
+        if object.get("type").and_then(|v| v.as_str()).is_some() {
+            recognized = true;
+        }
+        if object.get("type").and_then(|v| v.as_str()) == Some("result") {
+            result_frame = Some(frame);
+        } else if object.get("is_error").is_some() || object.get("result").is_some() {
+            result_frame = Some(frame);
+            recognized = true;
+        } else if object.get("response").and_then(|v| v.as_str()).is_some() {
+            response_frame = Some(frame);
+            recognized = true;
+        }
+    }
+    if !recognized {
+        return None;
+    }
+    let Some(frame) = result_frame.or(response_frame) else {
+        return Some(CommandOutcome {
+            succeeded: false,
+            output: String::new(),
+            error: t("ai.error.empty_result").to_string(),
+        });
+    };
+
+    let is_error = frame
+        .get("is_error")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let subtype = frame
+        .get("subtype")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let text = frame
+        .get("result")
+        .and_then(|v| v.as_str())
+        .or_else(|| frame.get("response").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if is_error || (!subtype.is_empty() && subtype != "success") {
+        let mut detail = frame
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if detail.is_empty() {
+            if let Some(errors) = frame.get("errors").and_then(|v| v.as_array()) {
+                detail = errors
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+            }
+        }
+        if detail.is_empty() && !text.is_empty() {
+            detail = text.clone();
+        }
+        if detail.is_empty() && !subtype.is_empty() {
+            detail = subtype.to_string();
+        }
+        if detail.is_empty() {
+            detail = t("ai.error.agent_failed").to_string();
+        }
+        return Some(CommandOutcome {
+            succeeded: false,
+            output: text,
+            error: detail,
+        });
+    }
+    if text.is_empty() {
+        return Some(CommandOutcome {
+            succeeded: false,
+            output: String::new(),
+            error: t("ai.error.empty_result").to_string(),
+        });
+    }
+    Some(verify_result_text(&text))
 }
 
 #[cfg(test)]
@@ -1153,7 +1822,7 @@ mod tests {
         assert!(outcome.succeeded, "{}", outcome.error);
         assert!(outcome
             .output
-            .contains("run --standalone --auto --format default run prompt"));
+            .contains("run --standalone --auto --format json run prompt"));
 
         let (dir2, agent2) = fake_agent(
             AgentKind::WorkBuddy,
@@ -1175,5 +1844,149 @@ mod tests {
         let outcome = execute_agent(&agent, "hi", "", Duration::from_secs(5), dir.path());
         assert!(!outcome.succeeded);
         assert!(outcome.error.contains("Authentication required"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zero_exit_without_result_is_reported_as_failed() {
+        let (dir, agent) = fake_agent(AgentKind::WorkBuddy, "#!/bin/sh\nexit 0\n");
+        let outcome = execute_agent(&agent, "hi", "", Duration::from_secs(5), dir.path());
+        assert!(!outcome.succeeded);
+        assert!(
+            outcome.error.contains("未返回执行结果") || outcome.error.contains("did not return")
+        );
+
+        let (dir2, agent2) = fake_agent(
+            AgentKind::WorkBuddy,
+            "#!/bin/sh\necho 'Error: model not available' >&2\nexit 0\n",
+        );
+        let outcome2 = execute_agent(&agent2, "hi", "", Duration::from_secs(5), dir2.path());
+        assert!(!outcome2.succeeded);
+        assert!(outcome2.error.contains("model not available"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zero_exit_with_error_text_is_reported_as_failed() {
+        let (dir, agent) = fake_agent(
+            AgentKind::WorkBuddy,
+            "#!/bin/sh\necho 'Error: request failed with status 500'\nexit 0\n",
+        );
+        let outcome = execute_agent(&agent, "hi", "", Duration::from_secs(5), dir.path());
+        assert!(!outcome.succeeded);
+        assert!(outcome.error.contains("request failed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_json_requires_agent_message_and_detects_turn_failure() {
+        let (dir, agent) = fake_agent(
+            AgentKind::Codex,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"t1\"}' '{\"type\":\"turn.started\"}' '{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"agent_message\",\"text\":\"风险分析结果\"}}' '{\"type\":\"turn.completed\"}'\n",
+        );
+        let outcome = execute_agent(&agent, "hi", "", Duration::from_secs(5), dir.path());
+        assert!(outcome.succeeded, "{}", outcome.error);
+        assert_eq!(outcome.output, "风险分析结果");
+
+        let (dir2, agent2) = fake_agent(
+            AgentKind::Codex,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"turn.started\"}' '{\"type\":\"turn.failed\",\"error\":{\"message\":\"stream error: 500\"}}'\n",
+        );
+        let outcome2 = execute_agent(&agent2, "hi", "", Duration::from_secs(5), dir2.path());
+        assert!(!outcome2.succeeded);
+        assert!(outcome2.error.contains("stream error"));
+
+        let (dir3, agent3) = fake_agent(
+            AgentKind::Codex,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"turn.started\"}' '{\"type\":\"turn.completed\"}'\n",
+        );
+        let outcome3 = execute_agent(&agent3, "hi", "", Duration::from_secs(5), dir3.path());
+        assert!(!outcome3.succeeded);
+        assert!(
+            outcome3.error.contains("未返回执行结果") || outcome3.error.contains("did not return")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_json_error_event_fails_even_with_text() {
+        let (dir, agent) = fake_agent(
+            AgentKind::Opencode,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"部分结果\"}}' '{\"type\":\"error\",\"error\":{\"name\":\"APIError\",\"data\":{\"message\":\"Rate limit exceeded\"}}}'\n",
+        );
+        let outcome = execute_agent(&agent, "hi", "", Duration::from_secs(5), dir.path());
+        assert!(!outcome.succeeded);
+        assert!(outcome.error.contains("Rate limit exceeded"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workbuddy_json_result_frame_decides_success() {
+        let (dir, agent) = fake_agent(
+            AgentKind::WorkBuddy,
+            "#!/bin/sh\nprintf '%s\\n' '[{\"type\":\"assistant\"},{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"总结完成\"}]'\n",
+        );
+        let outcome = execute_agent(&agent, "hi", "", Duration::from_secs(5), dir.path());
+        assert!(outcome.succeeded, "{}", outcome.error);
+        assert_eq!(outcome.output, "总结完成");
+
+        let (dir2, agent2) = fake_agent(
+            AgentKind::WorkBuddy,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"504 upstream timeout\"]}'\n",
+        );
+        let outcome2 = execute_agent(&agent2, "hi", "", Duration::from_secs(5), dir2.path());
+        assert!(!outcome2.succeeded);
+        assert!(outcome2.error.contains("504 upstream timeout"));
+
+        let (dir3, agent3) = fake_agent(
+            AgentKind::WorkBuddy,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"   \"}'\n",
+        );
+        let outcome3 = execute_agent(&agent3, "hi", "", Duration::from_secs(5), dir3.path());
+        assert!(!outcome3.succeeded);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn result_envelope_failure_is_reported_as_failed() {
+        let (dir, agent) = fake_agent(
+            AgentKind::Codex,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"thread.started\"}' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"success\\\":false,\\\"result\\\":\\\"\\\",\\\"error\\\":\\\"Jira 需要登录，无法核实回复\\\"}\"}}' '{\"type\":\"turn.completed\"}'\n",
+        );
+        let outcome = execute_agent(&agent, "hi", "", Duration::from_secs(5), dir.path());
+        assert!(!outcome.succeeded);
+        assert!(outcome.error.contains("需要登录"), "{}", outcome.error);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn result_envelope_success_with_inability_text_is_reported_as_failed() {
+        let (dir, agent) = fake_agent(
+            AgentKind::WorkBuddy,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{\\\"success\\\":true,\\\"result\\\":\\\"**无法核实。** Jira 要求登录后才能查看评论\\\",\\\"error\\\":\\\"\\\"}\"}'\n",
+        );
+        let outcome = execute_agent(&agent, "hi", "", Duration::from_secs(5), dir.path());
+        assert!(!outcome.succeeded);
+        assert!(outcome.error.contains("无法核实") || outcome.error.contains("要求登录"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn result_envelope_success_returns_result_text() {
+        let (dir, agent) = fake_agent(
+            AgentKind::WorkBuddy,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{\\\"success\\\":true,\\\"result\\\":\\\"已核实：Qu, Hao 于今日回复\\\",\\\"error\\\":\\\"\\\"}\"}'\n",
+        );
+        let outcome = execute_agent(&agent, "hi", "", Duration::from_secs(5), dir.path());
+        assert!(outcome.succeeded, "{}", outcome.error);
+        assert_eq!(outcome.output, "已核实：Qu, Hao 于今日回复");
+    }
+
+    #[test]
+    fn plain_unable_to_verify_output_is_reported_as_failed() {
+        let outcome = verify_result_text(
+            "**无法核实。** Jira 要求登录后才能查看 [IIM-494089] 的评论，因此无法确认 Qu, Hao 是否已回复。",
+        );
+        assert!(!outcome.succeeded);
+        assert!(outcome.error.contains("无法核实"));
     }
 }

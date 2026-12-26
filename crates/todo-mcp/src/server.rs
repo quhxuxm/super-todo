@@ -882,7 +882,7 @@ impl TodoMcpServer {
 
     #[tool(
         name = "complete_ai_action",
-        description = "Record an AI action execution result on its task. status is succeeded (default) or failed; result/error and agent are stored on the run and shown in the task detail."
+        description = "Record an AI action execution result on its task. status is succeeded (default) or failed; succeeded requires a non-empty result, and result/error plus agent are stored on the run and shown in the task detail."
     )]
     async fn complete_ai_action(&self, Parameters(args): Parameters<CompleteAiActionArgs>) -> Result<CallToolResult, ErrorData> {
         let status = match args.status.as_deref().unwrap_or("succeeded") {

@@ -188,7 +188,7 @@ pub struct CompleteAiActionArgs {
     /// succeeded (default) or failed.
     #[serde(default)]
     pub status: Option<String>,
-    /// Execution result text stored on the task.
+    /// Execution result text stored on the task; required and non-empty when status is succeeded.
     #[serde(default)]
     pub result: Option<String>,
     /// Error message when status is failed.

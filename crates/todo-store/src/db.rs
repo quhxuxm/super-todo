@@ -484,6 +484,9 @@ impl Database {
         if !matches!(status, AiRunStatus::Succeeded | AiRunStatus::Failed) {
             return Err(t("error.ai.invalid_status").to_string());
         }
+        if status == AiRunStatus::Succeeded && result.trim().is_empty() {
+            return Err(t("error.ai.result_empty").to_string());
+        }
         let current: Option<String> = self
             .conn
             .query_row(
@@ -2793,6 +2796,15 @@ mod tests {
         assert_eq!(claimed.agent, "codex");
         assert!(db.claim_ai_run(run.id, "other").is_err());
 
+        assert!(db
+            .finish_ai_run(
+                run.id,
+                AiRunStatus::Succeeded,
+                "   ".into(),
+                String::new(),
+                Some("codex"),
+            )
+            .is_err());
         let finished = db
             .finish_ai_run(
                 run.id,
