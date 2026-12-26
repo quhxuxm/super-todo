@@ -149,7 +149,7 @@ super-todo/
 
 ## MCP 接入实现
 
-桌面端内置 Streamable HTTP MCP server，默认端点 `http://127.0.0.1:39393/mcp`（默认不启动，端口被占用时依次尝试后续端口，实际端口以界面显示为准）。在「设置 → AI Agent 接入 → MCP 接入」中点击「启动并配置 Agent」后，会启动服务并把端点合并写入已安装的 codex、opencode、workbuddy 与 workbuddy-code 配置文件（包括 `~/.codebuddy/mcp.json`）；还可随时「重新配置 Agent」或「停止 MCP 服务」。
+桌面端内置 Streamable HTTP MCP server，默认端点 `http://127.0.0.1:39393/mcp`（桌面 App 启动时会自动启动并把端点合并写入已安装的 codex、opencode、workbuddy 与 workbuddy-code 配置文件，包括 `~/.codebuddy/mcp.json`；端口被占用时依次尝试后续端口，实际端口以界面显示为准）。在「设置 → AI Agent 接入 → MCP 接入」中仍可点击「重新配置 Agent」或「启动并配置 Agent」手动覆盖更新，也可临时停止服务，下次启动桌面 App 时会再次自动启动并更新配置。
 
 MCP 工具覆盖项目备注与任务 AI 动作：`update_project`、`get_task_ai_actions`、`set_task_ai_action`、`clear_task_ai_action`、`list_ai_actions`、`claim_ai_action`、`complete_ai_action`、`cancel_ai_action`，以及 `get_snapshot`、`list_projects`、`list_tasks`、`get_task`、`get_stats`、`list_dependencies`、`get_task_dependencies`、`get_critical_path`、`query_tasks`、`create_project`、`delete_project`、`complete_project`、`create_task`、`update_task`、`complete_task`、`delete_task`、`add_dependency`、`remove_dependency`、`clear_completed`。MCP server 与桌面 App 共用同一个 SQLite 数据库和同一套校验规则；桌面端每约 1 秒轮询 `external_change_stamp`，因此 AI 的写入会近乎实时地反映到桌面界面、提醒与同步。另提供独立 stdio 二进制 `super-todo-mcp`，它会从平台配置目录的 `app-settings.json` 读取 `sqliteDir` 以跟随自定义数据存储位置（也可用 `--db` 或 `SUPER_TODO_DB` 覆盖）。完整工具协议见 [MCP.md](MCP.md)。
 

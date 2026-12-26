@@ -131,7 +131,7 @@ iOS 端目前需在 macOS 上使用 Xcode 与 Tauri CLI 本地构建，尚未在
 
 ### AI Agent 接入（MCP）
 
-在「设置 → AI Agent 接入 → MCP 接入」中点击「启动并配置 Agent」，应用会启动内置 MCP 服务并把端点合并写入已安装的 Codex、OpenCode、WorkBuddy 等 Agent 配置文件；之后可随时「重新配置 Agent」或「停止 MCP 服务」。接入后，Agent 可以直接读写项目、任务、依赖与 AI 动作，且改动会近乎实时地反映到界面。
+桌面端启动时会自动启动内置 MCP 服务，并把端点合并写入已安装的 Codex、OpenCode、WorkBuddy 等 Agent 配置文件。在「设置 → AI Agent 接入 → MCP 接入」中可点击「重新配置 Agent」或「启动并配置 Agent」手动补写；服务也可临时停止，或重新启动桌面 App 后自动恢复并更新配置。接入后，Agent 可以直接读写项目、任务、依赖与 AI 动作，且改动会近乎实时地反映到界面。
 
 完整工具列表与协议说明见 [MCP.md](docs/MCP.md)，实现细节见 [技术文档](docs/TECHNICAL.md#mcp-接入实现)。
 

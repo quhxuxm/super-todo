@@ -683,9 +683,31 @@ pub fn tick_state(state: &AppState) -> bool {
         let Ok(mut db) = state.db.lock() else {
             return false;
         };
-        let Ok(snapshot) = db.snapshot() else {
+        let Ok(mut snapshot) = db.snapshot() else {
             return false;
         };
+        let stale_cutoff =
+            now_ms() - COMMAND_TIMEOUT.as_millis() as i64 - 30_000;
+        for run_id in stale_running_run_ids(&snapshot, stale_cutoff) {
+            if db
+                .finish_ai_run(
+                    run_id,
+                    AiRunStatus::Failed,
+                    String::new(),
+                    t("ai.error.timeout").to_string(),
+                    None,
+                )
+                .is_ok()
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            let Ok(refreshed) = db.snapshot() else {
+                return changed;
+            };
+            snapshot = refreshed;
+        }
 
         for trigger in due_ai_triggers(&snapshot, &now_local) {
             let skip_repeat = trigger.trigger == AiTrigger::Repeat
@@ -952,6 +974,35 @@ fn write_codex_result_schema() -> Option<PathBuf> {
     Some(path)
 }
 
+#[cfg(unix)]
+fn kill_child_tree(child: &mut std::process::Child) {
+    let pid = child.id() as i32;
+    if pid > 0 {
+        // The child leads its own process group, so include tool subprocesses.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn kill_child_tree(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn stale_running_run_ids(snapshot: &AppSnapshot, cutoff_ms: i64) -> Vec<i64> {
+    snapshot
+        .ai_runs
+        .iter()
+        .filter(|run| run.status == AiRunStatus::Running)
+        .filter(|run| run.started_at.unwrap_or(run.created_at) < cutoff_ms)
+        .map(|run| run.id)
+        .collect()
+}
+
 fn execute_agent(
     agent: &ResolvedAgent,
     prompt: &str,
@@ -1013,6 +1064,11 @@ fn execute_agent(
     };
     apply_agent_env(&mut command, agent);
     command.current_dir(cwd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     command
         .stdin(if uses_stdin {
             Stdio::piped()
@@ -1040,20 +1096,26 @@ fn execute_agent(
             let _ = stdin.write_all(prompt.as_bytes());
         }
     }
-    let stdout_reader = child.stdout.take().map(|mut pipe| {
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    let _stdout_reader = child.stdout.take().map(|mut pipe| {
+        let tx = stdout_tx.clone();
         std::thread::spawn(move || {
             let mut buffer = Vec::new();
             let _ = pipe.read_to_end(&mut buffer);
-            buffer
+            let _ = tx.send(buffer);
         })
     });
-    let stderr_reader = child.stderr.take().map(|mut pipe| {
+    drop(stdout_tx);
+    let _stderr_reader = child.stderr.take().map(|mut pipe| {
+        let tx = stderr_tx.clone();
         std::thread::spawn(move || {
             let mut buffer = Vec::new();
             let _ = pipe.read_to_end(&mut buffer);
-            buffer
+            let _ = tx.send(buffer);
         })
     });
+    drop(stderr_tx);
 
     let start = Instant::now();
     let mut timed_out = false;
@@ -1062,27 +1124,25 @@ fn execute_agent(
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_tree(&mut child);
                     timed_out = true;
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
                 break None;
             }
         }
     };
 
-    let stdout = stdout_reader
-        .and_then(|reader| reader.join().ok())
+    let stdout = stdout_rx
+        .recv_timeout(Duration::from_secs(2))
         .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
         .unwrap_or_default();
-    let stderr = stderr_reader
-        .and_then(|reader| reader.join().ok())
+    let stderr = stderr_rx
+        .recv_timeout(Duration::from_secs(2))
         .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
         .unwrap_or_default();
 
@@ -1821,6 +1881,45 @@ mod tests {
         );
         assert!(outcome.succeeded, "{}", outcome.error);
         assert_eq!(outcome.output, "来自 stdin 的提示");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_executor_kills_child_tree_and_returns_promptly() {
+        let (dir, agent) = fake_agent(
+            AgentKind::Codex,
+            "#!/bin/sh\n(sleep 30) &\nsleep 30\n",
+        );
+        let started = Instant::now();
+        let outcome = execute_agent(&agent, "hi", "", Duration::from_millis(300), dir.path());
+        assert!(!outcome.succeeded);
+        assert!(outcome.error.contains("超时") || outcome.error.to_lowercase().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn detects_stale_running_runs_past_timeout() {
+        let run = TaskAiRun {
+            id: 7,
+            todo_id: 1,
+            trigger: AiTrigger::Repeat,
+            source: AiRunSource::Trigger,
+            scheduled_for: Some("2026-12-26T11:18".into()),
+            status: AiRunStatus::Running,
+            prompt: "p".into(),
+            result: String::new(),
+            error: String::new(),
+            agent: "codex".into(),
+            created_at: 100,
+            started_at: Some(200),
+            finished_at: None,
+        };
+        let snapshot = AppSnapshot {
+            ai_runs: vec![run],
+            ..Default::default()
+        };
+        assert!(stale_running_run_ids(&snapshot, 200).is_empty());
+        assert_eq!(stale_running_run_ids(&snapshot, 201), vec![7]);
     }
 
     #[cfg(unix)]

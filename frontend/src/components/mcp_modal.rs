@@ -171,8 +171,8 @@ pub fn McpModal(
                 if active_tab() == 0 {
                     p { class: "theme-intro",
                         {tr(
-                            "启动内置 MCP 服务并写入 codex、opencode、workbuddy 的配置，方便它们通过 AI 管理项目与任务。桌面端不会在启动时自动启动该服务，由你在这里控制。",
-                            "Start the built-in MCP server and register it with codex, opencode and workbuddy so they can manage projects and tasks. The app never starts it automatically; you control it here."
+                            "桌面端启动时会自动运行内置 MCP 服务，并把端点写入 codex、opencode、workbuddy 的配置，方便它们通过 AI 管理项目与任务；这里可以重新写入配置或临时停止服务。",
+                            "The built-in MCP server and agent registrations start automatically when the desktop app launches. Use this panel to reconfigure codex, opencode and workbuddy, or to stop the server temporarily."
                         )}
                     }
 

@@ -212,29 +212,32 @@ fn agent_mcp_status(state: State<'_, AppState>) -> McpStatus {
 /// Starts the embedded MCP server on demand and registers its endpoint with
 /// every installed agent whose config file already exists. Returns the status
 /// and the per-agent configuration results.
+fn ensure_mcp_started(state: &AppState) -> Result<u16, String> {
+    let mut runtime = state
+        .mcp
+        .lock()
+        .map_err(|_| "MCP state unavailable".to_string())?;
+    if runtime.port > 0 {
+        return Ok(runtime.port);
+    }
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let Some(port) = start_mcp_http(
+        state.db.clone(),
+        state.data_dir.join("super-todo.db"),
+        cancel.clone(),
+    ) else {
+        return Err("没有可用的本地端口启动 MCP 服务".to_string());
+    };
+    runtime.port = port;
+    runtime.cancel = Some(cancel);
+    Ok(port)
+}
+
 #[tauri::command]
 fn agent_mcp_start_and_configure(
     state: State<'_, AppState>,
 ) -> Result<(McpStatus, Vec<agent_config::ConfigResult>), String> {
-    let port = {
-        let mut runtime = state
-            .mcp
-            .lock()
-            .map_err(|_| "MCP state unavailable".to_string())?;
-        if runtime.port > 0 {
-            runtime.port
-        } else {
-            let cancel = tokio_util::sync::CancellationToken::new();
-            match start_mcp_http(state.db.clone(), state.data_dir.join("super-todo.db"), cancel.clone()) {
-                Some(port) => {
-                    runtime.port = port;
-                    runtime.cancel = Some(cancel);
-                    port
-                }
-                None => return Err("没有可用的本地端口启动 MCP 服务".to_string()),
-            }
-        }
-    };
+    let port = ensure_mcp_started(&state)?;
     let results = agent_config::configure_agents(port);
     Ok((current_mcp_status(&state), results))
 }
@@ -978,6 +981,12 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     ai_actions::run_scheduler(scheduler_handle).await;
                 });
+                match ensure_mcp_started(&app.state::<AppState>()) {
+                    Ok(port) => {
+                        let _ = agent_config::configure_agents(port);
+                    }
+                    Err(error) => eprintln!("[super-todo] MCP auto-start failed: {error}"),
+                }
             }
             Ok(())
         })
