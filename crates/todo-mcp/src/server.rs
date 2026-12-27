@@ -10,17 +10,19 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use super_todo_core::{
     completion_blockers, critical_path, direct_dependencies, direct_dependents, filter_todos,
-    latest_ai_run, view_counts, AiRunStatus, AiTrigger, AppSnapshot, CreateListInput,
-    CreateTodoInput, Priority, TaskAiActionInput, TaskAiRun, Todo, TodoDependency, UpdateListInput,
-    UpdateTodoInput, View,
+    latest_ai_run, starter_flow, view_counts, AiRunStatus, AiTrigger, AppSnapshot, CreateListInput,
+    CreateTodoInput, FlowEdge, FlowNode, FlowNodeType, Priority, ProgressMode, StepAiAction,
+    StepAiTrigger, TaskAiActionInput, TaskAiRun, TaskFlow, TaskFlowInput, TaskFlowRecord, Todo,
+    TodoDependency, UpdateListInput, UpdateTodoInput, View,
 };
 use time::macros::format_description;
 use super_todo_store::Database;
 
 use crate::args::{
     CancelAiActionArgs, ClaimAiActionArgs, ClearTaskAiActionArgs, CompleteAiActionArgs,
-    CreateProjectArgs, CreateTaskArgs, DependencyArgs, EmptyArgs, IdArgs, ListAiActionsArgs,
-    ListTasksArgs, QueryArgs, SetTaskAiActionArgs, TaskIdArgs, UpdateProjectArgs, UpdateTaskArgs,
+    CreateProjectArgs, CreateStepArgs, CreateTaskArgs, DeleteStepArgs, DependencyArgs, EmptyArgs,
+    GetTaskFlowArgs, IdArgs, ListAiActionsArgs, ListTasksArgs, QueryArgs, SetTaskAiActionArgs,
+    TaskIdArgs, UpdateProjectArgs, UpdateStepArgs, UpdateTaskArgs,
 };
 
 #[derive(Clone)]
@@ -357,6 +359,208 @@ impl TodoMcpServer {
             Err(error) => Err(ErrorData::internal_error(error, None)),
         }
     }
+}
+
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskFlowView {
+    todo_id: i64,
+    mode: ProgressMode,
+    manual_progress: u8,
+    progress: u8,
+    step_count: usize,
+    completed_steps: usize,
+    flow: TaskFlow,
+}
+
+impl From<&TaskFlowRecord> for TaskFlowView {
+    fn from(record: &TaskFlowRecord) -> Self {
+        let steps: Vec<&FlowNode> = record.flow.step_nodes().collect();
+        TaskFlowView {
+            todo_id: record.todo_id,
+            mode: record.mode,
+            manual_progress: record.manual_progress,
+            progress: record.progress(),
+            step_count: steps.len(),
+            completed_steps: steps.iter().filter(|node| node.done).count(),
+            flow: record.flow.clone(),
+        }
+    }
+}
+
+fn mcp_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn next_flow_id(flow: &TaskFlow, prefix: &str) -> String {
+    let mut n = (mcp_now_ms() % 1_000_000) as u64;
+    loop {
+        let id = format!("{prefix}{n}");
+        if flow.node(&id).is_none() && !flow.edges.iter().any(|edge| edge.id == id) {
+            return id;
+        }
+        n += 1;
+    }
+}
+
+fn load_flow_record(db: &Database, todo_id: i64) -> Result<TaskFlowRecord, String> {
+    let snapshot = db.snapshot()?;
+    if !snapshot.todos.iter().any(|todo| todo.id == todo_id) {
+        return Err(format!("task {todo_id} was not found"));
+    }
+    Ok(snapshot
+        .flows
+        .iter()
+        .find(|record| record.todo_id == todo_id)
+        .cloned()
+        .unwrap_or_else(|| TaskFlowRecord::new(todo_id, mcp_now_ms())))
+}
+
+fn last_step_in_chain(flow: &TaskFlow, start_step_id: &str) -> String {
+    let mut current = start_step_id.to_string();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(current.clone());
+    while let Some(edge) = flow
+        .edges
+        .iter()
+        .find(|edge| edge.from == current && edge.port == "out" && !flow.is_loop(edge))
+    {
+        let Some(next) = flow.node(&edge.to) else { break };
+        if next.node_type != FlowNodeType::Step || !seen.insert(next.id.clone()) {
+            break;
+        }
+        current = next.id.clone();
+    }
+    current
+}
+
+/// Splices a new step after the anchor output (a step's "out" port, a start
+/// node, or a decision branch port), preserving the downstream connection.
+fn splice_step_after(flow: &mut TaskFlow, anchor_id: &str, port: &str, mut node: FlowNode) {
+    let anchor = flow.node(anchor_id).cloned();
+    let anchor_x = anchor.as_ref().map(|n| n.x).unwrap_or(0.0);
+    let anchor_y = anchor.as_ref().map(|n| n.y).unwrap_or(240.0);
+    let anchor_is_decision = anchor
+        .as_ref()
+        .is_some_and(|n| n.node_type == FlowNodeType::Decision);
+    let branch_offset = anchor
+        .as_ref()
+        .and_then(|n| n.branches.iter().position(|branch| branch.id == port))
+        .unwrap_or(0)
+        as f32;
+    let existing_index = flow
+        .edges
+        .iter()
+        .position(|edge| edge.from == anchor_id && edge.port == port && !flow.is_loop(edge));
+
+    if let Some(index) = existing_index {
+        let target_id = flow.edges[index].to.clone();
+        let target_is_step = flow
+            .node(&target_id)
+            .is_some_and(|n| n.node_type == FlowNodeType::Step);
+        if target_is_step {
+            let last_id = last_step_in_chain(flow, &target_id);
+            let last = flow.node(&last_id).cloned();
+            node.x = last.as_ref().map(|n| n.x).unwrap_or(anchor_x) + 235.0;
+            node.y = last.as_ref().map(|n| n.y).unwrap_or(anchor_y);
+            let downstream = flow
+                .edges
+                .iter()
+                .position(|edge| edge.from == last_id && edge.port == "out" && !flow.is_loop(edge));
+            if let Some(downstream_index) = downstream {
+                let next_to = flow.edges[downstream_index].to.clone();
+                let label = flow.edges[downstream_index].label.clone();
+                let loop_edge = flow.edges[downstream_index].loop_edge;
+                let bends = flow.edges[downstream_index].bends.clone();
+                let auto_routed = flow.edges[downstream_index].auto_routed;
+                let new_edge_id = next_flow_id(flow, "e");
+                flow.edges[downstream_index] = FlowEdge {
+                    id: new_edge_id,
+                    from: node.id.clone(),
+                    port: "out".into(),
+                    to: next_to,
+                    label,
+                    loop_edge,
+                    bends,
+                    auto_routed,
+                };
+            }
+            let new_edge_id = next_flow_id(flow, "e");
+            flow.edges.push(FlowEdge {
+                id: new_edge_id,
+                from: last_id,
+                port: "out".into(),
+                to: node.id.clone(),
+                label: String::new(),
+                loop_edge: false,
+                bends: Vec::new(),
+                auto_routed: false,
+            });
+            flow.nodes.push(node);
+            return;
+        }
+        // The anchor currently points to a non-step node (end/decision): insert
+        // the new step directly on that edge.
+        node.x = anchor_x + if anchor_is_decision { 245.0 } else { 235.0 };
+        node.y = if anchor_is_decision {
+            anchor_y + branch_offset * 150.0
+        } else {
+            anchor_y
+        };
+        flow.edges[index].to = node.id.clone();
+        let new_edge_id = next_flow_id(flow, "e");
+        flow.edges.push(FlowEdge {
+            id: new_edge_id,
+            from: node.id.clone(),
+            port: "out".into(),
+            to: target_id,
+            label: String::new(),
+            loop_edge: false,
+            bends: Vec::new(),
+            auto_routed: false,
+        });
+        flow.nodes.push(node);
+        return;
+    }
+
+    // No outgoing connection yet.
+    node.x = anchor_x + if anchor_is_decision { 245.0 } else { 235.0 };
+    node.y = if anchor_is_decision {
+        anchor_y + branch_offset * 150.0
+    } else {
+        anchor_y
+    };
+    let new_edge_id = next_flow_id(flow, "e");
+    flow.edges.push(FlowEdge {
+        id: new_edge_id,
+        from: anchor_id.to_string(),
+        port: port.to_string(),
+        to: node.id.clone(),
+        label: String::new(),
+        loop_edge: false,
+        bends: Vec::new(),
+        auto_routed: false,
+    });
+    flow.nodes.push(node);
+}
+
+fn save_flow_record(db: &mut Database, record: &TaskFlowRecord) -> Result<TaskFlowView, String> {
+    let snapshot = db.save_task_flow(TaskFlowInput {
+        todo_id: record.todo_id,
+        mode: record.mode,
+        manual_progress: record.manual_progress,
+        flow: record.flow.clone(),
+    })?;
+    let saved = snapshot
+        .flows
+        .iter()
+        .find(|item| item.todo_id == record.todo_id)
+        .ok_or_else(|| "saved flow was not found".to_string())?;
+    Ok(TaskFlowView::from(saved))
 }
 
 #[tool_router]
@@ -944,6 +1148,218 @@ impl TodoMcpServer {
         ok(request)
     }
 
+
+    #[tool(
+        name = "get_task_flow",
+        description = "Read a task's step flow: progress mode, progress, step nodes, branch/decision nodes, edges and each step's AI action."
+    )]
+    async fn get_task_flow(&self, Parameters(args): Parameters<GetTaskFlowArgs>) -> Result<CallToolResult, ErrorData> {
+        let snapshot = self.snapshot()?;
+        if !snapshot.todos.iter().any(|todo| todo.id == args.task_id) {
+            return fail(format!("task {} was not found", args.task_id));
+        }
+        let record = snapshot
+            .flows
+            .iter()
+            .find(|record| record.todo_id == args.task_id)
+            .cloned()
+            .unwrap_or_else(|| TaskFlowRecord::new(args.task_id, mcp_now_ms()));
+        ok(TaskFlowView::from(&record))
+    }
+
+    #[tool(
+        name = "create_step",
+        description = "Create a step in a task's flow. Without decisionId/branchId the step is appended to the main flow before the end; with both it is appended at the end of that decision branch."
+    )]
+    async fn create_step(&self, Parameters(args): Parameters<CreateStepArgs>) -> Result<CallToolResult, ErrorData> {
+        let description = args.description.trim().to_string();
+        if description.is_empty() {
+            return fail("step description must not be empty");
+        }
+        if args.decision_id.is_some() != args.branch_id.is_some() {
+            return fail("decisionId and branchId must be provided together");
+        }
+        let view = self.mutate(|db| {
+            let mut record = load_flow_record(db, args.task_id)?;
+            let done = args.done.unwrap_or(false);
+            if record.flow.nodes.is_empty() {
+                if args.decision_id.is_some() {
+                    return Err("task has no flow yet; create a main step first".to_string());
+                }
+                let id = next_flow_id(&record.flow, "s");
+                record.flow = starter_flow(&description, &id);
+                if done {
+                    if let Some(node) = record.flow.node_mut(&id) {
+                        node.done = true;
+                    }
+                }
+                return save_flow_record(db, &record);
+            }
+            if let Some(decision_id) = &args.decision_id {
+                let branch_id = args.branch_id.as_deref().unwrap_or_default();
+                let decision = record.flow.node(decision_id).cloned().ok_or_else(|| {
+                    format!("decision node {decision_id} was not found")
+                })?;
+                if decision.node_type != FlowNodeType::Decision {
+                    return Err(format!("node {decision_id} is not a decision node"));
+                }
+                if !decision.branches.iter().any(|branch| branch.id == branch_id) {
+                    return Err(format!(
+                        "branch {branch_id} was not found on decision {decision_id}"
+                    ));
+                }
+                let id = next_flow_id(&record.flow, "s");
+                let mut node = FlowNode::new(id, FlowNodeType::Step, description, 0.0, 0.0);
+                node.done = done;
+                node.ai = Some(StepAiAction::default());
+                splice_step_after(&mut record.flow, decision_id, branch_id, node);
+            } else {
+                let anchor_id = if let Some(start) = record
+                    .flow
+                    .nodes
+                    .iter()
+                    .find(|node| node.node_type == FlowNodeType::Start)
+                {
+                    Some(start.id.clone())
+                } else if let Some(step) = record
+                    .flow
+                    .step_nodes()
+                    .find(|node| {
+                        !record.flow.edges.iter().any(|edge| {
+                            edge.from == node.id && edge.port == "out" && !record.flow.is_loop(edge)
+                        })
+                    })
+                    .or_else(|| {
+                        record
+                            .flow
+                            .step_nodes()
+                            .max_by(|a, b| a.x.total_cmp(&b.x))
+                    }) {
+                    Some(step.id.clone())
+                } else {
+                    None
+                };
+                let id = next_flow_id(&record.flow, "s");
+                let mut node = FlowNode::new(id, FlowNodeType::Step, description, 0.0, 0.0);
+                node.done = done;
+                node.ai = Some(StepAiAction::default());
+                if let Some(anchor_id) = anchor_id {
+                    splice_step_after(&mut record.flow, &anchor_id, "out", node);
+                } else {
+                    let max_x = record
+                        .flow
+                        .nodes
+                        .iter()
+                        .map(|node| node.x)
+                        .fold(0.0f32, f32::max);
+                    node.x = max_x + 235.0;
+                    node.y = 240.0;
+                    record.flow.nodes.push(node);
+                }
+            }
+            save_flow_record(db, &record)
+        })?;
+        ok(view)
+    }
+
+    #[tool(
+        name = "update_step",
+        description = "Modify a step: description, completion, or its AI action (enabled/trigger/prompt)."
+    )]
+    async fn update_step(&self, Parameters(args): Parameters<UpdateStepArgs>) -> Result<CallToolResult, ErrorData> {
+        let view = self.mutate(|db| {
+            let mut record = load_flow_record(db, args.task_id)?;
+            let node = record
+                .flow
+                .node_mut(&args.node_id)
+                .ok_or_else(|| format!("node {} was not found", args.node_id))?;
+            if node.node_type != FlowNodeType::Step {
+                return Err(format!("node {} is not a step", args.node_id));
+            }
+            if let Some(description) = &args.description {
+                let trimmed = description.trim();
+                if trimmed.is_empty() {
+                    return Err("step description must not be empty".to_string());
+                }
+                node.description = trimmed.to_string();
+            }
+            if let Some(done) = args.done {
+                node.done = done;
+            }
+            let trigger = match &args.ai_trigger {
+                Some(value) => Some(
+                    StepAiTrigger::from_str(value)
+                        .ok_or_else(|| format!("unknown step AI trigger: {value}"))?,
+                ),
+                None => None,
+            };
+            if args.ai_enabled.is_some() || trigger.is_some() || args.ai_prompt.is_some() {
+                let ai = node.ai.get_or_insert_with(StepAiAction::default);
+                if let Some(enabled) = args.ai_enabled {
+                    ai.enabled = enabled;
+                }
+                if let Some(trigger) = trigger {
+                    ai.trigger = trigger;
+                }
+                if let Some(prompt) = &args.ai_prompt {
+                    ai.prompt = prompt.clone();
+                }
+            }
+            save_flow_record(db, &record)
+        })?;
+        ok(view)
+    }
+
+    #[tool(
+        name = "delete_step",
+        description = "Delete a step from a task's flow and reconnect its upstream/downstream main-flow neighbors."
+    )]
+    async fn delete_step(&self, Parameters(args): Parameters<DeleteStepArgs>) -> Result<CallToolResult, ErrorData> {
+        let view = self.mutate(|db| {
+            let mut record = load_flow_record(db, args.task_id)?;
+            let node = record
+                .flow
+                .node(&args.node_id)
+                .cloned()
+                .ok_or_else(|| format!("node {} was not found", args.node_id))?;
+            if node.node_type != FlowNodeType::Step {
+                return Err(format!("node {} is not a step", args.node_id));
+            }
+            let incoming = record
+                .flow
+                .edges
+                .iter()
+                .find(|edge| edge.to == args.node_id && !record.flow.is_loop(edge))
+                .cloned();
+            let outgoing = record
+                .flow
+                .edges
+                .iter()
+                .find(|edge| edge.from == args.node_id && edge.port == "out" && !record.flow.is_loop(edge))
+                .cloned();
+            record
+                .flow
+                .edges
+                .retain(|edge| edge.from != args.node_id && edge.to != args.node_id);
+            record.flow.nodes.retain(|item| item.id != args.node_id);
+            if let (Some(incoming), Some(outgoing)) = (incoming, outgoing) {
+                let id = next_flow_id(&record.flow, "e");
+                record.flow.edges.push(FlowEdge {
+                    id,
+                    from: incoming.from,
+                    port: incoming.port,
+                    to: outgoing.to,
+                    label: outgoing.label,
+                    loop_edge: outgoing.loop_edge,
+                    bends: outgoing.bends,
+                    auto_routed: outgoing.auto_routed,
+                });
+            }
+            save_flow_record(db, &record)
+        })?;
+        ok(view)
+    }
+
     #[tool(
         name = "clear_completed",
         description = "Permanently delete all completed tasks."
@@ -957,6 +1373,6 @@ impl TodoMcpServer {
 #[tool_handler(
     name = "super-todo-mcp",
     version = "0.1.0",
-    instructions = "Manage Super Todo projects, tasks, prerequisites and task AI actions. All dates use YYYY-MM-DDTHH:MM local time. Use list_ai_actions to find triggered AI action requests, claim one, then complete_ai_action with the result. Read tools are safe to call freely; write tools immediately affect the desktop app's data."
+    instructions = "Manage Super Todo projects, tasks, prerequisites, task steps/flows and task AI actions. Use get_task_flow/create_step/update_step/delete_step for task steps. All dates use YYYY-MM-DDTHH:MM local time. Use list_ai_actions to find triggered AI action requests, claim one, then complete_ai_action with the result. Read tools are safe to call freely; write tools immediately affect the desktop app's data."
 )]
 impl ServerHandler for TodoMcpServer {}

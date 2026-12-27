@@ -5,8 +5,8 @@ use super_todo_core::{
     clean_color, clean_list_name, clean_list_notes, clean_todo_fields, direct_dependencies,
     direct_dependents, is_at_risk, would_create_cycle, AiTrigger, AppSnapshot, CreateTodoInput,
     GraphArrowDirection, Priority, RestoreTodoInput, SaveTaskAiActionsInput, TaskAiAction,
-    TaskAiRun, Todo, TodoCompletionState, TodoDependency, TodoList, UpdateTodoInput,
-    LIST_NAME_MAX_CHARS, NOTES_MAX_CHARS, TITLE_MAX_CHARS,
+    TaskAiRun, TaskFlowInput, TaskFlowRecord, Todo, TodoCompletionState, TodoDependency,
+    TodoList, UpdateTodoInput, LIST_NAME_MAX_CHARS, NOTES_MAX_CHARS, TITLE_MAX_CHARS,
 };
 
 use crate::api;
@@ -16,6 +16,7 @@ use crate::components::ai_action_modal::{
     MobileAiActionsPanel,
 };
 use crate::components::date_field::DateField;
+use crate::components::flow::{record_for, FlowEditorModal, FlowTab};
 use crate::components::graph::DependencyChange;
 use crate::components::icons::Icon;
 use crate::components::project_menu::{ProjectField, ProjectFilter};
@@ -148,6 +149,9 @@ pub fn ModalHost(
     ai_busy: bool,
     ai_error: Option<String>,
     on_run_ai_action: EventHandler<(i64, AiTrigger)>,
+    flows: Vec<TaskFlowRecord>,
+    on_save_flow: EventHandler<TaskFlowInput>,
+    on_run_step_ai: EventHandler<(i64, String)>,
 ) -> Element {
     match modal {
         ModalState::EditTodo { todo, ai_tab } => {
@@ -172,6 +176,9 @@ pub fn ModalHost(
                     on_delete: on_delete_todo,
                     on_snapshot: on_snapshot,
                     on_run_ai_action: on_run_ai_action,
+                    flows: flows,
+                    on_save_flow: on_save_flow,
+                    on_run_step_ai: on_run_step_ai,
                 }
             }
         }
@@ -1101,6 +1108,9 @@ fn EditTodoModal(
     on_delete: EventHandler<i64>,
     on_snapshot: EventHandler<AppSnapshot>,
     on_run_ai_action: EventHandler<(i64, AiTrigger)>,
+    flows: Vec<TaskFlowRecord>,
+    on_save_flow: EventHandler<TaskFlowInput>,
+    on_run_step_ai: EventHandler<(i64, String)>,
 ) -> Element {
     let todo_id = todo.id;
     let todo_completed = todo.completed;
@@ -1134,6 +1144,9 @@ fn EditTodoModal(
     let mut form_error = use_signal(|| None::<String>);
     let mut confirming_delete = use_signal(|| false);
     let mut edit_tab = use_signal(|| if initial_ai_tab { 1u8 } else { 0u8 });
+    let mut flow_record = use_signal(|| record_for(&flows, todo_id));
+    let mut flow_editor_open = use_signal(|| false);
+    let mut flow_editor_node = use_signal(|| None::<String>);
 
     use_effect(move || focus_selector_if_desktop("#edit-title"));
 
@@ -1291,6 +1304,8 @@ fn EditTodoModal(
             div {
                 class: if edit_tab() == 1 {
                     "modal-card edit-modal ai-tab-active"
+                } else if edit_tab() == 2 {
+                    "modal-card edit-modal flow-tab-active"
                 } else {
                     "modal-card edit-modal"
                 },
@@ -1329,12 +1344,24 @@ fn EditTodoModal(
                         Icon { name: "sparkle", size: 14 }
                         span { {t("ai.title")} }
                     }
+                    button {
+                        r#type: "button",
+                        role: "tab",
+                        class: if edit_tab() == 2 { "edit-tab active" } else { "edit-tab" },
+                        aria_selected: if edit_tab() == 2 { "true" } else { "false" },
+                        onclick: move |_| edit_tab.set(2),
+                        Icon { name: "list", size: 14 }
+                        span { {t("flow.tab")} }
+                    }
                 }
 
                 form {
                     class: "modal-form",
                     onsubmit: move |event| {
                         event.prevent_default();
+                        if edit_tab() == 2 {
+                            return;
+                        }
                         let due = due_date();
                         let due_opt = if due.trim().is_empty() { None } else { Some(due.as_str()) };
                         let risk = risk_date();
@@ -1736,6 +1763,20 @@ fn EditTodoModal(
                         }
                     }
 
+                    div {
+                        class: if edit_tab() == 2 { "ai-tab-panel flow-tab-panel" } else { "ai-tab-panel hidden-panel" },
+                        FlowTab {
+                            todo_id,
+                            record: flow_record,
+                            on_save: on_save_flow,
+                            on_open_editor: move |node| {
+                                flow_editor_node.set(node);
+                                flow_editor_open.set(true);
+                            },
+                            on_run_step_ai: move |node_id| on_run_step_ai.call((todo_id, node_id)),
+                        }
+                    }
+
                     if let Some(message) = current_error {
                         div { class: "form-error",
                             Icon { name: "alert", size: 15 }
@@ -1775,6 +1816,17 @@ fn EditTodoModal(
                         }
                     }
                 }
+            }
+        }
+
+        if flow_editor_open() {
+            FlowEditorModal {
+                todo_id,
+                record: flow_record,
+                initial_selected: flow_editor_node(),
+                on_save: on_save_flow,
+                on_close: move |_| flow_editor_open.set(false),
+                on_run_step_ai: move |node_id| on_run_step_ai.call((todo_id, node_id)),
             }
         }
 

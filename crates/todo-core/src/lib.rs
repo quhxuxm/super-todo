@@ -6,10 +6,12 @@
 use serde::{Deserialize, Serialize};
 
 mod ai;
+mod flow;
 mod graph;
 mod i18n;
 mod sync;
 pub use ai::*;
+pub use flow::*;
 pub use graph::*;
 pub use i18n::*;
 pub use sync::*;
@@ -200,7 +202,7 @@ pub struct GraphState {
 
 /// A complete view of persisted state. Every mutating command returns a fresh
 /// snapshot so the UI never has to reconcile partial updates.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
     pub lists: Vec<TodoList>,
@@ -221,6 +223,9 @@ pub struct AppSnapshot {
     /// AI action execution requests and their recorded results.
     #[serde(default)]
     pub ai_runs: Vec<TaskAiRun>,
+    /// Per-task step/branch/loop flows and progress settings.
+    #[serde(default)]
+    pub flows: Vec<TaskFlowRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

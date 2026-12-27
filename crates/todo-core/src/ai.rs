@@ -23,9 +23,12 @@ pub enum AiTrigger {
     /// Reached the task's due date.
     Due,
     Repeat,
+    /// Executed from a step's AI action in the task flow.
+    Step,
 }
 
 impl AiTrigger {
+    /// Schedulable task-level triggers (step actions are run explicitly).
     pub const ALL: [AiTrigger; 3] = [AiTrigger::Risk, AiTrigger::Due, AiTrigger::Repeat];
 
     pub fn as_str(self) -> &'static str {
@@ -33,6 +36,7 @@ impl AiTrigger {
             Self::Risk => "risk",
             Self::Due => "due",
             Self::Repeat => "repeat",
+            Self::Step => "step",
         }
     }
 
@@ -41,6 +45,7 @@ impl AiTrigger {
             "risk" => Some(Self::Risk),
             "due" => Some(Self::Due),
             "repeat" => Some(Self::Repeat),
+            "step" => Some(Self::Step),
             _ => None,
         }
     }

@@ -1,5 +1,6 @@
 //! Typed wrappers around the JavaScript IPC bridge (`public/bridge.js`).
 
+use super_todo_core::TaskFlowInput;
 use crate::i18n::{tf, tr};
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -363,6 +364,20 @@ pub async fn run_task_ai_action(todo_id: i64, trigger: &str) -> Result<AppSnapsh
     call(
         "run_task_ai_action",
         json!({ "todoId": todo_id, "trigger": trigger }),
+    )
+    .await
+}
+
+/// Persists one task's steps, branches, loops and progress settings.
+pub async fn save_task_flow(input: TaskFlowInput) -> Result<AppSnapshot, String> {
+    call("save_task_flow", json!({ "input": input })).await
+}
+
+/// Runs the AI action configured on a process step.
+pub async fn run_step_ai_action(todo_id: i64, node_id: String) -> Result<AppSnapshot, String> {
+    call(
+        "run_step_ai_action",
+        json!({ "todoId": todo_id, "nodeId": node_id }),
     )
     .await
 }

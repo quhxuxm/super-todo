@@ -119,6 +119,7 @@ cargo build --release
 | `query_tasks` | 按标题与备注做不区分大小写的文本搜索 |
 | `get_task_ai_actions` | 查看任务的 AI 动作配置与全部执行记录（含结果和错误） |
 | `list_ai_actions` | 列出 AI 执行请求，默认只返回 `pending`；支持按状态、触发时机、任务过滤，附带任务上下文与 Prompt |
+| `get_task_flow` | 读取任务的步骤流程：进度模式、进度百分比、步骤与分支节点、连线和各步骤的 AI 动作 |
 
 ### 写入工具
 
@@ -137,6 +138,9 @@ cargo build --release
 | `clear_completed` | 永久删除所有已完成任务 |
 | `set_task_ai_action` | 配置任务的 AI 动作：`trigger` 为 `risk`、`due` 或 `repeat`，`enabled` 控制开关，`prompt` 为动作说明；重复执行还需 `repeatStart`、`repeatEnd`（`YYYY-MM-DDTHH:MM`）与 `intervalMinutes`（1–10080） |
 | `clear_task_ai_action` | 清除任务某个触发时机的 AI 动作，并取消该时机未执行的请求 |
+| `create_step` | 在任务流程中创建步骤：默认追加到主流程末尾（end 前）；传 `decisionId` + `branchId` 时追加到对应分支末尾 |
+| `update_step` | 修改步骤描述、完成状态，或配置步骤的 AI 动作（`aiEnabled`、`aiTrigger` 取 `enter`/`complete`/`fail`/`manual`、`aiPrompt`） |
+| `delete_step` | 删除步骤，并自动把其主流程上下游重新连接 |
 | `claim_ai_action` | 原子领取一条待执行请求（`pending` → `running`），返回任务上下文与 Prompt；已被领取时失败 |
 | `complete_ai_action` | 回写执行结果：`runId` + `status`（`succeeded` / `failed`）+ `result` 或 `error`；标记 `succeeded` 时必须提供非空 `result`，结果保存在任务内 |
 | `cancel_ai_action` | 取消一条待执行的 AI 动作请求 |

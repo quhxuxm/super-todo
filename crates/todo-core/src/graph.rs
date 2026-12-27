@@ -1655,10 +1655,10 @@ fn route_side_pairs(from: RouteBox, to: RouteBox) -> Vec<(RouteSide, RouteSide)>
 }
 
 /// Routes every `(edge_key, from_id, to_id)` against the same set of cards,
-/// returning bend points for edges that need a detour. Points are in canvas
-/// coordinates: the first sits just outside `from_id`'s border along its exit
-/// normal, and the last just outside `to_id`'s border along its entry normal.
-/// Edges that already have a clear direct line get an empty bend list.
+/// returning bend points. Points are in canvas coordinates: the first sits
+/// just outside `from_id`'s border along its exit normal, and the last just
+/// outside `to_id`'s border along its entry normal. A clear direct line still
+/// receives one default bend point so every routed connector has a handle.
 pub fn route_all_edge_bends(
     edges: &[(String, i64, i64)],
     boxes: &[RouteBox],
@@ -1702,7 +1702,13 @@ pub fn route_all_edge_bends(
             full.push(to_side.border(to));
             let simplified = simplify_polyline(&full);
             bends = if simplified.len() <= 2 {
-                Vec::new()
+                match (simplified.first(), simplified.last()) {
+                    (Some(first), Some(last)) => vec![(
+                        (first.0 + last.0) / 2.0,
+                        (first.1 + last.1) / 2.0,
+                    )],
+                    _ => Vec::new(),
+                }
             } else {
                 simplified[1..simplified.len() - 1].to_vec()
             };
@@ -2472,12 +2478,15 @@ mod tests {
     }
 
     #[test]
-    fn routed_edge_without_obstacles_has_no_bends() {
+    fn routed_edge_without_obstacles_has_default_bend() {
         let boxes = vec![
             route_box(1, 0.0, 0.0, NODE_WIDTH, NODE_HEIGHT),
             route_box(2, 322.0, 0.0, NODE_WIDTH, NODE_HEIGHT),
         ];
-        assert!(route_edge_bends(1, 2, &boxes).is_empty());
+        let bends = route_edge_bends(1, 2, &boxes);
+        assert_eq!(bends.len(), 1);
+        assert!(bends[0].0.is_finite() && bends[0].1.is_finite());
+        assert_route_clear(boxes[0], boxes[1], &bends, &boxes);
         assert!(route_edge_bends(99, 2, &boxes).is_empty());
         assert!(route_edge_bends(1, 1, &boxes).is_empty());
     }

@@ -133,6 +133,66 @@ async fn http_transport_handles_initialize_and_tool_calls() {
         "get_task missing repeat action: {repeat_task}"
     );
 
+    // Task steps: read, create, update and delete flow steps.
+    let initial_flow = post(
+        port,
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"get_task_flow","arguments":{"taskId":1}}}"#,
+    )
+    .await;
+    assert!(initial_flow.contains("stepCount") && initial_flow.contains("todoId"), "get_task_flow failed: {initial_flow}");
+
+    let created_step = post(
+        port,
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"create_step","arguments":{"taskId":1,"description":"需求梳理"}}}"#,
+    )
+    .await;
+    assert!(
+        created_step.contains("需求梳理") && created_step.contains("stepCount"),
+        "create_step failed: {created_step}"
+    );
+    let step_id = {
+        let db = db_handle.lock().unwrap();
+        let snapshot = db.snapshot().unwrap();
+        let record = snapshot.flows.iter().find(|r| r.todo_id == 1).unwrap();
+        let id = record.flow.step_nodes().next().unwrap().id.clone();
+        id
+    };
+
+    let updated_step = post(
+        port,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{{"name":"update_step","arguments":{{"taskId":1,"nodeId":"{step_id}","description":"需求梳理完成","done":true,"aiEnabled":true,"aiTrigger":"manual","aiPrompt":"整理需求清单"}}}}}}"#
+        ),
+    )
+    .await;
+    assert!(
+        updated_step.contains("需求梳理完成") && updated_step.contains("整理需求清单"),
+        "update_step failed: {updated_step}"
+    );
+    {
+        let db = db_handle.lock().unwrap();
+        let snapshot = db.snapshot().unwrap();
+        let record = snapshot.flows.iter().find(|r| r.todo_id == 1).unwrap();
+        assert_eq!(record.progress(), 100);
+        let step = record.flow.step_nodes().next().unwrap();
+        assert!(step.ai.as_ref().is_some_and(|ai| ai.enabled && ai.prompt == "整理需求清单"));
+    }
+
+    let deleted_step = post(
+        port,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{{"name":"delete_step","arguments":{{"taskId":1,"nodeId":"{step_id}"}}}}}}"#
+        ),
+    )
+    .await;
+    assert!(!deleted_step.contains("需求梳理完成"), "delete_step failed: {deleted_step}");
+    {
+        let db = db_handle.lock().unwrap();
+        let snapshot = db.snapshot().unwrap();
+        let record = snapshot.flows.iter().find(|r| r.todo_id == 1).unwrap();
+        assert_eq!(record.flow.step_nodes().count(), 0);
+    }
+
     cancel.cancel();
     let _ = handle.await;
 }

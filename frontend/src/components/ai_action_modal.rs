@@ -55,6 +55,7 @@ pub fn trigger_label(trigger: AiTrigger) -> &'static str {
         AiTrigger::Risk => "ai.trigger.risk",
         AiTrigger::Due => "ai.trigger.due",
         AiTrigger::Repeat => "ai.trigger.repeat",
+        AiTrigger::Step => "ai.trigger.step",
     })
 }
 
@@ -63,6 +64,7 @@ pub fn trigger_kind_class(trigger: AiTrigger) -> &'static str {
         AiTrigger::Risk => "risk",
         AiTrigger::Due => "due",
         AiTrigger::Repeat => "repeat",
+        AiTrigger::Step => "step",
     }
 }
 
@@ -71,6 +73,7 @@ pub fn trigger_icon(trigger: AiTrigger) -> &'static str {
         AiTrigger::Risk => "alert",
         AiTrigger::Due => "calendar",
         AiTrigger::Repeat => "repeat",
+        AiTrigger::Step => "sparkle",
     }
 }
 
@@ -101,6 +104,7 @@ pub fn trigger_when_label(
         AiTrigger::Risk => trigger_date_label(todo.risk_date.as_deref(), trigger),
         AiTrigger::Due => trigger_date_label(todo.due_date.as_deref(), trigger),
         AiTrigger::Repeat => repeat_window_label(action),
+        AiTrigger::Step => t("flow.ai.trigger").to_string(),
     }
 }
 
@@ -111,6 +115,7 @@ pub fn trigger_date_label(value: Option<&str>, trigger: AiTrigger) -> String {
             AiTrigger::Risk => "ai.time.unscheduled_risk",
             AiTrigger::Due => "ai.time.unscheduled_due",
             AiTrigger::Repeat => "ai.repeat.tab_time",
+            AiTrigger::Step => "flow.ai.trigger",
         })
         .to_string(),
     }
@@ -649,6 +654,7 @@ fn AiActionCard(
         AiTrigger::Risk => t("ai.prompt.placeholder_risk"),
         AiTrigger::Due => t("ai.prompt.placeholder_due"),
         AiTrigger::Repeat => t("ai.prompt.placeholder_repeat"),
+        AiTrigger::Step => t("flow.inspector.ai_prompt"),
     };
     let prompt_hint = if enabled {
         t("ai.prompt.hint_enabled")
@@ -911,6 +917,7 @@ fn mobile_trigger_value(value: Option<&str>, trigger: AiTrigger) -> String {
             AiTrigger::Risk => "ai.time.unscheduled_risk",
             AiTrigger::Due => "ai.time.unscheduled_due",
             AiTrigger::Repeat => "ai.repeat.tab_time",
+            AiTrigger::Step => "flow.ai.trigger",
         })
         .to_string(),
     }
@@ -1404,6 +1411,7 @@ fn MobileAiPromptField(
         AiTrigger::Risk => t("ai.prompt.placeholder_risk"),
         AiTrigger::Due => t("ai.prompt.placeholder_due"),
         AiTrigger::Repeat => t("ai.prompt.placeholder_repeat"),
+        AiTrigger::Step => t("flow.inspector.ai_prompt"),
     };
     let prompt_hint = if enabled {
         t("ai.prompt.hint_enabled")

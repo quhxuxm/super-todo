@@ -123,13 +123,45 @@ struct MarqueeDrag {
     additive: bool,
 }
 
-/// Resizing a task card from its bottom-right corner. The starting size is
-/// kept so the new size follows the pointer without accumulating drift.
+/// Resizing a card from a border or one of its six edge/corner handles. The
+/// starting size and position are kept so the new bounds follow the pointer
+/// without accumulating drift.
 #[derive(Clone, Copy)]
 struct NodeResize {
     id: i64,
+    dir: &'static str,
     pointer: (f64, f64),
+    origin: (f32, f32),
     size: (f32, f32),
+}
+
+fn capture_pointer(event: &PointerEvent) {
+    let Some(web) = event.data().try_as_web_event() else {
+        return;
+    };
+    if let Some(target) = web
+        .target()
+        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+    {
+        let _ = target.set_pointer_capture(web.pointer_id());
+    }
+}
+
+fn graph_border_direction(event: &PointerEvent) -> Option<&'static str> {
+    let web = event.data().try_as_web_event()?;
+    let raw = web.target()?.dyn_into::<web_sys::Element>().ok()?;
+    let node = raw.closest(".graph-node").ok().flatten().unwrap_or(raw);
+    let rect = node.get_bounding_client_rect();
+    let point = event.client_coordinates();
+    let threshold = 8.0;
+    let distances = [
+        ("w", point.x - rect.left()),
+        ("e", rect.right() - point.x),
+        ("n", point.y - rect.top()),
+        ("s", rect.bottom() - point.y),
+    ];
+    let (dir, dist) = distances.into_iter().min_by(|a, b| a.1.total_cmp(&b.1))?;
+    (dist <= threshold).then_some(dir)
 }
 /// One dependency line's saved style and custom bend points.
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -896,6 +928,7 @@ fn clear_edge_route_bends(
     let mut routes = edge_routes();
     if let Some(route) = routes.get_mut(&edge_key) {
         route.points.clear();
+        route.auto_routed = false;
     }
     edge_routes.set(routes);
     store_graph_edge_routes(project_id, &edge_routes());
@@ -2993,13 +3026,15 @@ fn GraphCanvasView(
     }));
 
     // Place the dragged node for a pointer position. The node follows the
-    // pointer but stops a padding inside the viewport; once the pointer
-    // reaches an edge zone the canvas scrolls under it instead.
+    // pointer freely, including past the current canvas edge; the canvas
+    // expands to fit it and auto-scrolls when the pointer rests in an edge
+    // zone, matching the flow editor's canvas behaviour.
     let loop_origin = canvas_origin.clone();
     let canvas_origin_for_menu = canvas_origin.clone();
     let update_drag = Rc::new(move |point: (f64, f64)| {
         let mut drag_moved = drag_moved;
         let mut manual_positions = manual_positions;
+        let mut drag_bounds = drag_bounds;
         let Some(drag) = drag_state() else {
             return;
         };
@@ -3010,10 +3045,6 @@ fn GraphCanvasView(
         let scroll = (
             element.scroll_left() as f32 / zoom_value,
             element.scroll_top() as f32 / zoom_value,
-        );
-        let view_size = (
-            element.client_width() as f32 / zoom_value,
-            element.client_height() as f32 / zoom_value,
         );
         let pointer_delta = (
             (point.0 as f32 - drag.pointer.0) / zoom_value,
@@ -3028,31 +3059,39 @@ fn GraphCanvasView(
             drag.position.0 + base_delta.0,
             drag.position.1 + base_delta.1,
         );
-        let primary = (
-            raw.0.clamp(
-                view_start.0 + CANVAS_PAD,
-                (view_start.0 + view_size.0 - CANVAS_PAD - NODE_WIDTH)
-                    .max(view_start.0 + CANVAS_PAD),
-            ),
-            raw.1.clamp(
-                view_start.1 + CANVAS_PAD,
-                (view_start.1 + view_size.1 - CANVAS_PAD - NODE_HEIGHT)
-                    .max(view_start.1 + CANVAS_PAD),
-            ),
-        );
-        let delta = (
-            primary.0 - drag.position.0,
-            primary.1 - drag.position.1,
-        );
+        let delta = (raw.0 - drag.position.0, raw.1 - drag.position.1);
         if !drag_moved() {
             if delta.0.abs() <= 0.5 && delta.1.abs() <= 0.5 {
                 return;
             }
             drag_moved.set(true);
         }
-        let mut positions = manual_positions.write();
+        let sizes = node_sizes();
+        {
+            let mut positions = manual_positions.write();
+            for &(id, start) in &drag.positions {
+                positions.insert(id, (start.0 + delta.0, start.1 + delta.1));
+            }
+        }
+        let margin = CANVAS_PAD * 2.0;
+        let bounds = drag_bounds();
+        let mut next_bounds = bounds;
         for &(id, start) in &drag.positions {
-            positions.insert(id, (start.0 + delta.0, start.1 + delta.1));
+            let (nw, nh) = sizes
+                .get(&id)
+                .copied()
+                .unwrap_or((NODE_WIDTH, NODE_HEIGHT));
+            let nx = start.0 + delta.0;
+            let ny = start.1 + delta.1;
+            next_bounds.0 = next_bounds.0.min(nx - margin);
+            next_bounds.1 = next_bounds.1.min(ny - margin);
+            next_bounds.2 = next_bounds.2.max(nx + nw + margin);
+            next_bounds.3 = next_bounds.3.max(ny + nh + margin);
+        }
+        if next_bounds != bounds {
+            let (origin_x, origin_y) = Cell::get(&canvas_origin);
+            canvas_origin.set((origin_x.min(next_bounds.0), origin_y.min(next_bounds.1)));
+            drag_bounds.set(next_bounds);
         }
     });
 
@@ -3326,12 +3365,9 @@ fn GraphCanvasView(
         let (start_gap, tip_gap): (f32, f32) = if reverse { (3.0, 0.0) } else { (0.0, 3.0) };
         let source_size = size_of(edge.depends_on_id);
         let target_size = size_of(edge.todo_id);
-        let default_shape = if mode == GraphMode::Star {
-            EdgeLineShape::Straight
-        } else {
-            EdgeLineShape::Curved
-        };
+        let default_shape = EdgeLineShape::Curved;
         let stored_route = routes_snapshot.get(&edge.key);
+        let auto_routed = stored_route.is_some_and(|route| route.auto_routed);
         let shape = stored_route
             .map(|route| route_shape(route, default_shape))
             .unwrap_or(default_shape);
@@ -3541,9 +3577,7 @@ fn GraphCanvasView(
                         last,
                         tip_gap.max(3.0),
                     );
-                    let (path, forward, back) = if stored_route
-                        .is_some_and(|route| route.auto_routed)
-                    {
+                    let (path, forward, back) = if auto_routed {
                         rounded_route_edge(start, tip, &stored_points)
                     } else {
                         curved_spline_edge(start, tip, &stored_points)
@@ -4477,9 +4511,6 @@ fn GraphCanvasView(
     };
 
     let mut switch_mode = move |next: GraphMode| {
-        if graph_mode() == next {
-            return;
-        }
         let previous_mode = graph_mode();
         let before_positions = manual_positions();
         graph_mode.set(next);
@@ -4603,32 +4634,6 @@ fn GraphCanvasView(
                         onclick: move |_| on_redo.call(()),
                         Icon { name: "redo", size: 14 }
                         span { {tr("重做", "Redo")} }
-                    }
-                    button {
-                        class: "graph-control",
-                        r#type: "button",
-                        title: tr("重新排列任务", "Re-arrange tasks"),
-                        aria_label: tr("重新排列任务", "Re-arrange tasks"),
-                        disabled: positions.is_empty(),
-                        onclick: move |_| {
-                            let before_positions = manual_positions();
-                            manual_positions.set(HashMap::new());
-                            drag_state.set(None);
-                            drag_before_positions.set(None);
-                            drag_bounds.set((0.0, 0.0, 0.0, 0.0));
-                            store_graph_positions(project_id, &HashMap::new());
-                            auto_route_requested.set(true);
-                            center_canvas.set(true);
-                            if !before_positions.is_empty() {
-                                on_history.call(GraphHistoryChange {
-                                    project_id,
-                                    before_positions,
-                                    before_layout_mode: None,
-                                    message: tr("已重新排列图谱", "Re-arranged graph").to_string(),
-                                });
-                            }
-                        },
-                        Icon { name: "shuffle", size: 14 }
                     }
                     button {
                         class: "graph-control",
@@ -4846,6 +4851,7 @@ fn GraphCanvasView(
                     task_menu.set(None);
                     edge_menu.set(None);
                     event.prevent_default();
+                    capture_pointer(&event);
                     blur_canvas_input();
                     drag_moved.set(false);
                     tap_target.set(None);
@@ -4929,15 +4935,34 @@ fn GraphCanvasView(
                     if let Some(resize) = resize_state() {
                         let point = event.client_coordinates();
                         let scale = zoom() as f64;
-                        let width = (resize.size.0
-                            + ((point.x - resize.pointer.0) / scale) as f32)
-                            .clamp(NODE_WIDTH, 560.0);
-                        let height = (resize.size.1
-                            + ((point.y - resize.pointer.1) / scale) as f32)
-                            .clamp(NODE_HEIGHT, 460.0);
+                        let dx = ((point.x - resize.pointer.0) / scale) as f32;
+                        let dy = ((point.y - resize.pointer.1) / scale) as f32;
+                        let mut width = resize.size.0;
+                        let mut height = resize.size.1;
+                        let mut x = resize.origin.0;
+                        let mut y = resize.origin.1;
+                        if resize.dir.contains('e') {
+                            width = (resize.size.0 + dx).clamp(NODE_WIDTH, 560.0);
+                        }
+                        if resize.dir.contains('w') {
+                            width = (resize.size.0 - dx).clamp(NODE_WIDTH, 560.0);
+                            x = resize.origin.0 + resize.size.0 - width;
+                        }
+                        if resize.dir.contains('s') {
+                            height = (resize.size.1 + dy).clamp(NODE_HEIGHT, 460.0);
+                        }
+                        if resize.dir.contains('n') {
+                            height = (resize.size.1 - dy).clamp(NODE_HEIGHT, 460.0);
+                            y = resize.origin.1 + resize.size.1 - height;
+                        }
                         let mut sizes = node_sizes();
                         sizes.insert(resize.id, (width, height));
                         node_sizes.set(sizes);
+                        if resize.dir.contains('w') || resize.dir.contains('n') {
+                            let mut positions = manual_positions();
+                            positions.insert(resize.id, (x, y));
+                            manual_positions.set(positions);
+                        }
                         return;
                     }
                     if drag_state().is_some() {
@@ -4980,6 +5005,7 @@ fn GraphCanvasView(
                     if resize_state().is_some() {
                         resize_state.set(None);
                         store_graph_node_sizes(project_id, &node_sizes());
+                        persist_positions();
                         return;
                     }
                     if let Some(drag) = marquee() {
@@ -5166,6 +5192,7 @@ fn GraphCanvasView(
                     if resize_state().is_some() {
                         resize_state.set(None);
                         store_graph_node_sizes(project_id, &node_sizes());
+                        persist_positions();
                         return;
                     }
                     if link_drag().is_some() {
@@ -5236,6 +5263,18 @@ fn GraphCanvasView(
                 oncontextmenu: move |event| {
                     event.prevent_default();
                     event.stop_propagation();
+                    // macOS turns Control+click into a secondary click. Do not
+                    // open the canvas menu while a pan gesture is starting or
+                    // the pan modifiers are held, so Ctrl-drag pans like it
+                    // does in the flow editor.
+                    let modifiers = event.modifiers();
+                    if panning()
+                        || pointer_active()
+                        || modifiers.contains(Modifiers::CONTROL)
+                        || modifiers.contains(Modifiers::ALT)
+                    {
+                        return;
+                    }
                     blur_canvas_input();
                     selected.set(None);
                     multi_selected.set(BTreeSet::new());
@@ -5629,6 +5668,7 @@ fn GraphCanvasView(
                                         if event.trigger_button() != Some(MouseButton::Primary) {
                                             return;
                                         }
+                                        capture_pointer(&event);
                                         event.prevent_default();
                                         blur_canvas_input();
                                         drag_moved.set(false);
@@ -5636,6 +5676,23 @@ fn GraphCanvasView(
                                         multi_selected.set(BTreeSet::new());
                                         focused.set(Some(node_id));
                                         selected_edge.set(None);
+                                        if let Some(dir) = graph_border_direction(&event) {
+                                            drag_moved.set(true);
+                                            freeze_graph_positions(
+                                                manual_positions,
+                                                &live_positions_for_resize,
+                                                project_id,
+                                            );
+                                            let point = event.client_coordinates();
+                                            resize_state.set(Some(NodeResize {
+                                                id: node_id,
+                                                dir,
+                                                pointer: (point.x, point.y),
+                                                origin: (project_x + left, project_y + top),
+                                                size: project_size,
+                                            }));
+                                            return;
+                                        }
                                         drag_before_positions.set(Some(manual_positions()));
                                         let point = event.client_coordinates();
                                         if let Some(element) = mounted().and_then(|data| data.try_as_web_event()) {
@@ -5713,30 +5770,43 @@ fn GraphCanvasView(
                                             }
                                         }
                                     }
-                                    span {
-                                        class: "node-resize-handle",
-                                        title: {tr("拖拽调整项目卡片大小", "Drag to resize project card")},
-                                        aria_label: {tr("调整卡片大小", "Resize card")},
-                                        onpointerdown: move |event| {
-                                            event.stop_propagation();
-                                            if event.trigger_button() != Some(MouseButton::Primary) {
-                                                return;
+                                    for dir in ["nw", "n", "ne", "sw", "s", "se"] {
+                                        {
+                                            let live_for_handle = live_positions_for_resize.clone();
+                                            rsx! {
+                                                span {
+                                                    key: "{dir}",
+                                                    class: "node-resize-handle {dir}",
+                                                    title: {tr("拖拽调整项目卡片大小", "Drag to resize project card")},
+                                                    aria_label: {tr("调整卡片大小", "Resize card")},
+                                                    onpointerdown: move |event| {
+                                                        event.stop_propagation();
+                                                        if event.trigger_button() != Some(MouseButton::Primary) {
+                                                            return;
+                                                        }
+                                                        event.prevent_default();
+                                                        blur_canvas_input();
+                                                        drag_moved.set(true);
+                                                        multi_selected.set(BTreeSet::new());
+                                                        focused.set(Some(node_id));
+                                                        selected_edge.set(None);
+                                                        freeze_graph_positions(
+                                                            manual_positions,
+                                                            &live_for_handle,
+                                                            project_id,
+                                                        );
+                                                        let point = event.client_coordinates();
+                                                        resize_state.set(Some(NodeResize {
+                                                            id: node_id,
+                                                            dir,
+                                                            pointer: (point.x, point.y),
+                                                            origin: (project_x + left, project_y + top),
+                                                            size: project_size,
+                                                        }));
+                                                    },
+                                                }
                                             }
-                                            event.prevent_default();
-                                            blur_canvas_input();
-                                            multi_selected.set(BTreeSet::new());
-                                            freeze_graph_positions(
-                                                manual_positions,
-                                                &live_positions_for_resize,
-                                                project_id,
-                                            );
-                                            let point = event.client_coordinates();
-                                            resize_state.set(Some(NodeResize {
-                                                id: node_id,
-                                                pointer: (point.x, point.y),
-                                                size: project_size,
-                                            }));
-                                        },
+                                        }
                                     }
                                 }
                             }
@@ -5823,6 +5893,30 @@ fn GraphCanvasView(
                                     onpointerdown: move |event| {
                                         event.stop_propagation();
                                         if event.trigger_button() != Some(MouseButton::Primary) {
+                                            return;
+                                        }
+                                        capture_pointer(&event);
+                                        if let Some(dir) = graph_border_direction(&event) {
+                                            event.prevent_default();
+                                            blur_canvas_input();
+                                            drag_moved.set(true);
+                                            tap_target.set(None);
+                                            multi_selected.set(BTreeSet::new());
+                                            focused.set(Some(node_id));
+                                            selected_edge.set(None);
+                                            freeze_graph_positions(
+                                                manual_positions,
+                                                &live_positions_for_resize,
+                                                project_id,
+                                            );
+                                            let point = event.client_coordinates();
+                                            resize_state.set(Some(NodeResize {
+                                                id: node_id,
+                                                dir,
+                                                pointer: (point.x, point.y),
+                                                origin: (node_x + left, node_y + top),
+                                                size: node_size,
+                                            }));
                                             return;
                                         }
                                         // Do not preventDefault() here: WebKit then
@@ -6038,30 +6132,43 @@ fn GraphCanvasView(
                                             }
                                         }
                                     }
-                                    span {
-                                        class: "node-resize-handle",
-                                        title: {tr("拖拽调整任务卡片大小", "Drag to resize task card")},
-                                        aria_label: {tr("调整卡片大小", "Resize card")},
-                                        onpointerdown: move |event| {
-                                            event.stop_propagation();
-                                            if event.trigger_button() != Some(MouseButton::Primary) {
-                                                return;
+                                    for dir in ["nw", "n", "ne", "sw", "s", "se"] {
+                                        {
+                                            let live_for_handle = live_positions_for_resize.clone();
+                                            rsx! {
+                                                span {
+                                                    key: "{dir}",
+                                                    class: "node-resize-handle {dir}",
+                                                    title: {tr("拖拽调整任务卡片大小", "Drag to resize task card")},
+                                                    aria_label: {tr("调整卡片大小", "Resize card")},
+                                                    onpointerdown: move |event| {
+                                                        event.stop_propagation();
+                                                        if event.trigger_button() != Some(MouseButton::Primary) {
+                                                            return;
+                                                        }
+                                                        event.prevent_default();
+                                                        blur_canvas_input();
+                                                        drag_moved.set(true);
+                                                        multi_selected.set(BTreeSet::new());
+                                                        focused.set(Some(node_id));
+                                                        selected_edge.set(None);
+                                                        freeze_graph_positions(
+                                                            manual_positions,
+                                                            &live_for_handle,
+                                                            project_id,
+                                                        );
+                                                        let point = event.client_coordinates();
+                                                        resize_state.set(Some(NodeResize {
+                                                            id: node_id,
+                                                            dir,
+                                                            pointer: (point.x, point.y),
+                                                            origin: (node_x + left, node_y + top),
+                                                            size: node_size,
+                                                        }));
+                                                    },
+                                                }
                                             }
-                                            event.prevent_default();
-                                            blur_canvas_input();
-                                            multi_selected.set(BTreeSet::new());
-                                            freeze_graph_positions(
-                                                manual_positions,
-                                                &live_positions_for_resize,
-                                                project_id,
-                                            );
-                                            let point = event.client_coordinates();
-                                            resize_state.set(Some(NodeResize {
-                                                id: node_id,
-                                                pointer: (point.x, point.y),
-                                                size: node_size,
-                                            }));
-                                        },
+                                        }
                                     }
                                     span {
                                         class: "{handle_class}",

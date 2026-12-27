@@ -4,13 +4,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use super_todo_core::{
-    clean_ai_action, clean_ai_action_with_due, clean_color, clean_list_name, clean_list_notes,
-    clean_todo_fields, normalize_datetime, sort_todos, t, t_args, validate_dependency_ids,
-    would_create_cycle,
+    clean_ai_action, clean_ai_action_with_due, clean_color, clean_flow, clean_list_name,
+    clean_list_notes, clean_todo_fields, normalize_datetime, sort_todos, t, t_args,
+    validate_dependency_ids, would_create_cycle,
     AiRunSource, AiRunStatus, AiTrigger, AppSnapshot, CleanAiActionInput, CreateListInput,
-    CreateTodoInput, GraphArrowDirection, Priority, RestoreCompletionInput, RestoreTodoInput,
-    SaveTaskAiActionsInput, TaskAiAction, TaskAiActionInput, TaskAiRun, Todo, TodoDependency,
-    TodoList, ToggleTodoResult, UpdateListInput, UpdateTodoInput, INBOX_LIST_ID,
+    CreateTodoInput, GraphArrowDirection, Priority, ProgressMode, RestoreCompletionInput,
+    RestoreTodoInput,     SaveTaskAiActionsInput, TaskAiAction, TaskAiActionInput,
+    TaskAiRun, TaskFlow, TaskFlowInput, TaskFlowRecord, Todo, TodoDependency, TodoList, ToggleTodoResult,
+    UpdateListInput, UpdateTodoInput, INBOX_LIST_ID,
 };
 
 const DEFAULT_LISTS: [(i64, &str, &str, i64); 3] = [
@@ -68,7 +69,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
 
 CREATE TABLE IF NOT EXISTS task_ai_actions (
     todo_id          INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
-    trigger_kind     TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due', 'repeat')),
+    trigger_kind     TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due', 'repeat', 'step')),
     enabled          INTEGER NOT NULL DEFAULT 0,
     prompt           TEXT    NOT NULL DEFAULT '',
     repeat_start     TEXT,
@@ -81,7 +82,7 @@ CREATE TABLE IF NOT EXISTS task_ai_actions (
 CREATE TABLE IF NOT EXISTS task_ai_runs (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     todo_id       INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
-    trigger_kind  TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due', 'repeat')),
+    trigger_kind  TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due', 'repeat', 'step')),
     source        TEXT    NOT NULL DEFAULT 'trigger' CHECK (source IN ('trigger', 'manual')),
     scheduled_for TEXT,
     status        TEXT    NOT NULL DEFAULT 'pending'
@@ -100,9 +101,17 @@ CREATE INDEX IF NOT EXISTS idx_task_ai_runs_status ON task_ai_runs(status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_task_ai_runs_trigger_unique
     ON task_ai_runs(todo_id, trigger_kind, scheduled_for)
     WHERE source = 'trigger' AND scheduled_for IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS task_flows (
+    todo_id          INTEGER PRIMARY KEY REFERENCES todos(id) ON DELETE CASCADE,
+    mode             TEXT    NOT NULL DEFAULT 'manual' CHECK (mode IN ('manual', 'steps')),
+    manual_progress  INTEGER NOT NULL DEFAULT 0 CHECK (manual_progress BETWEEN 0 AND 100),
+    flow_json        TEXT    NOT NULL DEFAULT '{}',
+    updated_at       INTEGER NOT NULL
+);
 "#;
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 const TODO_COLUMNS: &str =
     "id, title, notes, completed, priority, due_date, list_id, created_at, updated_at, completed_at, risk_date, external";
@@ -191,6 +200,9 @@ impl Database {
         if previous_version > 0 && previous_version < 10 {
             self.rebuild_ai_tables_for_repeat()?;
         }
+        if previous_version > 0 && previous_version < 11 {
+            self.rebuild_ai_tables_for_step()?;
+        }
         if previous_version < SCHEMA_VERSION {
             self.conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -206,7 +218,7 @@ impl Database {
                  DROP TABLE IF EXISTS task_ai_actions_new;
                  CREATE TABLE task_ai_actions_new (
                      todo_id          INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
-                     trigger_kind     TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due', 'repeat')),
+                     trigger_kind     TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due', 'repeat', 'step')),
                      enabled          INTEGER NOT NULL DEFAULT 0,
                      prompt           TEXT    NOT NULL DEFAULT '',
                      repeat_start     TEXT,
@@ -226,7 +238,67 @@ impl Database {
                  CREATE TABLE task_ai_runs_new (
                      id            INTEGER PRIMARY KEY AUTOINCREMENT,
                      todo_id       INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
-                     trigger_kind  TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due', 'repeat')),
+                     trigger_kind  TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due', 'repeat', 'step')),
+                     source        TEXT    NOT NULL DEFAULT 'trigger' CHECK (source IN ('trigger', 'manual')),
+                     scheduled_for TEXT,
+                     status        TEXT    NOT NULL DEFAULT 'pending'
+                                   CHECK (status IN ('pending', 'running', 'succeeded', 'failed', 'cancelled')),
+                     prompt        TEXT    NOT NULL DEFAULT '',
+                     result        TEXT    NOT NULL DEFAULT '',
+                     error         TEXT    NOT NULL DEFAULT '',
+                     agent         TEXT    NOT NULL DEFAULT '',
+                     created_at    INTEGER NOT NULL,
+                     started_at    INTEGER,
+                     finished_at   INTEGER
+                 );
+                 INSERT INTO task_ai_runs_new
+                     (id, todo_id, trigger_kind, source, scheduled_for, status, prompt,
+                      result, error, agent, created_at, started_at, finished_at)
+                 SELECT id, todo_id, trigger_kind, source, scheduled_for, status, prompt,
+                        result, error, agent, created_at, started_at, finished_at
+                 FROM task_ai_runs;
+                 DROP TABLE task_ai_runs;
+                 ALTER TABLE task_ai_runs_new RENAME TO task_ai_runs;
+                 CREATE INDEX IF NOT EXISTS idx_task_ai_runs_todo ON task_ai_runs(todo_id);
+                 CREATE INDEX IF NOT EXISTS idx_task_ai_runs_status ON task_ai_runs(status);
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_task_ai_runs_trigger_unique
+                     ON task_ai_runs(todo_id, trigger_kind, scheduled_for)
+                     WHERE source = 'trigger' AND scheduled_for IS NOT NULL;
+                 COMMIT;",
+            )
+            .map_err(db_error)
+    }
+
+    /// Allows the `step` trigger in `task_ai_actions` / `task_ai_runs` so step
+    /// AI actions can reuse the existing AI runner and result history.
+    fn rebuild_ai_tables_for_step(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 DROP TABLE IF EXISTS task_ai_actions_new;
+                 CREATE TABLE task_ai_actions_new (
+                     todo_id          INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+                     trigger_kind     TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due', 'repeat', 'step')),
+                     enabled          INTEGER NOT NULL DEFAULT 0,
+                     prompt           TEXT    NOT NULL DEFAULT '',
+                     repeat_start     TEXT,
+                     repeat_end       TEXT,
+                     interval_minutes INTEGER CHECK (interval_minutes IS NULL OR (interval_minutes BETWEEN 1 AND 10080)),
+                     updated_at       INTEGER NOT NULL,
+                     PRIMARY KEY (todo_id, trigger_kind)
+                 );
+                 INSERT INTO task_ai_actions_new
+                     (todo_id, trigger_kind, enabled, prompt, repeat_start, repeat_end, interval_minutes, updated_at)
+                 SELECT todo_id, trigger_kind, enabled, prompt, repeat_start, repeat_end, interval_minutes, updated_at
+                 FROM task_ai_actions;
+                 DROP TABLE task_ai_actions;
+                 ALTER TABLE task_ai_actions_new RENAME TO task_ai_actions;
+
+                 DROP TABLE IF EXISTS task_ai_runs_new;
+                 CREATE TABLE task_ai_runs_new (
+                     id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                     todo_id       INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+                     trigger_kind  TEXT    NOT NULL CHECK (trigger_kind IN ('risk', 'due', 'repeat', 'step')),
                      source        TEXT    NOT NULL DEFAULT 'trigger' CHECK (source IN ('trigger', 'manual')),
                      scheduled_for TEXT,
                      status        TEXT    NOT NULL DEFAULT 'pending'
@@ -337,6 +409,7 @@ impl Database {
         let dependencies = self.load_dependencies()?;
         let ai_actions = self.load_ai_actions()?;
         let ai_runs = self.load_ai_runs()?;
+        let flows = self.load_flows()?;
         let arrow_direction = self
             .setting("arrowDirection")?
             .as_deref()
@@ -351,6 +424,7 @@ impl Database {
             graph_state: self.setting("graphState")?.unwrap_or_default(),
             ai_actions,
             ai_runs,
+            flows,
         })
     }
 
@@ -1403,6 +1477,61 @@ impl Database {
         .map_err(db_error)?;
         Self::commit_change(tx, true)?;
         self.snapshot()
+    }
+
+    // ----------------------------------------------------------- task flows
+
+    pub fn save_task_flow(&mut self, input: TaskFlowInput) -> Result<AppSnapshot, String> {
+        self.ensure_task_exists(input.todo_id)?;
+        let flow = clean_flow(&input.flow).map_err(t)?;
+        let mode = input.mode;
+        let manual_progress = input.manual_progress.min(100);
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let json = serde_json::to_string(&flow).map_err(|e| t_args("db.error", &[e.to_string()]))?;
+        tx.execute(
+            "INSERT INTO task_flows (todo_id, mode, manual_progress, flow_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(todo_id) DO UPDATE SET
+                 mode = excluded.mode,
+                 manual_progress = excluded.manual_progress,
+                 flow_json = excluded.flow_json,
+                 updated_at = excluded.updated_at",
+            params![input.todo_id, mode.as_str(), manual_progress, json, now],
+        )
+        .map_err(db_error)?;
+        Self::commit_change(tx, true)?;
+        self.snapshot()
+    }
+
+    fn load_flows(&self) -> Result<Vec<TaskFlowRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT todo_id, mode, manual_progress, flow_json, updated_at FROM task_flows")
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let todo_id: i64 = row.get(0)?;
+                let mode: String = row.get(1)?;
+                let manual_progress: i64 = row.get(2)?;
+                let json: String = row.get(3)?;
+                let updated_at: i64 = row.get(4)?;
+                Ok((todo_id, mode, manual_progress, json, updated_at))
+            })
+            .map_err(db_error)?;
+        let mut records = Vec::new();
+        for row in rows {
+            let (todo_id, mode, manual_progress, json, updated_at) = row.map_err(db_error)?;
+            let flow: TaskFlow = serde_json::from_str(&json).unwrap_or_default();
+            records.push(TaskFlowRecord {
+                todo_id,
+                mode: ProgressMode::from_str(&mode).unwrap_or_default(),
+                manual_progress: manual_progress.clamp(0, 100) as u8,
+                flow,
+                updated_at,
+            });
+        }
+        Ok(records)
     }
 
     // --------------------------------------------------------------- helpers
@@ -3373,5 +3502,66 @@ mod tests {
         let snapshot = db.snapshot().unwrap();
         assert!(snapshot.ai_actions.is_empty());
         assert!(snapshot.ai_runs.is_empty());
+    }
+
+    #[test]
+    fn task_flow_persists_and_cascades_on_delete() {
+        use super_todo_core::{starter_flow, FlowBranch, FlowEdge, FlowNode, FlowNodeType, ProgressMode};
+        let mut db = Database::open_in_memory().unwrap();
+        let task_id = create_task(&mut db, "流程任务");
+        let mut flow = starter_flow("第一步", "s1");
+        flow.nodes.push(FlowNode {
+            id: "d1".into(),
+            node_type: FlowNodeType::Decision,
+            description: "判断条件".into(),
+            done: false,
+            x: 500.0,
+            y: 232.0,
+            w: Some(220.0),
+            h: None,
+            branches: vec![
+                FlowBranch { id: "b1".into(), description: "通过".into() },
+                FlowBranch { id: "b2".into(), description: "重试".into() },
+            ],
+            ai: None,
+        });
+        flow.edges.push(FlowEdge {
+            id: "e3".into(),
+            from: "s1".into(),
+            port: "out".into(),
+            to: "d1".into(),
+            label: String::new(),
+            loop_edge: false,
+            bends: Vec::new(),
+            auto_routed: false,
+        });
+        flow.edges.push(FlowEdge {
+            id: "e4".into(),
+            from: "d1".into(),
+            port: "b2".into(),
+            to: "s1".into(),
+            label: "重新执行".into(),
+            loop_edge: true,
+            bends: Vec::new(),
+            auto_routed: false,
+        });
+        let snapshot = db
+            .save_task_flow(TaskFlowInput {
+                todo_id: task_id,
+                mode: ProgressMode::Steps,
+                manual_progress: 77,
+                flow: flow.clone(),
+            })
+            .unwrap();
+        let record = snapshot.flows.iter().find(|r| r.todo_id == task_id).unwrap();
+        assert_eq!(record.mode, ProgressMode::Steps);
+        assert_eq!(record.progress(), 0);
+        assert_eq!(record.flow.nodes.len(), 4);
+        assert_eq!(record.flow.edges.len(), 4);
+        assert_eq!(record.flow.node("d1").unwrap().w, Some(220.0));
+        assert!(record.flow.edges.iter().any(|e| e.loop_edge));
+
+        db.delete_todo(task_id).unwrap();
+        assert!(db.snapshot().unwrap().flows.is_empty());
     }
 }

@@ -5,8 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super_todo_core::{
     AiRunSource, AiTrigger, AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView,
     GithubSyncResult, GithubSyncSettingsInput, GraphArrowDirection, RestoreCompletionInput,
-    RestoreTodoInput, SaveTaskAiActionsInput, SyncDirection, ToggleTodoResult, UpdateListInput,
-    UpdateTodoInput,
+    RestoreTodoInput, SaveTaskAiActionsInput, SyncDirection, TaskFlowInput, ToggleTodoResult,
+    UpdateListInput, UpdateTodoInput,
 };
 use tauri::{AppHandle, Manager, State};
 #[cfg(desktop)]
@@ -257,6 +257,43 @@ fn agent_mcp_stop(state: State<'_, AppState>) -> Result<McpStatus, String> {
         cancel.cancel();
     }
     Ok(current_mcp_status(&state))
+}
+
+#[tauri::command]
+fn save_task_flow(
+    state: State<'_, AppState>,
+    input: TaskFlowInput,
+) -> Result<AppSnapshot, String> {
+    with_db(&state, |db| db.save_task_flow(input))
+}
+
+/// Executes the AI action configured on one process step by creating a manual
+/// AI run with the step's prompt, then letting the existing AI runner pick it up.
+#[tauri::command]
+fn run_step_ai_action(
+    state: State<'_, AppState>,
+    todo_id: i64,
+    node_id: String,
+) -> Result<AppSnapshot, String> {
+    let prompt = {
+        let snapshot = with_db(&state, |db| db.snapshot())?;
+        snapshot
+            .flows
+            .iter()
+            .find(|record| record.todo_id == todo_id)
+            .and_then(|record| record.flow.node(&node_id))
+            .and_then(|node| node.ai.as_ref())
+            .filter(|ai| ai.enabled && !ai.prompt.trim().is_empty())
+            .map(|ai| ai.prompt.trim().to_string())
+            .ok_or_else(|| super_todo_core::t("error.ai.step_missing").to_string())?
+    };
+    with_db(&state, |db| {
+        db.create_ai_run(todo_id, AiTrigger::Step, AiRunSource::Manual, None, prompt)?;
+        db.snapshot()
+    })?;
+    #[cfg(desktop)]
+    ai_actions::tick_state(&state);
+    with_db(&state, |db| db.snapshot())
 }
 
 #[tauri::command]
@@ -1063,6 +1100,8 @@ pub fn run() {
             sqlite_choose_directory,
             save_task_ai_actions,
             run_task_ai_action,
+            save_task_flow,
+            run_step_ai_action,
             ai_detect_agents,
             ai_list_models,
             ai_list_all_models,

@@ -208,3 +208,61 @@ pub struct CancelAiActionArgs {
     /// Id of a pending AI action request.
     pub run_id: i64,
 }
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GetTaskFlowArgs {
+    /// Id of the task.
+    pub task_id: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateStepArgs {
+    /// Id of the task that owns the flow.
+    pub task_id: i64,
+    /// Description of the new step.
+    pub description: String,
+    /// Whether the new step starts completed.
+    #[serde(default)]
+    pub done: Option<bool>,
+    /// Decision node id when adding the step into one of its branches.
+    #[serde(default)]
+    pub decision_id: Option<String>,
+    /// Branch id of the decision when adding into a branch.
+    #[serde(default)]
+    pub branch_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateStepArgs {
+    /// Id of the task that owns the flow.
+    pub task_id: i64,
+    /// Node id of the step to modify.
+    pub node_id: String,
+    /// New step description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Mark the step completed or not.
+    #[serde(default)]
+    pub done: Option<bool>,
+    /// Enable or disable the step's AI action.
+    #[serde(default)]
+    pub ai_enabled: Option<bool>,
+    /// Step AI trigger: enter, complete, fail or manual.
+    #[serde(default)]
+    pub ai_trigger: Option<String>,
+    /// Prompt for the step's AI action.
+    #[serde(default)]
+    pub ai_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteStepArgs {
+    /// Id of the task that owns the flow.
+    pub task_id: i64,
+    /// Node id of the step to delete.
+    pub node_id: String,
+}

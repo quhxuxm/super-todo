@@ -863,6 +863,7 @@ fn build_agent_prompt(snapshot: &AppSnapshot, run: &TaskAiRun) -> String {
         AiTrigger::Risk => t("ai.trigger.risk"),
         AiTrigger::Due => t("ai.trigger.due"),
         AiTrigger::Repeat => t("ai.trigger.repeat"),
+        AiTrigger::Step => t("ai.trigger.step"),
     };
     t_args(
         "ai.prompt.context",

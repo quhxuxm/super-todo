@@ -13,7 +13,7 @@ use super_todo_core::{
     filter_todos, graph_stats, list_open_count, project_graph_scope, view_anchor_date,
     view_counts, would_create_cycle, AiTrigger, AppSnapshot, CreateListInput, CreateTodoInput,
     GithubSyncConfigView, GithubSyncSettingsInput, Priority, RestoreCompletionInput,
-    RestoreTodoInput, SaveTaskAiActionsInput, SyncDirection, Todo, TodoCompletionState,
+    RestoreTodoInput, SaveTaskAiActionsInput, SyncDirection, TaskFlowInput, Todo, TodoCompletionState,
     TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, View, ViewCounts, INBOX_LIST_ID,
 };
 
@@ -42,6 +42,7 @@ use i18n::{current_lang, t, tf, tr};
 
 static MAIN_CSS: Asset = asset!("/assets/main.css");
 static ANDROID_CSS: Asset = asset!("/assets/android.css");
+static FLOW_CSS: Asset = asset!("/assets/flow.css");
 
 /// Graph changes that were undone and can be redone. Kept globally so every
 /// entry point that records an undo can invalidate stale redo states.
@@ -1030,6 +1031,32 @@ fn App() -> Element {
         });
     };
 
+    let save_flow = move |input: TaskFlowInput| {
+        spawn(async move {
+            match api::save_task_flow(input).await {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    modal_error.set(None);
+                    auto_sync();
+                }
+                Err(message) => modal_error.set(Some(message)),
+            }
+        });
+    };
+
+    let run_step_ai = move |(todo_id, node_id): (i64, String)| {
+        spawn(async move {
+            match api::run_step_ai_action(todo_id, node_id).await {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    auto_sync();
+                    toast_now(toast, t("flow.toast.ai_run"), ToastTone::Success);
+                }
+                Err(message) => modal_error.set(Some(message)),
+            }
+        });
+    };
+
     let save_ai_agent_settings = move |input: api::AiAgentSettings| {
         if ai_agent_saving() {
             return;
@@ -1326,6 +1353,10 @@ fn App() -> Element {
         .as_ref()
         .map(|data| data.ai_runs.clone())
         .unwrap_or_default();
+    let flows = snapshot_value
+        .as_ref()
+        .map(|data| data.flows.clone())
+        .unwrap_or_default();
     let arrow_direction = snapshot_value
         .as_ref()
         .map(|data| data.arrow_direction)
@@ -1422,6 +1453,7 @@ fn App() -> Element {
     };
     rsx! {
         document::Stylesheet { href: MAIN_CSS }
+        document::Stylesheet { href: FLOW_CSS }
         if mobile {
             document::Stylesheet { href: ANDROID_CSS }
         }
@@ -1944,6 +1976,9 @@ fn App() -> Element {
                         ai_busy: ai_modal_busy(),
                         ai_error: ai_modal_error(),
                         on_run_ai_action: run_ai_action,
+                        flows: flows.clone(),
+                        on_save_flow: save_flow,
+                        on_run_step_ai: run_step_ai,
                         on_created_todo: move |new_id| {
                             modal.set(None);
                             modal_error.set(None);

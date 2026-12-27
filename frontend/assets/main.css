@@ -74,6 +74,16 @@ textarea {
     cursor: text;
 }
 
+input[type="checkbox"],
+input[type="radio"] {
+    cursor: pointer;
+}
+
+input[type="checkbox"]:disabled,
+input[type="radio"]:disabled {
+    cursor: not-allowed;
+}
+
 select {
     cursor: pointer;
 }
@@ -4519,13 +4529,14 @@ button:focus-visible {
     cursor: grab;
     touch-action: pan-x pan-y;
     overscroll-behavior: contain;
-    scrollbar-width: thin;
-    scrollbar-color: rgba(96, 78, 58, 0.28) transparent;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
 }
 
 .graph-scroll::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
+    display: none;
+    width: 0;
+    height: 0;
 }
 
 .graph-scroll::-webkit-scrollbar-track {
@@ -4623,9 +4634,11 @@ button:focus-visible {
 
 .node-link-handle {
     position: absolute;
-    left: 50%;
-    bottom: -8px;
-    transform: translateX(-50%);
+    left: auto;
+    right: -8px;
+    top: 50%;
+    bottom: auto;
+    transform: translateY(-50%);
     z-index: 5;
     display: flex;
     width: 16px;
@@ -4642,7 +4655,7 @@ button:focus-visible {
 }
 
 .node-link-handle.vertical {
-    bottom: -8px;
+    bottom: auto;
 }
 
 .graph-node:hover .node-link-handle,
@@ -9097,7 +9110,7 @@ button:focus-visible {
         radial-gradient(var(--t-dot) 0.8px, transparent 0.9px) 0 0 / 20px 20px,
         var(--t-surface-2);
     box-shadow: var(--t-shadow);
-    scrollbar-color: var(--t-border-strong) transparent;
+    scrollbar-width: none;
 }
 
 :root[data-theme]:not([data-theme="paper"]) .graph-scroll::-webkit-scrollbar-thumb {
@@ -10430,33 +10443,30 @@ button:focus-visible {
 /* Resizable task cards and their enlarged-card notes preview. */
 .node-resize-handle {
     position: absolute;
-    right: 4px;
-    bottom: 4px;
-    z-index: 4;
-    width: 16px;
-    height: 16px;
-    border-radius: 4px;
-    color: var(--t-muted, #8a7e6f);
-    cursor: nwse-resize;
-    opacity: 0.5;
+    z-index: 7;
+    width: 12px;
+    height: 12px;
+    border-radius: 3px;
+    background: var(--coral);
+    border: 2px solid #fff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.15s ease;
     touch-action: none;
+    cursor: nwse-resize;
 }
 
-.node-resize-handle::after {
-    content: "";
-    position: absolute;
-    right: 3px;
-    bottom: 3px;
-    width: 8px;
-    height: 8px;
-    border-right: 2px solid currentColor;
-    border-bottom: 2px solid currentColor;
-    border-bottom-right-radius: 2px;
-}
+.node-resize-handle.nw { left: -6px; top: -6px; cursor: nwse-resize; }
+.node-resize-handle.ne { right: -6px; top: -6px; cursor: nesw-resize; }
+.node-resize-handle.sw { left: -6px; bottom: -6px; cursor: nesw-resize; }
+.node-resize-handle.se { right: -6px; bottom: -6px; cursor: nwse-resize; }
+.node-resize-handle.n { left: calc(50% - 6px); top: -6px; cursor: ns-resize; }
+.node-resize-handle.s { left: calc(50% - 6px); bottom: -6px; cursor: ns-resize; }
 
-.graph-node:hover .node-resize-handle,
 .graph-node.selected .node-resize-handle {
     opacity: 1;
+    pointer-events: auto;
 }
 
 .node-notes-preview {
