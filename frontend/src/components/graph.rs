@@ -431,6 +431,34 @@ fn curved_edge(
     (path, source_normal)
 }
 
+fn curved_edge_midpoint(
+    start: (f32, f32),
+    tip: (f32, f32),
+    source_normal: (f32, f32),
+    target_normal: (f32, f32),
+) -> (f32, f32) {
+    let horizontal = source_normal.0.abs() >= source_normal.1.abs();
+    let span = if horizontal {
+        (tip.0 - start.0).abs()
+    } else {
+        (tip.1 - start.1).abs()
+    };
+    let min_control = if horizontal { 36.0 } else { 28.0 };
+    let control = (span * 0.5).max(min_control);
+    let c1 = (
+        start.0 + source_normal.0 * control,
+        start.1 + source_normal.1 * control,
+    );
+    let c2 = (
+        tip.0 + target_normal.0 * control,
+        tip.1 + target_normal.1 * control,
+    );
+    (
+        (start.0 + 3.0 * c1.0 + 3.0 * c2.0 + tip.0) / 8.0,
+        (start.1 + 3.0 * c1.1 + 3.0 * c2.1 + tip.1) / 8.0,
+    )
+}
+
 fn unit_vector(dx: f32, dy: f32, fallback: (f32, f32)) -> (f32, f32) {
     let length = (dx * dx + dy * dy).sqrt();
     if length > 1e-3 {
@@ -1187,6 +1215,8 @@ struct GraphEdgeView {
     class: String,
     arrow_class: String,
     shape: EdgeLineShape,
+    auto_routed: bool,
+    ghost_midpoint: Option<(f32, f32)>,
     bend_points: Vec<(f32, f32)>,
     route_segments: Vec<EdgeRouteSegment>,
     related: bool,
@@ -3629,6 +3659,29 @@ fn GraphCanvasView(
         } else {
             ""
         };
+        let ghost_midpoint = if bend_points.is_empty() && !auto_routed {
+            Some(match shape {
+                EdgeLineShape::Straight => (
+                    (start.0 + tip.0) / 2.0,
+                    (start.1 + tip.1) / 2.0,
+                ),
+                EdgeLineShape::Curved => {
+                    let source_center = (
+                        source_x + source_size.0 / 2.0,
+                        source_y + source_size.1 / 2.0,
+                    );
+                    let target_center = (
+                        target_x + target_size.0 / 2.0,
+                        target_y + target_size.1 / 2.0,
+                    );
+                    let source_normal = border_normal(source_center, source_size, start);
+                    let target_normal = border_normal(target_center, target_size, tip);
+                    curved_edge_midpoint(start, tip, source_normal, target_normal)
+                }
+            })
+        } else {
+            None
+        };
         edges.push(GraphEdgeView {
             key: edge.key.clone(),
             path,
@@ -3640,6 +3693,8 @@ fn GraphCanvasView(
                 "graph-arrow {base_class} {relation_class}{critical_class}{project_class}{risk_class}{selected_class}"
             ),
             shape,
+            auto_routed,
+            ghost_midpoint,
             bend_points,
             route_segments,
             related: edge_is_related,
@@ -5041,18 +5096,23 @@ fn GraphCanvasView(
                                             }
                                     });
                                 if second_tap {
-                                    let mut points = drag.edge_bends.clone();
-                                    let insert_at = nearest_route_insert_index(
-                                        &drag.edge_segments,
-                                        clicked,
-                                    )
-                                    .unwrap_or(points.len())
-                                    .min(points.len());
-                                    points.insert(insert_at, clicked);
                                     let mut routes = edge_routes();
                                     let auto_routed = routes
                                         .get(&edge_key)
                                         .is_some_and(|route| route.auto_routed);
+                                    let points = if auto_routed {
+                                        vec![clicked]
+                                    } else {
+                                        let mut points = drag.edge_bends.clone();
+                                        let insert_at = nearest_route_insert_index(
+                                            &drag.edge_segments,
+                                            clicked,
+                                        )
+                                        .unwrap_or(points.len())
+                                        .min(points.len());
+                                        points.insert(insert_at, clicked);
+                                        points
+                                    };
                                     routes.insert(
                                         edge_key.clone(),
                                         EdgeRoute {
@@ -5060,7 +5120,7 @@ fn GraphCanvasView(
                                                 drag.edge_shape.as_str().to_string()
                                             ),
                                             points,
-                                            auto_routed,
+                                            auto_routed: false,
                                         },
                                     );
                                     edge_routes.set(routes);
@@ -5455,12 +5515,87 @@ fn GraphCanvasView(
                         }
                     }
 
-                    if let Some(bend_edge) = selected_bend_edge.clone() {
+                    if let Some(bend_edge) = selected_bend_edge.clone().filter(|edge| !edge.auto_routed) {
                         svg {
                             class: "graph-edges graph-edge-bends",
                             width: "{canvas_w}",
                             height: "{canvas_h}",
                             view_box: "0 0 {canvas_w} {canvas_h}",
+                            if let Some(ghost_point) = bend_edge.ghost_midpoint.filter(|_| bend_edge.bend_points.is_empty()) {
+                                {
+                                    let ghost_key = bend_edge.key.clone();
+                                    let ghost_drag_key = bend_edge.key.clone();
+                                    let ghost_shape = bend_edge.shape.as_str().to_string();
+                                    let ghost_menu_key = bend_edge.key.clone();
+                                    let ghost_prerequisite_id = bend_edge.prerequisite_id;
+                                    let ghost_dependent_id = bend_edge.dependent_id;
+                                    rsx! {
+                                        g {
+                                            key: "bend-ghost-{ghost_key}",
+                                            class: "graph-edge-bend ghost",
+                                            onpointerdown: move |event| {
+                                                event.stop_propagation();
+                                                if event.trigger_button() != Some(MouseButton::Primary) {
+                                                    return;
+                                                }
+                                                event.prevent_default();
+                                                blur_canvas_input();
+                                                selected.set(None);
+                                                multi_selected.set(BTreeSet::new());
+                                                focused.set(None);
+                                                selected_edge.set(Some(ghost_drag_key.clone()));
+                                                edge_menu.set(None);
+                                                canvas_menu.set(None);
+                                                task_menu.set(None);
+                                                let mut routes = edge_routes();
+                                                let route = routes.entry(ghost_drag_key.clone()).or_default();
+                                                route.mode = Some(ghost_shape.clone());
+                                                route.points = vec![ghost_point];
+                                                route.auto_routed = false;
+                                                edge_routes.set(routes);
+                                                let point = event.client_coordinates();
+                                                bend_drag.set(Some(BendDrag {
+                                                    edge_key: ghost_drag_key.clone(),
+                                                    index: 0,
+                                                    pointer: (point.x, point.y),
+                                                    point: ghost_point,
+                                                }));
+                                            },
+                                            oncontextmenu: move |event| {
+                                                event.stop_propagation();
+                                                event.prevent_default();
+                                                blur_canvas_input();
+                                                canvas_menu.set(None);
+                                                task_menu.set(None);
+                                                selected.set(None);
+                                                multi_selected.set(BTreeSet::new());
+                                                focused.set(None);
+                                                selected_edge.set(Some(ghost_menu_key.clone()));
+                                                let point = event.client_coordinates();
+                                                edge_menu.set(Some(EdgeMenuState {
+                                                    edge_key: ghost_menu_key.clone(),
+                                                    prerequisite_id: ghost_prerequisite_id,
+                                                    dependent_id: ghost_dependent_id,
+                                                    x: point.x,
+                                                    y: point.y,
+                                                }));
+                                            },
+                                            circle {
+                                                class: "graph-edge-bend-hit",
+                                                cx: "{ghost_point.0}",
+                                                cy: "{ghost_point.1}",
+                                                r: "13",
+                                            }
+                                            circle {
+                                                class: "graph-edge-bend-dot",
+                                                cx: "{ghost_point.0}",
+                                                cy: "{ghost_point.1}",
+                                                r: "6",
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             for (bend_index, bend_point) in bend_edge.bend_points.iter().copied().enumerate() {
                                 {
                                     let handle_key = bend_edge.key.clone();
@@ -5519,6 +5654,7 @@ fn GraphCanvasView(
                                                     if bend_index < route.points.len() {
                                                         route.points.remove(bend_index);
                                                     }
+                                                    route.auto_routed = false;
                                                 }
                                                 edge_routes.set(routes);
                                                 store_graph_edge_routes(project_id, &edge_routes());

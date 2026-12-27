@@ -4691,6 +4691,14 @@ button:focus-visible {
     pointer-events: all;
 }
 
+.graph-edge-bend.ghost .graph-edge-bend-dot {
+    fill: var(--card);
+    stroke: var(--coral);
+    stroke-width: 2;
+    stroke-dasharray: 3 2;
+    opacity: .85;
+}
+
 .graph-edges-preview {
     z-index: 7;
 }
@@ -9214,6 +9222,11 @@ button:focus-visible {
 :root[data-theme]:not([data-theme="paper"]) .graph-edge-bend-dot,
 :root[data-theme]:not([data-theme="paper"]) .graph-link-cursor {
     stroke: var(--t-surface);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .graph-edge-bend.ghost .graph-edge-bend-dot {
+    fill: var(--t-surface);
+    stroke: var(--t-accent);
 }
 
 :root[data-theme]:not([data-theme="paper"]) .node-title {

@@ -1359,9 +1359,6 @@ fn EditTodoModal(
                     class: "modal-form",
                     onsubmit: move |event| {
                         event.prevent_default();
-                        if edit_tab() == 2 {
-                            return;
-                        }
                         let due = due_date();
                         let due_opt = if due.trim().is_empty() { None } else { Some(due.as_str()) };
                         let risk = risk_date();
@@ -1773,7 +1770,6 @@ fn EditTodoModal(
                                 flow_editor_node.set(node);
                                 flow_editor_open.set(true);
                             },
-                            on_run_step_ai: move |node_id| on_run_step_ai.call((todo_id, node_id)),
                         }
                     }
 
