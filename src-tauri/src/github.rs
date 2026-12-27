@@ -448,38 +448,6 @@ struct CreateRefPayload<'a> {
     sha: &'a str,
 }
 
-#[derive(Serialize)]
-struct CreateBlobPayload<'a> {
-    content: &'a str,
-    encoding: &'a str,
-}
-
-#[derive(Serialize)]
-struct TreeEntry<'a> {
-    path: &'a str,
-    mode: &'a str,
-    #[serde(rename = "type")]
-    kind: &'a str,
-    sha: &'a str,
-}
-
-#[derive(Serialize)]
-struct CreateTreePayload<'a> {
-    tree: Vec<TreeEntry<'a>>,
-}
-
-#[derive(Serialize)]
-struct CreateCommitPayload<'a> {
-    message: &'a str,
-    tree: &'a str,
-    parents: [&'a str; 0],
-}
-
-#[derive(Deserialize)]
-struct GitObjectSha {
-    #[serde(default)]
-    sha: String,
-}
 
 async fn github_request<B: Serialize>(
     client: &reqwest::Client,
@@ -544,7 +512,7 @@ async fn branch_sha(
         None,
     )
     .await?;
-    if status == StatusCode::NOT_FOUND {
+    if is_missing_ref(status, &body) {
         return Ok(None);
     }
     if !status.is_success() {
@@ -664,78 +632,11 @@ fn is_empty_repository_error(body: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn create_git_object<B: Serialize>(
-    client: &reqwest::Client,
-    target: &SyncTarget,
-    endpoint: &str,
-    body: &B,
-) -> Result<String, String> {
-    let (status, body) = github_request(
-        client,
-        reqwest::Method::POST,
-        format!("{API_BASE}/repos/{}/{endpoint}", target.repository),
-        &target.token,
-        Some(body),
-    )
-    .await?;
-    if !status.is_success() {
-        return Err(describe_github_error(status, &body));
-    }
-    let parsed: GitObjectSha = serde_json::from_str(&body)
-        .map_err(|error| t_args("github.response.parse_failed", &[error.to_string()]))?;
-    if parsed.sha.is_empty() {
-        return Err(t("github.upload.missing_info").to_string());
-    }
-    Ok(parsed.sha)
-}
-
-/// Seeds the first commit of an empty repository through the Git Data API.
-/// The Contents API cannot create files before a commit exists (HTTP 409
-/// "Git Repository is empty"), so blob, tree, commit and ref are created
-/// explicitly with the backup as the initial file.
-async fn seed_empty_repository(
-    client: &reqwest::Client,
-    target: &SyncTarget,
-    branch: &str,
-    encoded: &str,
-) -> Result<SyncOutcome, String> {
-    let blob_sha = create_git_object(
-        client,
-        target,
-        "git/blobs",
-        &CreateBlobPayload {
-            content: encoded,
-            encoding: "base64",
-        },
-    )
-    .await?;
-    let tree_sha = create_git_object(
-        client,
-        target,
-        "git/trees",
-        &CreateTreePayload {
-            tree: vec![TreeEntry {
-                path: &target.path,
-                mode: "100644",
-                kind: "blob",
-                sha: &blob_sha,
-            }],
-        },
-    )
-    .await?;
-    let commit_sha = create_git_object(
-        client,
-        target,
-        "git/commits",
-        &CreateCommitPayload {
-            message: COMMIT_MESSAGE,
-            tree: &tree_sha,
-            parents: [],
-        },
-    )
-    .await?;
-    create_branch(client, target, branch, &commit_sha).await?;
-    Ok(target.outcome())
+/// GitHub answers 409 "Git Repository is empty" (instead of 404) when asking
+/// for a branch ref in a repository without any commits yet.
+fn is_missing_ref(status: StatusCode, body: &str) -> bool {
+    status == StatusCode::NOT_FOUND
+        || (status == StatusCode::CONFLICT && is_empty_repository_error(body))
 }
 
 /// Creates the configured private repository and branch when missing, so a
@@ -759,8 +660,8 @@ pub async fn ensure_remote_ready(
     };
     let mut base_sha = branch_sha(client, target, &info.default_branch).await?;
     if base_sha.is_none() {
-        // GitHub cannot create a branch in a repository with no commits. Seed
-        // the default branch with the first backup, then branch from it.
+        // The Contents API initializes an empty repository with its first
+        // commit on the default branch; git/ref endpoints cannot do this.
         upload_to_branch(client, target, &info.default_branch, database, None).await?;
         base_sha = branch_sha(client, target, &info.default_branch).await?;
         if base_sha.is_none() {
@@ -890,9 +791,6 @@ async fn upload_to_branch(
         .text()
         .await
         .map_err(|error| t_args("github.response.read_failed", &[error.to_string()]))?;
-    if status == StatusCode::CONFLICT && is_empty_repository_error(&body) {
-        return seed_empty_repository(client, target, branch, &encoded).await;
-    }
     if !status.is_success() {
         return Err(describe_github_error(status, &body));
     }
@@ -1216,56 +1114,21 @@ mod tests {
     }
 
     #[test]
-    fn empty_repository_conflict_triggers_git_data_bootstrap() {
-        assert!(is_empty_repository_error(
-            r#"{"message":"Git Repository is empty"}"#
+    fn empty_repository_refs_are_treated_as_missing() {
+        assert!(is_missing_ref(StatusCode::NOT_FOUND, ""));
+        assert!(is_missing_ref(
+            StatusCode::CONFLICT,
+            r#"{"message":"Git Repository is empty."}"#
         ));
-        assert!(is_empty_repository_error(
+        assert!(is_missing_ref(
+            StatusCode::CONFLICT,
             r#"{"message":"git repository is empty"}"#
         ));
-        assert!(!is_empty_repository_error(
+        assert!(!is_missing_ref(
+            StatusCode::CONFLICT,
             r#"{"message":"sha does not match"}"#
         ));
         assert!(!is_empty_repository_error("not json"));
-    }
-
-    #[test]
-    fn empty_repository_seed_payloads_create_the_initial_commit() {
-        let encoded = encode_backup(b"SQLite format 3\0demo");
-        let blob = serde_json::to_value(CreateBlobPayload {
-            content: &encoded,
-            encoding: "base64",
-        })
-        .unwrap();
-        assert_eq!(blob["content"], encoded);
-        assert_eq!(blob["encoding"], "base64");
-
-        let tree = serde_json::to_value(CreateTreePayload {
-            tree: vec![TreeEntry {
-                path: "backups/super-todo.db.b64",
-                mode: "100644",
-                kind: "blob",
-                sha: "blobsha",
-            }],
-        })
-        .unwrap();
-        assert_eq!(tree["tree"][0]["path"], "backups/super-todo.db.b64");
-        assert_eq!(tree["tree"][0]["mode"], "100644");
-        assert_eq!(tree["tree"][0]["type"], "blob");
-        assert_eq!(tree["tree"][0]["sha"], "blobsha");
-
-        let commit = serde_json::to_value(CreateCommitPayload {
-            message: COMMIT_MESSAGE,
-            tree: "treesha",
-            parents: [],
-        })
-        .unwrap();
-        assert_eq!(commit["message"], COMMIT_MESSAGE);
-        assert_eq!(commit["tree"], "treesha");
-        assert_eq!(commit["parents"], serde_json::json!([]));
-
-        let parsed: GitObjectSha = serde_json::from_str(r#"{"sha":"abc123"}"#).unwrap();
-        assert_eq!(parsed.sha, "abc123");
     }
 
     #[test]
