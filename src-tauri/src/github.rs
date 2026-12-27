@@ -39,6 +39,11 @@ struct StoredConfig {
     last_sync_url: Option<String>,
     #[serde(default)]
     last_sync_error: Option<String>,
+    /// Identifies the GitHub target whose backup the local database currently
+    /// represents. When the configured target changes, its existing backup
+    /// must be adopted instead of overwritten by data from another repository.
+    #[serde(default)]
+    bound_target: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,14 +195,22 @@ impl GithubSyncStore {
         })
     }
 
+    /// True when the local database has already been synced with this exact
+    /// target, so normal revision-based reconciliation is safe.
+    pub fn is_target_bound(&self, target: &SyncTarget) -> bool {
+        self.config.bound_target.as_deref() == Some(target.key().as_str())
+    }
+
     pub fn record_sync_success(
         &mut self,
+        target: &SyncTarget,
         outcome: &SyncOutcome,
         synced_at: i64,
     ) -> Result<(), String> {
         self.config.last_sync_at = Some(synced_at);
         self.config.last_sync_url = Some(outcome.url.clone());
         self.config.last_sync_error = None;
+        self.config.bound_target = Some(target.key());
         self.persist()
     }
 
@@ -385,6 +398,13 @@ pub fn client() -> Result<reqwest::Client, String> {
 }
 
 impl SyncTarget {
+    /// Canonical identity of the backup file this target points at. Different
+    /// repositories, branches or paths are distinct datasets and never share
+    /// a reconciliation baseline.
+    fn key(&self) -> String {
+        format!("{}|{}|{}", self.repository, self.branch, self.path)
+    }
+
     fn contents_url(&self) -> String {
         format!(
             "{API_BASE}/repos/{}/contents/{}",
@@ -1016,14 +1036,17 @@ mod tests {
             .save_settings(settings(true, "ghp_token", "acme/repo"))
             .unwrap();
 
+        let target = store.sync_target().unwrap();
         let outcome = SyncOutcome {
             repository: "acme/repo".into(),
             url: "https://github.com/acme/repo/blob/main/super-todo.db.b64".into(),
             file_name: BACKUP_FILE_NAME.into(),
         };
+        assert!(!store.is_target_bound(&target));
         store
-            .record_sync_success(&outcome, 1_800_000_000_000)
+            .record_sync_success(&target, &outcome, 1_800_000_000_000)
             .unwrap();
+        assert!(store.is_target_bound(&target));
         let view = store.view();
         assert_eq!(view.last_sync_at, Some(1_800_000_000_000));
         assert_eq!(
@@ -1038,11 +1061,23 @@ mod tests {
         assert_eq!(view.last_sync_error.as_deref(), Some("网络不可用"));
         assert!(view.token_configured);
         assert_eq!(view.last_sync_at, Some(1_800_000_000_000));
+        assert!(reloaded.is_target_bound(&target));
 
-        // A following success clears the stored error.
+        // Changing the repository keeps the old binding so the next sync
+        // adopts the new repository's backup instead of overwriting it.
         store
-            .record_sync_success(&outcome, 1_800_000_100_000)
+            .save_settings(settings(true, "", "acme/other-repo"))
             .unwrap();
+        assert!(!store.is_target_bound(&store.sync_target().unwrap()));
+        assert!(store.is_target_bound(&target));
+
+        // A following success clears the stored error and rebinds.
+        let other = store.sync_target().unwrap();
+        store
+            .record_sync_success(&other, &outcome, 1_800_000_100_000)
+            .unwrap();
+        assert!(store.is_target_bound(&other));
+        assert!(!store.is_target_bound(&target));
         let view = GithubSyncStore::load(path.clone()).unwrap().view();
         assert_eq!(view.last_sync_error, None);
         assert_eq!(view.last_sync_at, Some(1_800_000_100_000));

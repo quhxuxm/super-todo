@@ -603,8 +603,27 @@ fn github_sync_save_settings(
 async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult, String> {
     let _gate = state.sync_gate.lock().await;
     let target = with_sync(&state, |sync| sync.sync_target())?;
+    let bound = with_sync(&state, |sync| Ok(sync.is_target_bound(&target)))?;
     let transfer = async {
         let client = github::client()?;
+        if !bound {
+            // First sync with this target, or the user switched repositories.
+            // An existing backup belongs to a separate dataset: adopt it so
+            // data from another repository can never overwrite this file.
+            if let Some(sha) = github::remote_sha(&client, &target).await? {
+                let (outcome, remote_bytes) =
+                    github::download_snapshot(&client, &target, &sha).await?;
+                let restored = with_db(&state, |db| {
+                    db.restore_backup(&state.data_dir, &remote_bytes)
+                })?;
+                return Ok((
+                    outcome,
+                    remote_bytes.len() as u64,
+                    Some(restored),
+                    SyncDirection::Pulled,
+                ));
+            }
+        }
         let bytes = snapshot_for_sync(&state)?;
         github::ensure_remote_ready(&client, &target, &bytes).await?;
         let mut remote = github::remote_sha(&client, &target).await?;
@@ -648,7 +667,9 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
     match transfer {
         Ok((outcome, size_bytes, restored_snapshot, direction)) => {
             let synced_at = now_ms();
-            let _ = with_sync(&state, |sync| sync.record_sync_success(&outcome, synced_at));
+            let _ = with_sync(&state, |sync| {
+                sync.record_sync_success(&target, &outcome, synced_at)
+            });
             // A pull may have replaced the whole database; rebuild reminders.
             if restored_snapshot.is_some() {
                 reschedule(&state);

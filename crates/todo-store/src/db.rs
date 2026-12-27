@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
@@ -741,14 +741,13 @@ impl Database {
         tx.commit().map_err(db_error)
     }
 
-    /// Compare under the write mutex, using any local edits committed while
-    /// the backup was downloading. SQLite's backup API replaces the local
-    /// database atomically only after the remote copy passes validation.
-    pub fn reconcile_backup(
-        &mut self,
+    /// Validates a remote backup in an isolated staging directory and returns
+    /// the staged copy together with its snapshot, so the caller can decide
+    /// whether to replace the live database.
+    fn stage_backup(
         directory: &Path,
         bytes: &[u8],
-    ) -> Result<SyncDecision, String> {
+    ) -> Result<(tempfile::TempDir, PathBuf, Self, AppSnapshot), String> {
         if !bytes.starts_with(b"SQLite format 3\0") {
             return Err(t("db.backup.not_sqlite").to_string());
         }
@@ -794,12 +793,24 @@ impl Database {
         {
             return Err(t("db.backup.invalid_dependencies").to_string());
         }
+        let snapshot = source.snapshot()?;
+        Ok((staging, path, source, snapshot))
+    }
+
+    /// Compare under the write mutex, using any local edits committed while
+    /// the backup was downloading. SQLite's backup API replaces the local
+    /// database atomically only after the remote copy passes validation.
+    pub fn reconcile_backup(
+        &mut self,
+        directory: &Path,
+        bytes: &[u8],
+    ) -> Result<SyncDecision, String> {
+        let (staging, path, source, snapshot) = Self::stage_backup(directory, bytes)?;
         let local_revision = self.revision()?;
         let remote_revision = source.revision()?;
         if local_revision > remote_revision {
             return Ok(SyncDecision::Upload);
         }
-        let snapshot = source.snapshot()?;
         if local_revision == remote_revision && self.snapshot()? == snapshot {
             return Ok(SyncDecision::Unchanged);
         }
@@ -811,7 +822,29 @@ impl Database {
                 None::<fn(rusqlite::backup::Progress)>,
             )
             .map_err(db_error)?;
+        drop(staging);
         Ok(SyncDecision::Pull(snapshot))
+    }
+
+    /// Replaces the local database with a validated remote backup without
+    /// comparing revisions. Used when switching to a different GitHub target:
+    /// its existing backup belongs to a separate dataset, so the local
+    /// database must adopt it instead of trying to overwrite it.
+    pub fn restore_backup(
+        &mut self,
+        directory: &Path,
+        bytes: &[u8],
+    ) -> Result<AppSnapshot, String> {
+        let (staging, path, _source, snapshot) = Self::stage_backup(directory, bytes)?;
+        self.conn
+            .restore(
+                rusqlite::MAIN_DB,
+                &path,
+                None::<fn(rusqlite::backup::Progress)>,
+            )
+            .map_err(db_error)?;
+        drop(staging);
+        Ok(snapshot)
     }
 
     // ----------------------------------------------------------------- todos
@@ -1840,6 +1873,39 @@ mod tests {
             local.reconcile_backup(dir.path(), &bytes).unwrap(),
             SyncDecision::Upload
         ));
+    }
+
+    #[test]
+    fn restore_backup_adopts_a_different_repository_even_when_local_is_newer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut local = Database::open_in_memory().unwrap();
+        create_task(&mut local, "仓库 A 的任务");
+        let exported = dir.path().join("repo-b.db");
+        let mut repo_b = Database::open_in_memory().unwrap();
+        let b_task = create_task(&mut repo_b, "仓库 B 的任务");
+        repo_b.export_snapshot(&exported).unwrap();
+        let bytes = std::fs::read(&exported).unwrap();
+
+        // Local data from repository A was edited more recently, but switching
+        // to repository B must adopt B's backup instead of winning by revision.
+        local
+            .conn
+            .execute(
+                "UPDATE sync_revision SET modified_at = modified_at + 10000 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        assert!(local.revision().unwrap() > repo_b.revision().unwrap());
+        assert!(matches!(
+            local.reconcile_backup(dir.path(), &bytes).unwrap(),
+            SyncDecision::Upload
+        ));
+        let expected = repo_b.snapshot().unwrap();
+        assert_eq!(local.restore_backup(dir.path(), &bytes).unwrap(), expected);
+        assert_eq!(local.snapshot().unwrap().todos, expected.todos);
+        assert_eq!(local.revision().unwrap(), repo_b.revision().unwrap());
+        assert!(local.snapshot().unwrap().todos.iter().any(|t| t.id == b_task));
+        assert!(local.restore_backup(dir.path(), b"broken backup").is_err());
     }
 
     #[test]
