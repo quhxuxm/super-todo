@@ -6307,6 +6307,7 @@ fn GraphCanvasView(
                 {
                     let menu_todo = by_id.get(&menu.todo_id).copied();
                     let completed = menu_todo.is_some_and(|todo| todo.completed);
+                    let edit_todo = menu_todo.cloned();
                     let overview_todo = menu_todo.cloned();
                     let prerequisites = direct_dependencies(menu.todo_id, &dependencies);
                     let blocked_names: Vec<String> = prerequisites
@@ -6348,10 +6349,25 @@ fn GraphCanvasView(
                                 role: "menu",
                                 aria_label: tr("任务操作", "Task actions"),
                                 style: format!(
-                                    "left: min({:.1}px, calc(100vw - 196px)); top: min({:.1}px, calc(100vh - 144px));",
+                                    "left: min({:.1}px, calc(100vw - 196px)); top: min({:.1}px, calc(100vh - 180px));",
                                     menu.client_x, menu.client_y
                                 ),
                                 onpointerdown: move |event| event.stop_propagation(),
+                                if let Some(todo) = edit_todo {
+                                    button {
+                                        id: "graph-task-menu-edit",
+                                        class: "graph-edge-menu-item graph-context-menu-item",
+                                        r#type: "button",
+                                        role: "menuitem",
+                                        title: {tr("编辑任务", "Edit task")},
+                                        onclick: move |_| {
+                                            task_menu.set(None);
+                                            on_edit.call(todo.clone());
+                                        },
+                                        Icon { name: "edit", size: 14 }
+                                        span { {tr("编辑任务", "Edit task")} }
+                                    }
+                                }
                                 if let Some(todo) = overview_todo {
                                     button {
                                         id: "graph-task-menu-overview",
