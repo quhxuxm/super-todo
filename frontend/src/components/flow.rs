@@ -11,12 +11,20 @@ use dioxus::html::Modifiers;
 use dioxus::web::WebEventExt;
 use wasm_bindgen::JsCast;
 use super_todo_core::{
-    FlowBranch, FlowEdge, FlowNode, FlowNodeType, ProgressMode, StepAiAction,
-    TaskFlow, TaskFlowInput, TaskFlowRecord, FLOW_COORD_MAX, FLOW_COORD_MIN,
-    FLOW_DESCRIPTION_MAX_CHARS, FLOW_MAX_BRANCHES, STEP_AI_PROMPT_MAX_CHARS,
+    next_flow_trigger_slot, AiRunStatus, FlowBranch, FlowEdge, FlowNode, FlowNodeType, FlowRepeat,
+    FlowRunStatus, FlowStepState, FlowStepStatus, ProgressMode, StepAiAction, StepAiTrigger,
+    TaskAiRun, TaskFlow,
+    TaskFlowInput, TaskFlowRecord, TaskFlowRun, FLOW_COORD_MAX, FLOW_COORD_MIN,
+    FLOW_DESCRIPTION_MAX_CHARS, FLOW_MAX_BRANCHES, FLOW_TRIGGER_INTERVAL_MAX_MINUTES,
+    FLOW_TRIGGER_INTERVAL_MIN_MINUTES, STEP_AI_PROMPT_MAX_CHARS,
 };
 
+use crate::components::ai_action_modal::{
+    excerpt, status_class, status_label, trigger_label,
+};
+use crate::components::date_field::DateField;
 use crate::components::icons::Icon;
+use crate::date;
 use crate::i18n::{t, t_args, tr};
 
 fn live_text(raw: &str, max: usize) -> String {
@@ -69,6 +77,7 @@ fn make_input(todo_id: i64, record: &TaskFlowRecord) -> TaskFlowInput {
         mode: record.mode,
         manual_progress: record.manual_progress,
         flow: record.flow.clone(),
+        trigger: record.trigger.clone(),
     }
 }
 
@@ -92,6 +101,17 @@ fn node_type_label(kind: FlowNodeType) -> &'static str {
     }
 }
 
+fn flow_step_status_label(status: FlowStepStatus) -> String {
+    let key = match status {
+        FlowStepStatus::Pending => "flow.step.status.pending",
+        FlowStepStatus::Active => "flow.step.status.active",
+        FlowStepStatus::Done => "flow.step.status.done",
+        FlowStepStatus::Failed => "flow.step.status.failed",
+        FlowStepStatus::Skipped => "flow.step.status.skipped",
+    };
+    t(key).to_string()
+}
+
 fn min_size(kind: FlowNodeType) -> (f32, f32) {
     match kind {
         FlowNodeType::Decision => (140.0, 110.0),
@@ -101,27 +121,28 @@ fn min_size(kind: FlowNodeType) -> (f32, f32) {
 }
 
 // ==========================================================================
-// Steps / flow tab: progress settings and flow editor entry
+// Task progress card (shown in the task info tab) and grouped flow section
 // ==========================================================================
 
+/// Task progress lives in the task info tab. It can switch between step-based
+/// progress (from the latest flow run) and a manually entered percentage.
 #[component]
-pub fn FlowTab(
+pub fn FlowProgressCard(
     todo_id: i64,
     record: Signal<TaskFlowRecord>,
+    flow_runs: Vec<TaskFlowRun>,
     on_save: EventHandler<TaskFlowInput>,
-    on_open_editor: EventHandler<Option<String>>,
+    on_open_ai: EventHandler<()>,
 ) -> Element {
     let current = record();
     let mode = current.mode;
-    let progress = current.progress();
-    let steps: Vec<_> = current.flow.step_nodes().collect();
-    let done_count = steps.iter().filter(|n| n.done).count();
+    let progress = current.progress_with_runs(&flow_runs);
+    let (done_count, step_total) = current.step_counts_with_runs(&flow_runs);
 
     let save = {
         let on_save = on_save;
         move |next: TaskFlowRecord| commit_record(todo_id, record, on_save, next)
     };
-
     let set_mode = {
         let save = save;
         move |next_mode: ProgressMode| {
@@ -130,7 +151,6 @@ pub fn FlowTab(
             save(next);
         }
     };
-
     let set_manual = {
         let save = save;
         move |value: i64| {
@@ -141,77 +161,349 @@ pub fn FlowTab(
     };
 
     rsx! {
-        div { class: "flow-panel",
-            div { class: "flow-progress-card",
-                div { class: "flow-section-head",
-                    div { class: "flow-section-title",
-                        span { class: "flow-num", "1" }
-                        {t("flow.progress")}
-                    }
-                    div { class: "flow-seg", role: "group", aria_label: t("flow.progress"),
-                        button {
-                            r#type: "button",
-                            class: if mode == ProgressMode::Steps { "on" } else { "" },
-                            onclick: move |_| set_mode(ProgressMode::Steps),
-                            {t("flow.mode.steps")}
-                        }
-                        button {
-                            r#type: "button",
-                            class: if mode == ProgressMode::Manual { "on" } else { "" },
-                            onclick: move |_| set_mode(ProgressMode::Manual),
-                            {t("flow.mode.manual")}
-                        }
-                    }
+        div { class: "flow-progress-card task-info-progress",
+            div { class: "flow-section-head",
+                div { class: "flow-section-title",
+                    {t("flow.progress")}
                 }
-                div { class: "flow-progress-hero",
-                    div { class: if progress == 100 { "flow-progress-big full" } else { "flow-progress-big" }, "{progress}%" }
-                    div { class: "flow-track",
-                        div { class: if progress == 100 { "flow-fill full" } else { "flow-fill" }, style: "width: {progress}%;" }
+                div { class: "flow-seg", role: "group", aria_label: t("flow.progress"),
+                    button {
+                        r#type: "button",
+                        class: if mode == ProgressMode::Steps { "on" } else { "" },
+                        onclick: move |_| set_mode(ProgressMode::Steps),
+                        {t("flow.mode.steps")}
                     }
-                }
-                div { class: "flow-hint",
-                    if mode == ProgressMode::Steps {
-                        {t_args("flow.steps_hint", &[done_count.to_string(), steps.len().to_string()])}
-                    } else {
-                        {t("flow.manual_hint")}
-                    }
-                }
-                if mode == ProgressMode::Manual {
-                    div { class: "flow-manual-row",
-                        input {
-                            r#type: "range", min: "0", max: "100",
-                            value: "{progress}",
-                            oninput: move |event| {
-                                if let Ok(v) = event.value().parse::<i64>() { set_manual(v); }
-                            }
-                        }
-                        input {
-                            class: "flow-num-input", r#type: "number", min: "0", max: "100",
-                            value: "{progress}",
-                            onchange: move |event| {
-                                if let Ok(v) = event.value().parse::<i64>() { set_manual(v); }
-                            }
-                        }
-                        span { class: "flow-hint", "%" }
+                    button {
+                        r#type: "button",
+                        class: if mode == ProgressMode::Manual { "on" } else { "" },
+                        onclick: move |_| set_mode(ProgressMode::Manual),
+                        {t("flow.mode.manual")}
                     }
                 }
             }
-
-            div { class: "flow-steps-card flow-editor-entry",
-                div { class: "flow-section-head",
-                    div { class: "flow-section-title",
-                        span { class: "flow-num", "2" }
-                        {tr("流程", "Flow")}
-                        span { class: "flow-sub", {t_args("flow.step_count", &[done_count.to_string(), steps.len().to_string()])} }
+            div { class: "flow-progress-hero",
+                div { class: if progress == 100 { "flow-progress-big full" } else { "flow-progress-big" }, "{progress}%" }
+                div { class: "flow-track",
+                    div { class: if progress == 100 { "flow-fill full" } else { "flow-fill" }, style: "width: {progress}%;" }
+                }
+            }
+            div { class: "flow-hint",
+                if mode == ProgressMode::Steps {
+                    {t_args("flow.steps_hint", &[done_count.to_string(), step_total.to_string()])}
+                } else {
+                    {t("flow.manual_hint")}
+                }
+                " "
+                button {
+                    r#type: "button",
+                    class: "flow-link",
+                    onclick: move |_| on_open_ai.call(()),
+                    {t("flow.open_in_ai")}
+                }
+            }
+            if mode == ProgressMode::Manual {
+                div { class: "flow-manual-row",
+                    input {
+                        r#type: "range", min: "0", max: "100",
+                        value: "{progress}",
+                        oninput: move |event| {
+                            if let Ok(v) = event.value().parse::<i64>() { set_manual(v); }
+                        }
                     }
-                    button {
-                        r#type: "button", class: "flow-tool",
-                        onclick: move |_| on_open_editor.call(None),
-                        {t("flow.edit_flow")}
+                    input {
+                        class: "flow-num-input", r#type: "number", min: "0", max: "100",
+                        value: "{progress}",
+                        onchange: move |event| {
+                            if let Ok(v) = event.value().parse::<i64>() { set_manual(v); }
+                        }
+                    }
+                    span { class: "flow-hint", "%" }
+                }
+            }
+        }
+    }
+}
+
+/// Task flow group in the AI actions tab. Configures the trigger schedule and
+/// opens the flow diagram; execution state is shown directly inside the diagram.
+#[component]
+pub fn FlowGroup(
+    todo_id: i64,
+    record: Signal<TaskFlowRecord>,
+    flow_runs: Vec<TaskFlowRun>,
+    on_save: EventHandler<TaskFlowInput>,
+    on_open_editor: EventHandler<Option<String>>,
+    on_run_flow: EventHandler<()>,
+    on_cancel_flow: EventHandler<i64>,
+) -> Element {
+    let current = record();
+    let trigger = current.trigger.clone();
+    let start_at = trigger.start_at.clone().unwrap_or_default();
+    let interval = trigger
+        .repeat
+        .as_ref()
+        .map(|repeat| repeat.interval_minutes)
+        .unwrap_or(60);
+    let repeat_end = trigger
+        .repeat
+        .as_ref()
+        .and_then(|repeat| repeat.end_at.clone())
+        .unwrap_or_default();
+    let repeat_enabled = trigger.repeat.is_some();
+    let next_slot = next_flow_trigger_slot(&trigger, &date::local_now_minute());
+    let next_slot_label = next_slot
+        .as_ref()
+        .map(|slot| slot.replace('T', " "));
+    let flow_ai_count = current.flow.ai_step_count();
+
+    let active_run = flow_runs
+        .iter()
+        .rev()
+        .find(|run| run.todo_id == todo_id && run.is_active())
+        .cloned();
+    let has_steps = current.flow.step_nodes().next().is_some();
+
+    let repeat_summary = trigger.repeat.as_ref().map(|repeat| {
+        let mut text = t_args(
+            "flow.trigger.every_minutes",
+            &[repeat.interval_minutes.to_string()],
+        );
+        if let Some(end) = repeat
+            .end_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            text.push_str(&t_args(
+                "flow.trigger.until",
+                &[end.replace('T', " ")],
+            ));
+        }
+        text
+    });
+    let summary = if trigger.enabled {
+        let mut parts = vec![match next_slot_label.as_ref() {
+            Some(slot) => t_args("flow.trigger.summary_enabled", &[slot.clone()]),
+            None => t("flow.trigger.summary_no_next").to_string(),
+        }];
+        if let Some(repeat_text) = repeat_summary {
+            parts.push(repeat_text);
+        }
+        parts.join(" · ")
+    } else {
+        t("flow.trigger.summary_disabled").to_string()
+    };
+
+    let save = {
+        let on_save = on_save;
+        move |next: TaskFlowRecord| commit_record(todo_id, record, on_save, next)
+    };
+    let toggle_trigger = {
+        let save = save;
+        move |_| {
+            let mut next = record();
+            let turning_on = !next.trigger.enabled;
+            next.trigger.enabled = turning_on;
+            if turning_on
+                && next
+                    .trigger
+                    .start_at
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty())
+            {
+                next.trigger.start_at = Some(format!(
+                    "{}T09:00",
+                    date::add_days(&date::today_iso(), 1)
+                ));
+            }
+            save(next);
+        }
+    };
+    let change_start = {
+        let save = save;
+        move |value: String| {
+            let mut next = record();
+            next.trigger.start_at = if value.trim().is_empty() {
+                None
+            } else {
+                Some(value)
+            };
+            save(next);
+        }
+    };
+    let toggle_repeat = {
+        let save = save;
+        move |checked: bool| {
+            let mut next = record();
+            if checked {
+                let end_at = next.trigger.repeat.as_ref().and_then(|r| r.end_at.clone());
+                next.trigger.repeat = Some(FlowRepeat {
+                    interval_minutes: 60,
+                    end_at,
+                });
+            } else {
+                next.trigger.repeat = None;
+            }
+            save(next);
+        }
+    };
+    let change_interval = {
+        let save = save;
+        move |value: String| {
+            let Ok(parsed) = value.trim().parse::<u32>() else {
+                return;
+            };
+            let minutes = parsed.clamp(
+                FLOW_TRIGGER_INTERVAL_MIN_MINUTES,
+                FLOW_TRIGGER_INTERVAL_MAX_MINUTES,
+            );
+            let mut next = record();
+            if let Some(repeat) = next.trigger.repeat.as_mut() {
+                repeat.interval_minutes = minutes;
+                save(next);
+            }
+        }
+    };
+    let change_end = {
+        let save = save;
+        move |value: String| {
+            let mut next = record();
+            if let Some(repeat) = next.trigger.repeat.as_mut() {
+                repeat.end_at = if value.trim().is_empty() {
+                    None
+                } else {
+                    Some(value)
+                };
+                save(next);
+            }
+        }
+    };
+
+    rsx! {
+        section { class: "edit-ai-group flow-group-card",
+            div { class: "edit-ai-group-head",
+                div { class: "edit-ai-group-heading",
+                    span { class: "edit-ai-group-icon coral", Icon { name: "list", size: 15 } }
+                    div { class: "edit-ai-group-copy",
+                        div { class: "edit-ai-group-title", {t("flow.group.title")} }
+                        div { class: "edit-ai-group-summary", "{summary}" }
                     }
                 }
-                div { class: "flow-hint",
-                    {tr("步骤、分支和循环请在流程编辑页面中定义。", "Define steps, branches, and loops in the flow editor.")}
+                div { class: "edit-ai-group-meta",
+                    span { class: if trigger.enabled { "flow-summary-tag green" } else { "flow-summary-tag muted" },
+                        {t("flow.trigger.title")}
+                    }
+                    span { class: "flow-summary-tag purple",
+                        {format!("{} · {}", t("flow.ai_chip"), flow_ai_count)}
+                    }
+                }
+            }
+            div { class: "edit-ai-group-body flow-group-body",
+                div { class: "flow-block flow-trigger-block",
+                    div { class: "flow-trigger-top",
+                        div { class: "flow-trigger-heading",
+                            span { class: "flow-trigger-title", {t("flow.trigger.title")} }
+                            if trigger.enabled {
+                                if let Some(slot) = next_slot_label.as_ref() {
+                                    span { class: "flow-next-slot", {slot.clone()} }
+                                }
+                            }
+                        }
+                        div { class: "flow-trigger-actions",
+                            button {
+                                r#type: "button",
+                                class: "flow-tool primary",
+                                disabled: active_run.is_some() || !has_steps,
+                                onclick: move |_| on_run_flow.call(()),
+                                {t("flow.run.start")}
+                            }
+                            if let Some(run) = active_run.as_ref() {
+                                button {
+                                    r#type: "button",
+                                    class: "flow-tool",
+                                    onclick: {
+                                        let run_id = run.id;
+                                        move |_| on_cancel_flow.call(run_id)
+                                    },
+                                    {t("flow.run.cancel")}
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "flow-tool",
+                                onclick: move |_| on_open_editor.call(None),
+                                {t("flow.edit_flow")}
+                            }
+                            button {
+                                r#type: "button",
+                                class: if trigger.enabled { "switch on" } else { "switch" },
+                                role: "switch",
+                                aria_checked: if trigger.enabled { "true" } else { "false" },
+                                aria_label: t("flow.trigger.enable"),
+                                onclick: toggle_trigger,
+                            }
+                        }
+                    }
+                    div { class: "flow-trigger-form",
+                        div { class: "flow-trigger-field",
+                            span { class: "flow-trigger-label", {t("flow.trigger.start")} }
+                            DateField {
+                                id: "flow-trigger-start".to_string(),
+                                label: t("flow.trigger.start").to_string(),
+                                value: start_at.clone(),
+                                today: date::today_iso(),
+                                compact: false,
+                                disabled: !trigger.enabled,
+                                on_change: change_start,
+                            }
+                        }
+                        div { class: "flow-trigger-field",
+                            span { class: "flow-trigger-label", {t("flow.trigger.end")} }
+                            DateField {
+                                id: "flow-trigger-end".to_string(),
+                                label: t("flow.trigger.end").to_string(),
+                                value: repeat_end.clone(),
+                                today: date::today_iso(),
+                                compact: false,
+                                disabled: !trigger.enabled || !repeat_enabled,
+                                on_change: change_end,
+                            }
+                        }
+                        div {
+                            class: if repeat_enabled {
+                                "flow-trigger-field flow-trigger-repeat-field"
+                            } else {
+                                "flow-trigger-field flow-trigger-repeat-field off"
+                            },
+                            span { class: "flow-trigger-label", {t("flow.trigger.repeat")} }
+                            div { class: "flow-repeat-control",
+                                button {
+                                    r#type: "button",
+                                    class: if repeat_enabled { "switch on" } else { "switch" },
+                                    role: "switch",
+                                    aria_checked: if repeat_enabled { "true" } else { "false" },
+                                    aria_label: t("flow.trigger.repeat"),
+                                    disabled: !trigger.enabled,
+                                    onclick: move |_| toggle_repeat(!repeat_enabled),
+                                }
+                                if repeat_enabled {
+                                    span { class: "flow-repeat-prefix", {t("flow.trigger.every")} }
+                                    input {
+                                        class: "flow-interval-input",
+                                        r#type: "number",
+                                        min: "{FLOW_TRIGGER_INTERVAL_MIN_MINUTES}",
+                                        max: "{FLOW_TRIGGER_INTERVAL_MAX_MINUTES}",
+                                        value: "{interval}",
+                                        disabled: !trigger.enabled,
+                                        onchange: move |event| change_interval(event.value()),
+                                    }
+                                    span { class: "flow-repeat-unit", {t("flow.trigger.minutes")} }
+                                } else {
+                                    span { class: "flow-repeat-off-text", {t("flow.trigger.repeat_off")} }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1980,10 +2272,15 @@ fn palette_ghost_preview(kind: FlowNodeType) -> Element {
 pub fn FlowEditorModal(
     todo_id: i64,
     record: Signal<TaskFlowRecord>,
+    flow_runs: Vec<TaskFlowRun>,
+    ai_runs: Vec<TaskAiRun>,
     initial_selected: Option<String>,
     on_save: EventHandler<TaskFlowInput>,
     on_close: EventHandler<()>,
     on_run_step_ai: EventHandler<String>,
+    on_complete_step: EventHandler<(i64, String)>,
+    on_fail_step: EventHandler<(i64, String)>,
+    on_choose_branch: EventHandler<(i64, String, String)>,
 ) -> Element {
     let mut draft = record;
     let initial_nodes: HashSet<String> = initial_selected.iter().cloned().collect();
@@ -2006,7 +2303,6 @@ pub fn FlowEditorModal(
     let mut view = use_signal(|| (20.0f64, 20.0f64, 0.85f64));
     let mut sim = use_signal(|| None::<FlowSim>);
     let mut layout_mode = use_signal(|| FlowLayoutMode::Horizontal);
-    let mut ai_result = use_signal(|| None::<String>);
 
     use_future(move || async move {
         loop {
@@ -2034,6 +2330,45 @@ pub fn FlowEditorModal(
     let flow = current.flow.clone();
     let (vx, vy, vz) = view();
     let sel_node = selected_node();
+    let flow_runs_for_todo: Vec<TaskFlowRun> = flow_runs
+        .iter()
+        .filter(|run| run.todo_id == todo_id)
+        .cloned()
+        .collect();
+    let active_run = flow_runs_for_todo
+        .iter()
+        .rev()
+        .find(|run| run.is_active())
+        .cloned();
+    let shown_run = active_run.clone().or_else(|| {
+        flow_runs_for_todo
+            .iter()
+            .rev()
+            .find(|run| run.status != FlowRunStatus::Skipped)
+            .cloned()
+    });
+    let active_current_id = active_run
+        .as_ref()
+        .and_then(|run| run.state.current.clone());
+    let inspector_run_step = sel_node.as_ref().and_then(|id| {
+        shown_run
+            .as_ref()
+            .and_then(|run| run.state.steps.iter().find(|step| step.step_id == *id).cloned())
+    });
+    let inspector_step_ai_run = sel_node.as_ref().and_then(|id| {
+        shown_run.as_ref().and_then(|run| {
+            ai_runs
+                .iter()
+                .rev()
+                .find(|item| {
+                    item.todo_id == todo_id
+                        && item.target_kind == super_todo_core::AiRunTarget::Step
+                        && item.step_id.as_deref() == Some(id.as_str())
+                        && item.flow_run_id == Some(run.id)
+                })
+                .cloned()
+        })
+    });
     let sel_edge = selected_edge();
     let sel_nodes = selected_nodes();
     let sel_edges = selected_edges();
@@ -2759,14 +3094,66 @@ pub fn FlowEditorModal(
                                         FlowDrag::Resize { id, .. } => id == node.id,
                                         _ => false,
                                     });
+                                    let run_step = shown_run.as_ref().and_then(|run| {
+                                        run.state
+                                            .steps
+                                            .iter()
+                                            .find(|step| step.step_id == node.id)
+                                            .cloned()
+                                    });
+                                    let run_status = run_step.as_ref().map(|step| step.status);
+                                    let is_run_current = active_current_id.as_deref() == Some(node.id.as_str());
+                                    let run_cls = match run_status {
+                                        Some(FlowStepStatus::Done) => " run-done",
+                                        Some(FlowStepStatus::Active) => " run-active",
+                                        Some(FlowStepStatus::Failed) => " run-failed",
+                                        Some(FlowStepStatus::Pending) if is_run_current => " run-active",
+                                        _ if is_run_current && node.node_type == FlowNodeType::Decision => " run-active",
+                                        _ => "",
+                                    };
+                                    let node_ai_run = if node.node_type == FlowNodeType::Step {
+                                        shown_run.as_ref().and_then(|run| {
+                                            ai_runs
+                                                .iter()
+                                                .rev()
+                                                .find(|item| {
+                                                    item.todo_id == todo_id
+                                                        && item.target_kind == super_todo_core::AiRunTarget::Step
+                                                        && item.step_id.as_deref() == Some(node.id.as_str())
+                                                        && item.flow_run_id == Some(run.id)
+                                                })
+                                                .cloned()
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    let ai_preview = node_ai_run.as_ref().and_then(|run| {
+                                        if !run.result.trim().is_empty() {
+                                            Some(excerpt(run.result.trim(), 44))
+                                        } else if !run.error.trim().is_empty() {
+                                            Some(excerpt(run.error.trim(), 44))
+                                        } else if run.status != AiRunStatus::Succeeded {
+                                            Some(status_label(run.status).to_string())
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    let ai_preview_cls = if ai_preview.is_some() {
+                                        " has-ai-preview"
+                                    } else {
+                                        ""
+                                    };
                                     let cls = format!(
-                                        "flow-node {}{}{}{}{}{}",
+                                        "flow-node {}{}{}{}{}{}{}{}{}",
                                         node.node_type.as_str(),
                                         if is_sel { " sel" } else { "" },
                                         if node.done { " done" } else { "" },
                                         if is_run { " running" } else { "" },
                                         if is_link_target { " link-target" } else { "" },
-                                        if is_dragging { " dragging" } else { "" }
+                                        if is_dragging { " dragging" } else { "" },
+                                        run_cls,
+                                        ai_preview_cls,
+                                        ""
                                     );
                                     let style = format!("left:{}px;top:{}px;width:{}px;height:{}px;", node.x, node.y, w, h);
                                     let nid = node.id.clone();
@@ -2844,7 +3231,6 @@ pub fn FlowEditorModal(
                                                         start: point,
                                                     }));
                                                 }
-                                                ai_result.set(None);
                                             },
                                             onpointerup: move |_| {
                                                 connect_to_node(todo_id, draft, connect_from, on_save, &nid_up, true);
@@ -2884,6 +3270,16 @@ pub fn FlowEditorModal(
                                                     div { class: "flow-node-badges",
                                                         if done_badge { span { class: "flow-mini-badge done", "✓" } }
                                                         if ai_badge { span { class: "flow-mini-badge ai", "✦ AI" } }
+                                                        if let Some(status) = run_status {
+                                                            span { class: "flow-mini-badge run-{status.as_str()}",
+                                                                {flow_step_status_label(status)}
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(preview) = ai_preview.as_ref() {
+                                                    div { class: "flow-node-ai-preview", title: "{preview}",
+                                                        {preview.clone()}
                                                     }
                                                 }
                                             }
@@ -3153,9 +3549,14 @@ pub fn FlowEditorModal(
                                     id,
                                     draft,
                                     record: current.clone(),
-                                    ai_result: ai_result(),
+                                    run_step: inspector_run_step.clone(),
+                                    step_ai_run: inspector_step_ai_run.clone(),
+                                    active_run: active_run.clone(),
                                     on_save,
                                     on_run_ai: on_run_step_ai,
+                                    on_complete_step,
+                                    on_fail_step,
+                                    on_choose_branch,
                                 }
                             } else if let Some(eid) = sel_edge {
                                 FlowEdgeInspector {
@@ -3436,23 +3837,39 @@ fn FlowNodeInspector(
     id: String,
     draft: Signal<TaskFlowRecord>,
     record: TaskFlowRecord,
-    ai_result: Option<String>,
+    run_step: Option<FlowStepState>,
+    step_ai_run: Option<TaskAiRun>,
+    active_run: Option<TaskFlowRun>,
     on_save: EventHandler<TaskFlowInput>,
     on_run_ai: EventHandler<String>,
+    on_complete_step: EventHandler<(i64, String)>,
+    on_fail_step: EventHandler<(i64, String)>,
+    on_choose_branch: EventHandler<(i64, String, String)>,
 ) -> Element {
     let Some(node) = record.flow.node(&id).cloned() else { return rsx! {}; };
     let kind = node.node_type;
     let is_step = kind == FlowNodeType::Step;
     let ai = node.ai.clone().unwrap_or_default();
+    let active_step_here = active_run.as_ref().is_some_and(|run| {
+        run.status == FlowRunStatus::Waiting && run.state.current.as_deref() == Some(id.as_str())
+    });
+    let active_decision_here = active_run.as_ref().is_some_and(|run| {
+        run.status == FlowRunStatus::WaitingDecision && run.state.current.as_deref() == Some(id.as_str())
+    });
 
     let ai_mutate = {
         let id = id.clone();
-        move |enabled: bool, prompt: String| {
+        move |enabled: bool,
+              trigger: StepAiTrigger,
+              prompt: String,
+              auto_complete: bool| {
             apply_mutation(todo_id, draft, &id, on_save, move |rec, nid| {
                 if let Some(node) = rec.flow.node_mut(nid) {
                     let action = node.ai.get_or_insert_with(StepAiAction::default);
                     action.enabled = enabled;
+                    action.trigger = trigger;
                     action.prompt = live_text(&prompt, STEP_AI_PROMPT_MAX_CHARS);
+                    action.auto_complete = auto_complete;
                 }
             });
         }
@@ -3498,6 +3915,41 @@ fn FlowNodeInspector(
                 }
                 {t("flow.node_done")}
             }
+            if let Some(step) = run_step.as_ref() {
+                div { class: "flow-run-step-box {step.status.as_str()}",
+                    div { class: "flow-run-step-head",
+                        span { class: "flow-run-step-state {step.status.as_str()}",
+                            {flow_step_status_label(step.status)}
+                        }
+                        if active_step_here {
+                            if let Some(run) = active_run.as_ref() {
+                                div { class: "flow-run-step-actions",
+                                    button {
+                                        r#type: "button",
+                                        class: "flow-tool primary",
+                                        onclick: {
+                                            let run_id = run.id;
+                                            let sid = id.clone();
+                                            move |_| on_complete_step.call((run_id, sid.clone()))
+                                        },
+                                        {t("flow.run.complete_step")}
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "flow-tool",
+                                        onclick: {
+                                            let run_id = run.id;
+                                            let sid = id.clone();
+                                            move |_| on_fail_step.call((run_id, sid.clone()))
+                                        },
+                                        {t("flow.run.fail_step")}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             div { class: "flow-subhead",
                 span { {t("flow.inspector.ai")} }
                 label { class: "flow-toggle",
@@ -3507,7 +3959,11 @@ fn FlowNodeInspector(
                         onchange: {
                             let ai_mutate = ai_mutate.clone();
                             let prompt = ai.prompt.clone();
-                            move |event| ai_mutate(event.checked(), prompt.clone())
+                            let trigger = ai.trigger;
+                            let auto_complete = ai.auto_complete;
+                            move |event| {
+                                ai_mutate(event.checked(), trigger, prompt.clone(), auto_complete)
+                            }
                         }
                     }
                     {t("flow.inspector.ai_enable")}
@@ -3515,16 +3971,69 @@ fn FlowNodeInspector(
             }
             div { class: "flow-inspector-box",
                 div { class: "flow-field",
+                    label { {t("flow.inspector.ai_trigger")} }
+                    div { class: "flow-seg", role: "group", aria_label: t("flow.inspector.ai_trigger"),
+                        for option in StepAiTrigger::ALL {
+                            {
+                                let key = match option {
+                                    StepAiTrigger::Enter => "flow.step_ai.enter",
+                                    StepAiTrigger::Complete => "flow.step_ai.complete",
+                                    StepAiTrigger::Fail => "flow.step_ai.fail",
+                                    StepAiTrigger::Manual => "flow.step_ai.manual",
+                                };
+                                let selected = ai.trigger == option;
+                                rsx! {
+                                    button {
+                                        key: "{key}",
+                                        r#type: "button",
+                                        class: if selected { "on" } else { "" },
+                                        onclick: {
+                                            let ai_mutate = ai_mutate.clone();
+                                            let enabled = ai.enabled;
+                                            let prompt = ai.prompt.clone();
+                                            let auto_complete = ai.auto_complete;
+                                            move |_| {
+                                                ai_mutate(enabled, option, prompt.clone(), auto_complete)
+                                            }
+                                        },
+                                        {t(key)}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "flow-field",
                     label { {t("flow.inspector.ai_prompt")} }
                     textarea {
                         maxlength: "{STEP_AI_PROMPT_MAX_CHARS}",
                         oninput: {
                             let ai_mutate = ai_mutate.clone();
                             let enabled = ai.enabled;
-                            move |event| ai_mutate(enabled, event.value())
+                            let trigger = ai.trigger;
+                            let auto_complete = ai.auto_complete;
+                            move |event| {
+                                ai_mutate(enabled, trigger, event.value(), auto_complete)
+                            }
                         },
                         "{ai.prompt}"
                     }
+                }
+                label { class: "flow-check-row",
+                    input {
+                        r#type: "checkbox",
+                        checked: ai.auto_complete,
+                        onchange: {
+                            let ai_mutate = ai_mutate.clone();
+                            let enabled = ai.enabled;
+                            let trigger = ai.trigger;
+                            let prompt = ai.prompt.clone();
+                            move |event| {
+                                ai_mutate(enabled, trigger, prompt.clone(), event.checked())
+                            }
+                        }
+                    }
+                    {t("flow.inspector.ai_auto_complete")}
                 }
                 button {
                     r#type: "button", class: "flow-tool",
@@ -3535,12 +4044,54 @@ fn FlowNodeInspector(
                     },
                     {t("flow.inspector.ai_run")}
                 }
-                if let Some(result) = ai_result {
-                    div { class: "flow-ai-result", "{result}" }
+            }
+            if let Some(run) = step_ai_run.as_ref() {
+                div { class: "flow-ai-result-box {status_class(run.status)}",
+                    div { class: "flow-ai-result-head",
+                        span { class: "flow-ai-result-trigger",
+                            Icon { name: "sparkle", size: 11 }
+                            {trigger_label(run.trigger)}
+                        }
+                        span { class: "flow-ai-result-status {status_class(run.status)}",
+                            {status_label(run.status)}
+                        }
+                    }
+                    if !run.result.trim().is_empty() {
+                        div { class: "flow-ai-result-text", "{run.result}" }
+                    } else if !run.error.trim().is_empty() {
+                        div { class: "flow-ai-result-text error", "{run.error}" }
+                    } else {
+                        div { class: "flow-ai-result-empty", {t("ai.status.pending")} }
+                    }
                 }
             }
         }
         if kind == FlowNodeType::Decision {
+            if active_decision_here {
+                if let Some(run) = active_run.as_ref() {
+                    div { class: "flow-decision-choose",
+                        div { class: "flow-subhead",
+                            span { {t("flow.run.choose_branch")} }
+                        }
+                        div { class: "flow-decision-branches",
+                            for branch in node.branches.clone() {
+                                button {
+                                    key: "flow-run-branch-{branch.id}",
+                                    r#type: "button",
+                                    class: "flow-tool",
+                                    onclick: {
+                                        let run_id = run.id;
+                                        let did = id.clone();
+                                        let bid = branch.id.clone();
+                                        move |_| on_choose_branch.call((run_id, did.clone(), bid.clone()))
+                                    },
+                                    "{branch.description}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             div { class: "flow-subhead",
                 span { {t_args("flow.node_branches", &[node.branches.len().to_string()])} }
                 button {

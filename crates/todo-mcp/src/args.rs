@@ -256,6 +256,63 @@ pub struct UpdateStepArgs {
     /// Prompt for the step's AI action.
     #[serde(default)]
     pub ai_prompt: Option<String>,
+    /// Automatically complete the step when its AI action succeeds.
+    #[serde(default)]
+    pub ai_auto_complete: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CompleteStepArgs {
+    /// Id of the active flow run instance.
+    pub flow_run_id: i64,
+    /// Node id of the active step to complete.
+    pub step_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FailStepArgs {
+    /// Id of the active flow run instance.
+    pub flow_run_id: i64,
+    /// Node id of the active step to mark failed.
+    pub step_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChooseBranchArgs {
+    /// Id of the active flow run instance.
+    pub flow_run_id: i64,
+    /// Node id of the decision waiting for a branch.
+    pub decision_id: String,
+    /// Branch id to take.
+    pub branch_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowRunIdArgs {
+    /// Id of the flow run instance.
+    pub flow_run_id: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetFlowTriggerArgs {
+    /// Id of the task that owns the flow.
+    pub task_id: i64,
+    /// Whether the flow trigger is enabled.
+    pub enabled: bool,
+    /// First trigger time as YYYY-MM-DDTHH:MM local time.
+    #[serde(default)]
+    pub start_at: Option<String>,
+    /// Repeating interval in minutes (1..10080). Omit for a one-time trigger.
+    #[serde(default)]
+    pub interval_minutes: Option<u32>,
+    /// Inclusive end of the repeat window as YYYY-MM-DDTHH:MM. Omit to repeat indefinitely.
+    #[serde(default)]
+    pub repeat_end_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]

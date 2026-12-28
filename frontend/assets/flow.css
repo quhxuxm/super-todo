@@ -17,8 +17,8 @@
 .flow-seg { display: inline-flex; background: var(--paper); border: 1px solid var(--line); border-radius: 9px; padding: 3px; gap: 2px; }
 .flow-seg button { padding: 5px 10px; border-radius: 6px; font-size: 11.5px; color: var(--muted); font-weight: 600; }
 .flow-seg button.on { background: var(--card); color: var(--coral-deep); box-shadow: 0 1px 4px rgba(0,0,0,.07); }
-.flow-progress-hero { display: flex; align-items: center; gap: 18px; margin-bottom: 10px; }
-.flow-progress-big { font-family: var(--font-display); font-size: 36px; font-weight: 600; line-height: 1; color: var(--coral); min-width: 82px; }
+.flow-progress-hero { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+.flow-progress-big { font-family: var(--font-display); font-size: 20px; font-weight: 600; line-height: 1; color: var(--coral); min-width: 48px; }
 .flow-progress-big.full { color: var(--green); }
 .flow-track { flex: 1; height: 10px; border-radius: 99px; background: var(--line); overflow: hidden; }
 .flow-fill { height: 100%; border-radius: 99px; background: var(--coral); transition: width .2s ease; }
@@ -414,3 +414,469 @@
 :root[data-theme]:not([data-theme="paper"]) .flow-ob-dot { background: var(--t-warning); }
 :root[data-theme]:not([data-theme="paper"]) .flow-ob-tool { border-color: var(--t-border); background: var(--t-surface); }
 :root[data-theme]:not([data-theme="paper"]) .flow-loop-form { background: var(--t-surface-2); border-color: var(--t-warning); }
+
+/* Flow trigger and run instance cards */
+.flow-trigger-card, .flow-run-card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 14px 16px;
+    margin-bottom: 12px;
+}
+.flow-trigger-card .flow-section-head, .flow-run-card .flow-section-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 8px;
+}
+.flow-trigger-field { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
+.flow-trigger-label { font-size: 11.5px; font-weight: 600; color: var(--muted); }
+.flow-trigger-repeat { margin: 8px 0; }
+.flow-trigger-repeat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: start; }
+.flow-trigger-repeat-grid input[type="number"] {
+    border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; background: var(--paper);
+    color: inherit; font: inherit; width: 100%;
+}
+.flow-run-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.flow-run-current { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; font-size: 12px; }
+.flow-run-instance { font-weight: 700; color: var(--coral-deep); }
+.flow-run-node { font-weight: 600; }
+.flow-run-status {
+    display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+    background: var(--paper); border: 1px solid var(--line); font-size: 11px; color: var(--muted);
+}
+.flow-run-status.waiting, .flow-run-status.waiting_decision { color: var(--coral-deep); border-color: var(--coral); }
+.flow-run-status.completed { color: var(--t-success, #2f7d5c); }
+.flow-run-status.failed, .flow-run-status.cancelled { color: var(--t-danger, #c14b3a); }
+.flow-run-step-actions, .flow-run-branches { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.flow-run-steps { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
+.flow-run-step { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 4px 6px; border-radius: 8px; background: var(--paper); }
+.flow-run-step-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--line); flex: 0 0 auto; }
+.flow-run-step.active .flow-run-step-dot { background: var(--coral); }
+.flow-run-step.done .flow-run-step-dot { background: var(--t-success, #2f7d5c); }
+.flow-run-step.failed .flow-run-step-dot { background: var(--t-danger, #c14b3a); }
+.flow-run-step-desc { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flow-run-step-status { color: var(--muted); font-size: 11px; }
+.flow-run-ai-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.flow-run-ai { border: 1px solid var(--line); border-radius: 10px; padding: 7px 9px; background: var(--paper); font-size: 12px; }
+.flow-run-ai-head { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; }
+.flow-run-ai-step { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+.flow-run-ai-result { margin-top: 4px; white-space: pre-wrap; }
+.flow-run-ai-error { margin-top: 4px; color: var(--t-danger, #c14b3a); white-space: pre-wrap; }
+.ai-flow-hint { margin-top: 10px; padding: 8px 10px; border-radius: 9px; background: var(--paper); color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+
+/* ==========================================================================
+   Task editor: progress in Details, task flow + AI actions in one tab
+   ========================================================================== */
+.flow-progress-card.task-info-progress {
+    background: linear-gradient(135deg, #fff8f2, var(--card) 72%);
+    border-color: #f0d8cb;
+}
+.edit-modal.ai-tab-active { width: min(820px, 100%); }
+.ai-tab-groups { display: flex; flex-direction: column; gap: 10px; }
+.edit-ai-group {
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--card);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+}
+.edit-ai-group-head {
+    flex: 0 0 auto;
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; flex-wrap: wrap; padding: 10px 14px;
+    background: var(--paper); border-bottom: 1px solid var(--line);
+}
+.edit-ai-group-heading { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.edit-ai-group-icon { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; flex: none; }
+.edit-ai-group-icon.purple { background: #f3eeff; color: #6d4bc4; }
+.edit-ai-group-icon.coral { background: var(--coral-soft); color: var(--coral-deep); }
+.edit-ai-group-copy { min-width: 0; }
+.edit-ai-group-title { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 700; }
+.edit-ai-group-summary { margin-top: 1px; font-size: 11px; line-height: 1.45; color: var(--muted); }
+.edit-ai-group-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.edit-ai-group-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 11px 14px 12px;
+    overflow: hidden;
+}
+.edit-ai-group-body.flow-group-body { flex: 0 0 auto; overflow: visible; }
+.edit-modal.ai-tab-active .task-actions-group .edit-ai-group-body {
+    display: flex;
+    flex-direction: column;
+}
+.edit-modal.ai-tab-active .task-actions-group .ai-panel {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+    width: 100%;
+    gap: 8px;
+}
+.edit-modal.ai-tab-active .task-actions-group .ai-action-card {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+.edit-modal.ai-tab-active .task-actions-group .ai-action-card > * { flex: 0 0 auto; }
+
+.flow-summary-tag {
+    display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--line); background: var(--card); color: var(--muted);
+    font-size: 10.5px; font-weight: 650; white-space: nowrap;
+}
+.flow-summary-tag.green { background: #edf7f2; border-color: #c8e5d7; color: #1d7c5c; }
+.flow-summary-tag.purple { background: #f3eeff; border-color: #ddcff3; color: #6d4bc4; }
+.flow-summary-tag.risk { background: var(--red-soft); border-color: #f0c7c0; color: var(--red); }
+.flow-summary-tag.due { background: #fff5e3; border-color: #f0d9b7; color: #9b6412; }
+.flow-summary-tag.muted { color: var(--muted); }
+
+/* Generic switch appearance matching the task action cards */
+.edit-ai-group .switch {
+    position: relative; flex: none; width: 42px; height: 24px; padding: 0;
+    border: 0; border-radius: 999px; background: #d8cfc2; cursor: pointer;
+    transition: background .16s ease;
+}
+.edit-ai-group .switch::after {
+    content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px;
+    border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .18);
+    transition: left .16s ease;
+}
+.edit-ai-group .switch.on { background: var(--coral); }
+.edit-ai-group .switch.on::after { left: 21px; }
+.edit-ai-group .switch:disabled { opacity: .55; cursor: not-allowed; }
+
+/* Task flow trigger card */
+.flow-block { min-width: 0; }
+.flow-trigger-block {
+    border: 1px solid #cfe9de; border-radius: 12px; padding: 11px 12px 12px;
+    background: var(--paper);
+}
+.flow-trigger-top {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap; margin-bottom: 10px;
+}
+.flow-trigger-heading { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.flow-trigger-title { font-size: 12.5px; font-weight: 700; }
+.flow-next-slot {
+    display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+    background: #e6f6ee; color: #1d7c5c; font-size: 10.5px; font-weight: 650; white-space: nowrap;
+}
+.flow-trigger-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.flow-trigger-actions .flow-tool { height: 28px; padding: 0 10px; display: inline-flex; align-items: center; }
+.flow-tool.primary { background: var(--green); border-color: var(--green); color: #fff; }
+.flow-tool.primary:hover:not(:disabled) { background: #267554; border-color: #267554; color: #fff; }
+.flow-tool.ai-run { border-color: #d8c8f2; background: #fbf8ff; color: #6d4bc4; }
+.flow-tool.ai-run:hover:not(:disabled) { background: #f3eeff; border-color: #c6b0ed; color: #6d4bc4; }
+.flow-tool:disabled { opacity: .45; cursor: not-allowed; }
+
+/* Start/end use the shared DateField untouched; repeat hugs its content */
+.flow-trigger-form {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    gap: 10px;
+    align-items: end;
+}
+.flow-trigger-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.flow-trigger-label { font-size: 11px; font-weight: 650; color: var(--ink-soft); }
+.flow-trigger-repeat-field { align-items: flex-start; }
+.flow-repeat-control {
+    height: 46px;
+    width: max-content;
+    max-width: 100%;
+    display: flex; align-items: center; gap: 6px;
+    padding: 0 10px;
+    border: 1px solid var(--line-strong);
+    border-radius: 16px;
+    background: var(--card);
+    color: var(--ink-soft);
+    transition: border-color .15s ease, box-shadow .15s ease;
+}
+.flow-repeat-control:hover { border-color: var(--coral); }
+.flow-repeat-control:focus-within { border-color: var(--coral); box-shadow: 0 0 0 4px var(--coral-soft); }
+.edit-ai-group .flow-repeat-control .switch { width: 36px; height: 21px; }
+.edit-ai-group .flow-repeat-control .switch::after { width: 15px; height: 15px; top: 3px; left: 3px; }
+.edit-ai-group .flow-repeat-control .switch.on::after { left: 18px; }
+.flow-repeat-prefix { font-size: 12px; color: var(--muted); margin-left: 2px; }
+.flow-repeat-unit { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.flow-repeat-off-text { font-size: 11.5px; color: var(--muted); padding-right: 2px; }
+.flow-interval-input {
+    width: 46px; height: 30px; padding: 0 4px;
+    border: 1px solid var(--line-strong); border-radius: 8px;
+    background: var(--paper); color: var(--ink);
+    font: inherit; font-size: 13px; font-weight: 700; text-align: center;
+}
+.flow-interval-input:focus { outline: 0; border-color: var(--coral); }
+.flow-interval-input:disabled { opacity: .45; }
+
+/* Task-level AI action result: fixed height with inner scrollbar */
+.edit-modal.ai-tab-active .edit-ai-group .ai-action-card > .ai-result-box {
+    flex: 1 1 auto;
+    height: auto;
+    min-height: 84px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+.edit-modal.ai-tab-active .edit-ai-group .ai-action-card > .ai-result-box > * { flex: 0 0 auto; }
+.edit-modal.ai-tab-active .edit-ai-group .ai-action-card > .ai-result-box > .ai-result-text,
+.edit-modal.ai-tab-active .edit-ai-group .ai-action-card > .ai-result-box > .ai-result-error {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: none;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-right: 4px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+}
+.edit-modal.ai-tab-active .edit-ai-group .ai-action-card > .ai-result-box > .ai-result-empty {
+    flex: 1 1 auto;
+    min-height: 0;
+}
+.edit-modal.ai-tab-active .edit-ai-group .ai-action-card > .ai-result-box > .ai-history {
+    flex: 0 0 auto;
+    max-height: 86px;
+    overflow-y: auto;
+    margin-top: 6px;
+    padding-top: 6px;
+    scrollbar-width: thin;
+}
+.edit-modal.ai-tab-active .edit-ai-group .ai-action-card .ai-history-list { max-height: 52px; }
+.edit-modal.ai-tab-active .edit-ai-group .ai-action-card .ai-result-pending {
+    flex: 1 1 auto;
+    height: auto;
+    min-height: 84px;
+    margin-top: 8px;
+    justify-content: center;
+    text-align: center;
+}
+.edit-ai-group .ai-panel { width: 100%; }
+.edit-modal.ai-tab-active .edit-ai-group .ai-prompt-input {
+    height: 62px;
+    min-height: 62px;
+}
+.edit-ai-group .ai-trigger-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+}
+.edit-ai-group .ai-trigger-tab { width: 100%; min-height: 54px; height: 100%; }
+.edit-ai-group .ai-trigger-tab-copy { overflow: hidden; }
+
+/* Desktop: modal frame fixed, no outer scrollbar; expanded group scrolls inside */
+@media (min-width: 941px) {
+    .edit-modal.ai-tab-active {
+        height: min(900px, calc(100vh - 24px));
+        height: min(900px, calc(100dvh - 24px));
+        overflow: hidden;
+    }
+    .edit-modal.ai-tab-active .modal-form {
+        overflow-x: hidden;
+        overflow-y: hidden;
+    }
+    .edit-modal.ai-tab-active .ai-tab-panel {
+        flex: 1 1 auto;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+    }
+    .edit-modal.ai-tab-active .edit-ai-group { flex: 0 1 auto; min-height: 0; }
+    .edit-modal.ai-tab-active .flow-group-card { flex: 0 0 auto; }
+    .edit-modal.ai-tab-active .edit-ai-group-body { flex: 1 1 auto; min-height: 0; }
+    .edit-modal.ai-tab-active .flow-group-body { flex: 0 0 auto; overflow: visible; }
+    .edit-modal.ai-tab-active .ai-action-card { flex: 0 0 auto; min-height: 0; display: block; }
+}
+
+@media (max-width: 720px) {
+    .flow-trigger-form { grid-template-columns: 1fr; }
+    .flow-trigger-repeat-field { align-items: flex-start; }
+    .edit-ai-group-meta { width: 100%; justify-content: flex-start; }
+}
+
+/* ==========================================================================
+   Flow diagram execution state (shown directly on nodes + inspector)
+   ========================================================================== */
+.flow-node.run-done { border-color: color-mix(in srgb, var(--green) 55%, transparent); }
+.flow-node.run-active { border-color: var(--coral); box-shadow: 0 0 0 4px color-mix(in srgb, var(--coral) 18%, transparent); }
+.flow-node.run-failed { border-color: var(--red); box-shadow: 0 0 0 4px color-mix(in srgb, var(--red) 16%, transparent); }
+.flow-node.decision.run-active .flow-diamond polygon { stroke: var(--coral); stroke-width: 3; }
+.flow-node.has-ai-preview .flow-node-title { -webkit-line-clamp: 1; }
+.flow-node-ai-preview {
+    margin-top: 4px; padding: 2px 6px; border-radius: 6px;
+    border: 1px solid color-mix(in srgb, var(--coral) 25%, var(--line));
+    background: var(--coral-soft);
+    font-size: 10px; line-height: 1.35; color: var(--ink-soft);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    max-width: 100%;
+}
+.flow-mini-badge.run-pending { background: var(--paper); color: var(--muted); border: 1px solid var(--line); }
+.flow-mini-badge.run-active { background: var(--coral-soft); color: var(--coral-deep); }
+.flow-mini-badge.run-done { background: var(--green-soft); color: #3d7f63; }
+.flow-mini-badge.run-failed { background: var(--red-soft); color: var(--red); }
+
+.flow-run-step-box {
+    margin-top: 8px; padding: 8px 9px; border-radius: 10px;
+    border: 1px solid var(--line); background: var(--paper);
+}
+.flow-run-step-box.active { border-color: color-mix(in srgb, var(--coral) 45%, var(--line)); }
+.flow-run-step-box.done { border-color: color-mix(in srgb, var(--green) 45%, var(--line)); }
+.flow-run-step-box.failed { border-color: color-mix(in srgb, var(--red) 45%, var(--line)); }
+.flow-run-step-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.flow-run-step-state { font-size: 11.5px; font-weight: 700; color: var(--muted); }
+.flow-run-step-state.active { color: var(--coral-deep); }
+.flow-run-step-state.done { color: #1d7c5c; }
+.flow-run-step-state.failed { color: var(--red); }
+.flow-run-step-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.flow-decision-choose {
+    margin-bottom: 10px; padding: 9px 10px; border-radius: 10px;
+    border: 1px dashed #e6c78f; background: #fffaf0;
+}
+.flow-decision-branches { display: flex; gap: 6px; flex-wrap: wrap; }
+.flow-ai-result-box {
+    margin-top: 8px; padding: 8px 9px; border-radius: 10px;
+    border: 1px solid var(--line); background: var(--paper);
+}
+.flow-ai-result-box.ai-done {
+    border-color: color-mix(in srgb, var(--green) 35%, var(--line));
+    background: color-mix(in srgb, var(--green-soft) 55%, var(--paper));
+}
+.flow-ai-result-box.ai-failed {
+    border-color: color-mix(in srgb, var(--red) 35%, var(--line));
+    background: color-mix(in srgb, var(--red-soft) 55%, var(--paper));
+}
+.flow-ai-result-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.flow-ai-result-trigger {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 10.5px; font-weight: 700; color: var(--coral-deep);
+}
+.flow-ai-result-status { font-size: 10.5px; font-weight: 700; color: var(--muted); margin-left: auto; }
+.flow-ai-result-status.ai-done { color: #1d7c5c; }
+.flow-ai-result-status.ai-failed { color: var(--red); }
+.flow-ai-result-text {
+    margin-top: 6px; font-size: 11px; line-height: 1.55; color: var(--ink-soft);
+    white-space: pre-wrap; word-break: break-word; max-height: 150px; overflow-y: auto;
+    scrollbar-width: thin;
+}
+.flow-ai-result-text.error { color: var(--red); }
+.flow-ai-result-empty { margin-top: 6px; font-size: 11px; color: var(--muted); }
+
+/* ==========================================================================
+   Dark / non-paper theme overrides for task editor UI
+   ========================================================================== */
+:root[data-theme]:not([data-theme="paper"]) .flow-progress-card.task-info-progress {
+    background: linear-gradient(135deg, var(--t-surface-2), var(--t-surface) 72%);
+    border-color: var(--t-border);
+}
+:root[data-theme]:not([data-theme="paper"]) .edit-ai-group-icon.purple {
+    background: var(--t-accent-soft);
+    color: var(--t-accent-hover);
+}
+:root[data-theme]:not([data-theme="paper"]) .edit-ai-group .switch {
+    background: var(--t-surface-3);
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-trigger-block {
+    background: var(--t-surface-2);
+    border-color: var(--t-border);
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-repeat-control {
+    background: var(--t-surface);
+    border-color: var(--t-border-strong);
+    color: var(--t-text-soft);
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-interval-input {
+    background: var(--t-surface-2);
+    border-color: var(--t-border-strong);
+    color: var(--t-text);
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-next-slot,
+:root[data-theme]:not([data-theme="paper"]) .flow-summary-tag.green,
+:root[data-theme]:not([data-theme="paper"]) .flow-mini-badge.run-done {
+    background: var(--t-success-soft);
+    border-color: color-mix(in srgb, var(--t-success) 35%, transparent);
+    color: var(--t-success);
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-summary-tag.purple {
+    background: color-mix(in srgb, var(--t-accent) 16%, var(--t-surface));
+    border-color: color-mix(in srgb, var(--t-accent) 35%, var(--t-border));
+    color: var(--t-accent-hover);
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-summary-tag.risk {
+    border-color: color-mix(in srgb, var(--t-danger) 35%, transparent);
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-summary-tag.due {
+    background: var(--t-warning-soft);
+    border-color: color-mix(in srgb, var(--t-warning) 35%, transparent);
+    color: var(--t-warning);
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-tool.primary { 
+    background: var(--t-primary);
+    border-color: var(--t-primary);
+    color: #fff;
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-tool.primary:hover:not(:disabled) {
+    background: var(--t-primary-hover);
+    border-color: var(--t-primary-hover);
+    color: #fff;
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-tool.ai-run {
+    background: color-mix(in srgb, var(--t-accent) 14%, var(--t-surface));
+    border-color: color-mix(in srgb, var(--t-accent) 40%, var(--t-border));
+    color: var(--t-accent-hover);
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-node.run-done { border-color: var(--t-success); }
+:root[data-theme]:not([data-theme="paper"]) .flow-node.run-active { border-color: var(--t-accent); box-shadow: 0 0 0 4px var(--t-accent-soft); }
+:root[data-theme]:not([data-theme="paper"]) .flow-node.run-failed { border-color: var(--t-danger); box-shadow: 0 0 0 4px var(--t-danger-soft); }
+:root[data-theme]:not([data-theme="paper"]) .flow-node.decision.run-active .flow-diamond polygon { stroke: var(--t-accent); }
+:root[data-theme]:not([data-theme="paper"]) .flow-node-ai-preview {
+    border-color: color-mix(in srgb, var(--t-accent) 30%, var(--t-border));
+    background: var(--t-accent-soft);
+    color: var(--t-text-soft);
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-mini-badge.run-pending {
+    background: var(--t-surface-2);
+    border-color: var(--t-border);
+    color: var(--t-muted);
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-mini-badge.run-active,
+:root[data-theme]:not([data-theme="paper"]) .flow-mini-badge.run-failed {
+    background: var(--t-danger-soft);
+    color: var(--t-danger);
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-mini-badge.run-active {
+    background: var(--t-accent-soft);
+    color: var(--t-accent-hover);
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-run-step-box {
+    background: var(--t-surface-2);
+    border-color: var(--t-border);
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-decision-choose {
+    background: var(--t-warning-soft);
+    border-color: color-mix(in srgb, var(--t-warning) 45%, var(--t-border));
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-ai-result-box {
+    background: var(--t-surface-2);
+    border-color: var(--t-border);
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-ai-result-box.ai-done {
+    background: color-mix(in srgb, var(--t-success-soft) 55%, var(--t-surface-2));
+    border-color: color-mix(in srgb, var(--t-success) 30%, var(--t-border));
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-ai-result-box.ai-failed {
+    background: color-mix(in srgb, var(--t-danger-soft) 55%, var(--t-surface-2));
+    border-color: color-mix(in srgb, var(--t-danger) 30%, var(--t-border));
+}
+:root[data-theme]:not([data-theme="paper"]) .flow-ai-result-trigger { color: var(--t-accent-hover); }
+:root[data-theme]:not([data-theme="paper"]) .flow-ai-result-status.ai-done,
+:root[data-theme]:not([data-theme="paper"]) .flow-run-step-state.done { color: var(--t-success); }
+:root[data-theme]:not([data-theme="paper"]) .flow-ai-result-status.ai-failed,
+:root[data-theme]:not([data-theme="paper"]) .flow-run-step-state.failed { color: var(--t-danger); }
+:root[data-theme]:not([data-theme="paper"]) .flow-run-step-state.active { color: var(--t-accent-hover); }
+
+/* Keep the compact node preview inside the default step node height */
+.flow-node.step.has-ai-preview { padding-top: 9px; padding-bottom: 9px; }
+.flow-node.step.has-ai-preview .flow-node-badges { margin-top: 3px; }
+.flow-node.step.has-ai-preview .flow-node-ai-preview { margin-top: 3px; }

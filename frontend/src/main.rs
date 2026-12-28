@@ -1057,6 +1057,67 @@ fn App() -> Element {
         });
     };
 
+    let run_flow = move |todo_id: i64| {
+        spawn(async move {
+            match api::run_task_flow(todo_id).await {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    auto_sync();
+                }
+                Err(message) => modal_error.set(Some(message)),
+            }
+        });
+    };
+
+    let complete_flow_step = move |(flow_run_id, step_id): (i64, String)| {
+        spawn(async move {
+            match api::complete_flow_step(flow_run_id, step_id).await {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    auto_sync();
+                }
+                Err(message) => modal_error.set(Some(message)),
+            }
+        });
+    };
+
+    let fail_flow_step = move |(flow_run_id, step_id): (i64, String)| {
+        spawn(async move {
+            match api::fail_flow_step(flow_run_id, step_id).await {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    auto_sync();
+                }
+                Err(message) => modal_error.set(Some(message)),
+            }
+        });
+    };
+
+    let choose_flow_branch =
+        move |(flow_run_id, decision_id, branch_id): (i64, String, String)| {
+            spawn(async move {
+                match api::choose_flow_branch(flow_run_id, decision_id, branch_id).await {
+                    Ok(data) => {
+                        snapshot.set(Some(data));
+                        auto_sync();
+                    }
+                    Err(message) => modal_error.set(Some(message)),
+                }
+            });
+        };
+
+    let cancel_flow_run = move |flow_run_id: i64| {
+        spawn(async move {
+            match api::cancel_flow_run(flow_run_id).await {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    auto_sync();
+                }
+                Err(message) => modal_error.set(Some(message)),
+            }
+        });
+    };
+
     let save_ai_agent_settings = move |input: api::AiAgentSettings| {
         if ai_agent_saving() {
             return;
@@ -1356,6 +1417,10 @@ fn App() -> Element {
     let flows = snapshot_value
         .as_ref()
         .map(|data| data.flows.clone())
+        .unwrap_or_default();
+    let flow_runs = snapshot_value
+        .as_ref()
+        .map(|data| data.flow_runs.clone())
         .unwrap_or_default();
     let arrow_direction = snapshot_value
         .as_ref()
@@ -1915,7 +1980,7 @@ fn App() -> Element {
                                                                         ai_latest: latest_run_for_task(&ai_runs, todo.id).cloned(),
                                                                         ai_risk: latest_ai_run(&ai_runs, todo.id, AiTrigger::Risk).cloned(),
                                                                         ai_due: latest_ai_run(&ai_runs, todo.id, AiTrigger::Due).cloned(),
-                                                                        ai_repeat: latest_ai_run(&ai_runs, todo.id, AiTrigger::Repeat).cloned(),
+                                                                        ai_repeat: None,
                                                                         ai_configured: ai_actions.iter().any(|action| action.todo_id == todo.id && action.enabled),
                                                                         on_toggle: move |id| toggle_todo(id),
                                                                         on_edit: move |todo| open_modal(ModalState::EditTodo { todo, ai_tab: false }),
@@ -1977,8 +2042,14 @@ fn App() -> Element {
                         ai_error: ai_modal_error(),
                         on_run_ai_action: run_ai_action,
                         flows: flows.clone(),
+                        flow_runs: flow_runs.clone(),
                         on_save_flow: save_flow,
                         on_run_step_ai: run_step_ai,
+                        on_run_flow: run_flow,
+                        on_complete_step: complete_flow_step,
+                        on_fail_step: fail_flow_step,
+                        on_choose_branch: choose_flow_branch,
+                        on_cancel_flow: cancel_flow_run,
                         on_created_todo: move |new_id| {
                             modal.set(None);
                             modal_error.set(None);

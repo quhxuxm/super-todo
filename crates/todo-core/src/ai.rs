@@ -1,8 +1,9 @@
-//! Task-level AI actions and their scheduled execution runs.
+//! Task-level AI actions and the shared AI execution run model.
 //!
-//! Each task can define prompts for its risk threshold date, its due date and
-//! an optional repeated schedule within a local time window. Trigger evaluation
-//! is kept pure here so the scheduler, UI and tests share the same rules.
+//! Task-level actions are configured for the risk threshold and due date.
+//! Repeating schedules now live on the task's flow trigger; step event actions
+//! are configured on flow nodes. All of them share `TaskAiRun` for execution,
+//! claim/complete and history.
 
 use serde::{Deserialize, Serialize};
 
@@ -10,10 +11,8 @@ use crate::AppSnapshot;
 
 /// Maximum length of an AI action prompt.
 pub const AI_PROMPT_MAX_CHARS: usize = 4000;
-pub const AI_REPEAT_INTERVAL_MIN_MINUTES: u32 = 1;
-pub const AI_REPEAT_INTERVAL_MAX_MINUTES: u32 = 7 * 24 * 60;
 
-/// When a task AI action should run.
+/// What configured an AI action run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
@@ -22,14 +21,23 @@ pub enum AiTrigger {
     Risk,
     /// Reached the task's due date.
     Due,
+    /// Legacy task-level repeating action; now represented by a flow trigger.
     Repeat,
-    /// Executed from a step's AI action in the task flow.
+    /// Legacy task-level step action; now represented by a step AI action.
     Step,
+    /// Entered a flow step.
+    Enter,
+    /// Completed a flow step.
+    Complete,
+    /// Failed a flow step.
+    Fail,
+    /// Explicitly run on a flow step by the user or an agent.
+    Manual,
 }
 
 impl AiTrigger {
-    /// Schedulable task-level triggers (step actions are run explicitly).
-    pub const ALL: [AiTrigger; 3] = [AiTrigger::Risk, AiTrigger::Due, AiTrigger::Repeat];
+    /// Schedulable task-level triggers.
+    pub const ALL: [AiTrigger; 2] = [AiTrigger::Risk, AiTrigger::Due];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -37,6 +45,10 @@ impl AiTrigger {
             Self::Due => "due",
             Self::Repeat => "repeat",
             Self::Step => "step",
+            Self::Enter => "enter",
+            Self::Complete => "complete",
+            Self::Fail => "fail",
+            Self::Manual => "manual",
         }
     }
 
@@ -46,13 +58,65 @@ impl AiTrigger {
             "due" => Some(Self::Due),
             "repeat" => Some(Self::Repeat),
             "step" => Some(Self::Step),
+            "enter" => Some(Self::Enter),
+            "complete" => Some(Self::Complete),
+            "fail" => Some(Self::Fail),
+            "manual" => Some(Self::Manual),
             _ => None,
+        }
+    }
+
+    /// Parses a task-level action trigger (risk or due only).
+    pub fn from_task_str(value: &str) -> Option<Self> {
+        match Self::from_str(value)? {
+            trigger @ (Self::Risk | Self::Due) => Some(trigger),
+            _ => None,
+        }
+    }
+
+    pub fn is_task_trigger(self) -> bool {
+        matches!(self, Self::Risk | Self::Due)
+    }
+
+    pub fn is_step_trigger(self) -> bool {
+        matches!(self, Self::Enter | Self::Complete | Self::Fail | Self::Manual)
+    }
+}
+
+/// Validates the target fields of an AI run before it is created. Task runs
+/// may only use risk/due triggers; step runs must carry a flow run and step id
+/// and use an event/manual step trigger.
+pub fn validate_ai_run_target(
+    target_kind: AiRunTarget,
+    trigger: AiTrigger,
+    flow_run_id: Option<i64>,
+    step_id: Option<&str>,
+) -> Result<(), String> {
+    match target_kind {
+        AiRunTarget::Task => {
+            if !trigger.is_task_trigger() {
+                return Err(crate::t("error.ai.invalid_trigger").to_string());
+            }
+            if flow_run_id.is_some() || step_id.is_some_and(|value| !value.trim().is_empty()) {
+                return Err(crate::t("error.ai.invalid_trigger").to_string());
+            }
+            Ok(())
+        }
+        AiRunTarget::Step => {
+            if !trigger.is_step_trigger() {
+                return Err(crate::t("error.ai.invalid_trigger").to_string());
+            }
+            if flow_run_id.is_none() || step_id.is_none_or(|value| value.trim().is_empty()) {
+                return Err(crate::t("error.ai.invalid_trigger").to_string());
+            }
+            Ok(())
         }
     }
 }
 
 /// Lifecycle of one AI action execution request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum AiRunStatus {
     Pending,
@@ -91,10 +155,12 @@ impl AiRunStatus {
 }
 
 /// Why an AI action run was created.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum AiRunSource {
-    /// Created by the scheduler when the risk/due time was reached.
+    /// Created automatically by the scheduler or a step event.
+    #[default]
     Trigger,
     /// Created explicitly by the user or an agent.
     Manual,
@@ -117,51 +183,43 @@ impl AiRunSource {
     }
 }
 
-/// Persisted AI action configuration for one task and trigger moment.
+/// Whether an AI run belongs to the task itself or to one step of a flow run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum AiRunTarget {
+    #[default]
+    Task,
+    Step,
+}
+
+impl AiRunTarget {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Step => "step",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value.trim() {
+            "task" => Some(Self::Task),
+            "step" => Some(Self::Step),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted task-level AI action configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TaskAiAction {
     pub todo_id: i64,
     pub trigger: AiTrigger,
     pub enabled: bool,
     pub prompt: String,
-    #[serde(default)]
-    pub repeat_start: Option<String>,
-    #[serde(default)]
-    pub repeat_end: Option<String>,
-    #[serde(default)]
-    pub interval_minutes: Option<u32>,
     pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AiRepeatSchedule {
-    pub start: String,
-    pub end: String,
-    pub interval_minutes: u32,
-}
-
-impl AiRepeatSchedule {
-    pub fn from_action(action: &TaskAiAction) -> Option<Self> {
-        if action.trigger != AiTrigger::Repeat {
-            return None;
-        }
-        let start = crate::normalize_datetime_value(action.repeat_start.as_deref()?)?;
-        let end = crate::normalize_datetime_value(action.repeat_end.as_deref()?)?;
-        let interval_minutes = action.interval_minutes?;
-        if end <= start
-            || !(AI_REPEAT_INTERVAL_MIN_MINUTES..=AI_REPEAT_INTERVAL_MAX_MINUTES)
-                .contains(&interval_minutes)
-        {
-            return None;
-        }
-        Some(Self {
-            start,
-            end,
-            interval_minutes,
-        })
-    }
 }
 
 /// One execution request and its result, recorded against a task.
@@ -170,6 +228,15 @@ impl AiRepeatSchedule {
 pub struct TaskAiRun {
     pub id: i64,
     pub todo_id: i64,
+    #[serde(default)]
+    pub target_kind: AiRunTarget,
+    /// Flow run instance that owns a step run.
+    #[serde(default)]
+    pub flow_run_id: Option<i64>,
+    #[serde(default)]
+    pub step_id: Option<String>,
+    #[serde(default)]
+    pub step_description: Option<String>,
     pub trigger: AiTrigger,
     pub source: AiRunSource,
     /// Local `YYYY-MM-DDTHH:MM` time that triggered this run, when scheduled.
@@ -194,12 +261,6 @@ pub struct TaskAiActionInput {
     pub enabled: bool,
     #[serde(default)]
     pub prompt: String,
-    #[serde(default)]
-    pub repeat_start: Option<String>,
-    #[serde(default)]
-    pub repeat_end: Option<String>,
-    #[serde(default)]
-    pub interval_minutes: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,17 +271,12 @@ pub struct SaveTaskAiActionsInput {
     pub risk: TaskAiActionInput,
     #[serde(default)]
     pub due: TaskAiActionInput,
-    #[serde(default)]
-    pub repeat: TaskAiActionInput,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanAiActionInput {
     pub enabled: bool,
     pub prompt: String,
-    pub repeat_start: Option<String>,
-    pub repeat_end: Option<String>,
-    pub interval_minutes: Option<u32>,
 }
 
 /// Validates and trims an action prompt. Disabled actions may keep an empty
@@ -239,94 +295,17 @@ pub fn clean_ai_prompt(enabled: bool, prompt: &str) -> Result<String, String> {
     Ok(prompt.to_string())
 }
 
-/// Rejects repeat schedules whose start or end is later than the task due time.
-pub fn validate_ai_repeat_due(
-    start: Option<&str>,
-    end: Option<&str>,
-    due_date: Option<&str>,
-) -> Result<(), String> {
-    let Some(due) = due_date.and_then(crate::normalize_datetime_value) else {
-        return Ok(());
-    };
-    if let Some(start) = start.and_then(crate::normalize_datetime_value) {
-        if start.as_str() > due.as_str() {
-            return Err(crate::t("error.ai.repeat_start_after_due").to_string());
-        }
-    }
-    if let Some(end) = end.and_then(crate::normalize_datetime_value) {
-        if end.as_str() > due.as_str() {
-            return Err(crate::t("error.ai.repeat_end_after_due").to_string());
-        }
-    }
-    Ok(())
-}
-
-/// Clean an action and enforce the task due-date limit for repeat schedules.
-pub fn clean_ai_action_with_due(
-    trigger: AiTrigger,
-    input: &TaskAiActionInput,
-    due_date: Option<&str>,
-) -> Result<CleanAiActionInput, String> {
-    let clean = clean_ai_action(trigger, input)?;
-    if trigger == AiTrigger::Repeat {
-        validate_ai_repeat_due(
-            clean.repeat_start.as_deref(),
-            clean.repeat_end.as_deref(),
-            due_date,
-        )?;
-    }
-    Ok(clean)
-}
-
 pub fn clean_ai_action(
     trigger: AiTrigger,
     input: &TaskAiActionInput,
 ) -> Result<CleanAiActionInput, String> {
+    if !trigger.is_task_trigger() {
+        return Err(crate::t("error.ai.invalid_trigger").to_string());
+    }
     let prompt = clean_ai_prompt(input.enabled, &input.prompt)?;
-    if trigger != AiTrigger::Repeat {
-        return Ok(CleanAiActionInput {
-            enabled: input.enabled,
-            prompt,
-            repeat_start: None,
-            repeat_end: None,
-            interval_minutes: None,
-        });
-    }
-    let start = crate::normalize_datetime(input.repeat_start.as_deref())?;
-    let end = crate::normalize_datetime(input.repeat_end.as_deref())?;
-    if let Some(minutes) = input.interval_minutes {
-        if !(AI_REPEAT_INTERVAL_MIN_MINUTES..=AI_REPEAT_INTERVAL_MAX_MINUTES).contains(&minutes) {
-            return Err(crate::t_args(
-                "error.ai.repeat_interval_invalid",
-                &[
-                    AI_REPEAT_INTERVAL_MIN_MINUTES.to_string(),
-                    AI_REPEAT_INTERVAL_MAX_MINUTES.to_string(),
-                ],
-            ));
-        }
-    }
-    if let (Some(start), Some(end)) = (start.as_deref(), end.as_deref()) {
-        if end <= start {
-            return Err(crate::t("error.ai.repeat_range_invalid").to_string());
-        }
-    }
-    if input.enabled {
-        if start.is_none() {
-            return Err(crate::t("error.ai.repeat_start_required").to_string());
-        }
-        if end.is_none() {
-            return Err(crate::t("error.ai.repeat_end_required").to_string());
-        }
-        if input.interval_minutes.is_none() {
-            return Err(crate::t("error.ai.repeat_interval_required").to_string());
-        }
-    }
     Ok(CleanAiActionInput {
         enabled: input.enabled,
         prompt,
-        repeat_start: start,
-        repeat_end: end,
-        interval_minutes: input.interval_minutes,
     })
 }
 
@@ -379,36 +358,17 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
-pub fn latest_ai_repeat_slot(schedule: &AiRepeatSchedule, now_local: &str) -> Option<String> {
-    let start = parse_local_minute(&schedule.start)?;
-    let end = parse_local_minute(&schedule.end)?;
-    let now = parse_local_minute(now_local)?;
-    if now < start || end < start {
-        return None;
-    }
-    let effective_end = end.min(now);
-    let interval = i64::from(schedule.interval_minutes.max(1));
-    let slot = start + ((effective_end - start) / interval) * interval;
-    Some(format_local_minute(slot))
+/// Parses a local `YYYY-MM-DDTHH:MM` timestamp into minutes since an epoch.
+pub fn local_minute_value(value: &str) -> Option<i64> {
+    parse_local_minute(value)
 }
 
-pub fn next_ai_repeat_slot(schedule: &AiRepeatSchedule, now_local: &str) -> Option<String> {
-    let start = parse_local_minute(&schedule.start)?;
-    let end = parse_local_minute(&schedule.end)?;
-    let now = parse_local_minute(now_local)?;
-    if end < start || now > end {
-        return None;
-    }
-    let interval = i64::from(schedule.interval_minutes.max(1));
-    let slot = if now < start {
-        start
-    } else {
-        start + ((now - start) / interval + 1) * interval
-    };
-    (slot <= end).then(|| format_local_minute(slot))
+/// Formats minutes since the epoch back into local `YYYY-MM-DDTHH:MM`.
+pub fn format_local_minute_value(total: i64) -> String {
+    format_local_minute(total)
 }
 
-/// A scheduled trigger that has become due and has no run yet.
+/// A scheduled task-level trigger that has become due and has no run yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DueAiTrigger {
     pub todo_id: i64,
@@ -417,9 +377,9 @@ pub struct DueAiTrigger {
     pub prompt: String,
 }
 
-///
-/// `now_local` uses the same lexicographically sortable `YYYY-MM-DDTHH:MM`
-/// format as task dates. Past times are included so a request missed while the
+/// Finds risk/due task-level triggers whose time has arrived and that have not
+/// already produced an automatic run for that exact time. Past times are
+/// included so a request missed while sleeping fires on the next tick.
 pub fn due_ai_triggers(snapshot: &AppSnapshot, now_local: &str) -> Vec<DueAiTrigger> {
     let mut triggers = Vec::new();
     for todo in &snapshot.todos {
@@ -446,6 +406,7 @@ pub fn due_ai_triggers(snapshot: &AppSnapshot, now_local: &str) -> Vec<DueAiTrig
             };
             let already_triggered = snapshot.ai_runs.iter().any(|run| {
                 run.todo_id == todo.id
+                    && run.target_kind == AiRunTarget::Task
                     && run.trigger == trigger
                     && run.source == AiRunSource::Trigger
                     && run.scheduled_for.as_deref() == Some(scheduled_for)
@@ -460,31 +421,6 @@ pub fn due_ai_triggers(snapshot: &AppSnapshot, now_local: &str) -> Vec<DueAiTrig
                 prompt: action.prompt.clone(),
             });
         }
-        if let Some(action) = snapshot.ai_actions.iter().find(|action| {
-            action.todo_id == todo.id
-                && action.trigger == AiTrigger::Repeat
-                && action.enabled
-                && !action.prompt.trim().is_empty()
-        }) {
-            if let Some(schedule) = AiRepeatSchedule::from_action(action) {
-                if let Some(scheduled_for) = latest_ai_repeat_slot(&schedule, now_local) {
-                    let already_triggered = snapshot.ai_runs.iter().any(|run| {
-                        run.todo_id == todo.id
-                            && run.trigger == AiTrigger::Repeat
-                            && run.source == AiRunSource::Trigger
-                            && run.scheduled_for.as_deref() == Some(scheduled_for.as_str())
-                    });
-                    if !already_triggered {
-                        triggers.push(DueAiTrigger {
-                            todo_id: todo.id,
-                            trigger: AiTrigger::Repeat,
-                            scheduled_for,
-                            prompt: action.prompt.clone(),
-                        });
-                    }
-                }
-            }
-        }
     }
     triggers.sort_by(|left, right| {
         left.scheduled_for
@@ -495,7 +431,7 @@ pub fn due_ai_triggers(snapshot: &AppSnapshot, now_local: &str) -> Vec<DueAiTrig
     triggers
 }
 
-/// Latest run for a task and trigger regardless of its status.
+/// Latest task-level run for a task and trigger regardless of its status.
 pub fn latest_ai_run(
     snapshot: &AppSnapshot,
     todo_id: i64,
@@ -504,7 +440,11 @@ pub fn latest_ai_run(
     snapshot
         .ai_runs
         .iter()
-        .filter(|run| run.todo_id == todo_id && run.trigger == trigger)
+        .filter(|run| {
+            run.todo_id == todo_id
+                && run.target_kind == AiRunTarget::Task
+                && run.trigger == trigger
+        })
         .max_by_key(|run| (run.created_at, run.id))
 }
 
@@ -536,19 +476,35 @@ mod tests {
             trigger,
             enabled,
             prompt: format!("{} prompt", trigger.as_str()),
-            repeat_start: None,
-            repeat_end: None,
-            interval_minutes: None,
             updated_at: 0,
         }
     }
 
-    fn repeat_action(todo_id: i64, enabled: bool) -> TaskAiAction {
-        TaskAiAction {
-            repeat_start: Some("2026-12-18T09:00".into()),
-            repeat_end: Some("2026-12-18T10:00".into()),
-            interval_minutes: Some(30),
-            ..action(todo_id, AiTrigger::Repeat, enabled)
+    fn run(
+        id: i64,
+        todo_id: i64,
+        trigger: AiTrigger,
+        source: AiRunSource,
+        scheduled_for: Option<&str>,
+    ) -> TaskAiRun {
+        TaskAiRun {
+            id,
+            todo_id,
+            target_kind: AiRunTarget::Task,
+            flow_run_id: None,
+            step_id: None,
+            step_description: None,
+            trigger,
+            source,
+            scheduled_for: scheduled_for.map(str::to_string),
+            status: AiRunStatus::Succeeded,
+            prompt: "prompt".into(),
+            result: "done".into(),
+            error: String::new(),
+            agent: "codex".into(),
+            created_at: 1,
+            started_at: Some(1),
+            finished_at: Some(2),
         }
     }
 
@@ -583,21 +539,13 @@ mod tests {
         assert_eq!(triggers[0].scheduled_for, "2026-12-18T18:00");
 
         let mut with_run = data.clone();
-        with_run.ai_runs.push(TaskAiRun {
-            id: 1,
-            todo_id: 1,
-            trigger: AiTrigger::Risk,
-            source: AiRunSource::Trigger,
-            scheduled_for: Some("2026-12-18T18:00".into()),
-            status: AiRunStatus::Succeeded,
-            prompt: "risk prompt".into(),
-            result: "done".into(),
-            error: String::new(),
-            agent: "codex".into(),
-            created_at: 1,
-            started_at: Some(1),
-            finished_at: Some(2),
-        });
+        with_run.ai_runs.push(run(
+            1,
+            1,
+            AiTrigger::Risk,
+            AiRunSource::Trigger,
+            Some("2026-12-18T18:00"),
+        ));
         assert!(due_ai_triggers(&with_run, now).is_empty());
         // A later time still triggers the due action.
         let due = due_ai_triggers(&with_run, "2026-12-19T09:00");
@@ -610,21 +558,13 @@ mod tests {
         let data = snapshot(
             vec![todo(1, Some("2026-12-19T09:00"), None, false)],
             vec![action(1, AiTrigger::Due, true)],
-            vec![TaskAiRun {
-                id: 3,
-                todo_id: 1,
-                trigger: AiTrigger::Due,
-                source: AiRunSource::Manual,
-                scheduled_for: Some("2026-12-19T09:00".into()),
-                status: AiRunStatus::Succeeded,
-                prompt: "p".into(),
-                result: "r".into(),
-                error: String::new(),
-                agent: "cli".into(),
-                created_at: 1,
-                started_at: Some(1),
-                finished_at: Some(2),
-            }],
+            vec![run(
+                3,
+                1,
+                AiTrigger::Due,
+                AiRunSource::Manual,
+                Some("2026-12-19T09:00"),
+            )],
         );
         let triggers = due_ai_triggers(&data, "2026-12-19T09:05");
         assert_eq!(triggers.len(), 1);
@@ -638,136 +578,18 @@ mod tests {
         let too_long = "字".repeat(AI_PROMPT_MAX_CHARS + 1);
         assert!(clean_ai_prompt(false, &too_long).is_err());
     }
-    #[test]
-    fn repeat_slots_include_the_end_and_advance_by_interval() {
-        let schedule = AiRepeatSchedule {
-            start: "2026-12-18T09:00".into(),
-            end: "2026-12-18T10:00".into(),
-            interval_minutes: 30,
-        };
-        assert_eq!(latest_ai_repeat_slot(&schedule, "2026-12-18T08:59"), None);
-        assert_eq!(
-            latest_ai_repeat_slot(&schedule, "2026-12-18T09:00").as_deref(),
-            Some("2026-12-18T09:00")
-        );
-        assert_eq!(
-            latest_ai_repeat_slot(&schedule, "2026-12-18T09:45").as_deref(),
-            Some("2026-12-18T09:30")
-        );
-        assert_eq!(
-            latest_ai_repeat_slot(&schedule, "2026-12-18T12:00").as_deref(),
-            Some("2026-12-18T10:00")
-        );
-        assert_eq!(
-            next_ai_repeat_slot(&schedule, "2026-12-18T08:00").as_deref(),
-            Some("2026-12-18T09:00")
-        );
-        assert_eq!(
-            next_ai_repeat_slot(&schedule, "2026-12-18T09:00").as_deref(),
-            Some("2026-12-18T09:30")
-        );
-        assert_eq!(next_ai_repeat_slot(&schedule, "2026-12-18T10:00"), None);
-    }
 
     #[test]
-    fn repeat_crosses_dates_and_handles_unaligned_end() {
-        let schedule = AiRepeatSchedule {
-            start: "2026-12-31T23:30".into(),
-            end: "2027-01-01T00:45".into(),
-            interval_minutes: 30,
-        };
-        assert_eq!(
-            latest_ai_repeat_slot(&schedule, "2027-01-01T00:45").as_deref(),
-            Some("2027-01-01T00:30")
-        );
-        assert_eq!(next_ai_repeat_slot(&schedule, "2027-01-01T00:30"), None);
-    }
-
-    #[test]
-    fn repeat_due_uses_latest_slot_only_and_skips_after_run_exists() {
-        let mut data = snapshot(
-            vec![todo(1, None, None, false)],
-            vec![repeat_action(1, true)],
-            vec![],
-        );
-        let triggers = due_ai_triggers(&data, "2026-12-18T10:20");
-        assert_eq!(triggers.len(), 1);
-        assert_eq!(triggers[0].trigger, AiTrigger::Repeat);
-        assert_eq!(triggers[0].scheduled_for, "2026-12-18T10:00");
-
-        data.ai_runs.push(TaskAiRun {
-            id: 1,
-            todo_id: 1,
-            trigger: AiTrigger::Repeat,
-            source: AiRunSource::Trigger,
-            scheduled_for: Some("2026-12-18T10:00".into()),
-            status: AiRunStatus::Succeeded,
-            prompt: "repeat prompt".into(),
-            result: "done".into(),
-            error: String::new(),
-            agent: "codex".into(),
-            created_at: 1,
-            started_at: Some(1),
-            finished_at: Some(2),
-        });
-        assert!(due_ai_triggers(&data, "2026-12-18T10:20").is_empty());
-        assert!(due_ai_triggers(&data, "2026-12-18T12:00").is_empty());
-
-        data.todos[0].completed = true;
-        assert!(due_ai_triggers(&data, "2026-12-18T12:30").is_empty());
-    }
-
-    #[test]
-    fn repeat_validation_requires_complete_enabled_schedule_and_order() {
+    fn task_actions_reject_flow_only_triggers() {
         let input = TaskAiActionInput {
             enabled: true,
             prompt: "检查进展".into(),
-            repeat_start: Some("2026-12-18T09:00".into()),
-            repeat_end: Some("2026-12-18T10:00".into()),
-            interval_minutes: Some(30),
         };
-        let clean = clean_ai_action(AiTrigger::Repeat, &input).unwrap();
-        assert_eq!(clean.repeat_start.as_deref(), Some("2026-12-18T09:00"));
-        assert!(clean_ai_action(AiTrigger::Risk, &input)
-            .unwrap()
-            .repeat_start
-            .is_none());
-
-        let mut invalid = input.clone();
-        invalid.repeat_end = Some("2026-12-18T09:00".into());
-        assert!(clean_ai_action(AiTrigger::Repeat, &invalid).is_err());
-        invalid = input.clone();
-        invalid.interval_minutes = Some(0);
-        assert!(clean_ai_action(AiTrigger::Repeat, &invalid).is_err());
-        invalid = input.clone();
-        invalid.repeat_start = None;
-        assert!(clean_ai_action(AiTrigger::Repeat, &invalid).is_err());
-        invalid = input.clone();
-        invalid.enabled = false;
-        invalid.repeat_start = None;
-        assert!(clean_ai_action(AiTrigger::Repeat, &invalid).is_ok());
-
-        assert!(clean_ai_action_with_due(
-            AiTrigger::Repeat,
-            &input,
-            Some("2026-12-18T10:00"),
-        )
-        .is_ok());
-        assert!(clean_ai_action_with_due(
-            AiTrigger::Repeat,
-            &input,
-            Some("2026-12-18T09:30"),
-        )
-        .is_err());
-        let mut late_end = input.clone();
-        late_end.repeat_end = Some("2026-12-18T10:30".into());
-        assert!(clean_ai_action_with_due(
-            AiTrigger::Repeat,
-            &late_end,
-            Some("2026-12-18T10:00"),
-        )
-        .is_err());
-        assert!(clean_ai_action_with_due(AiTrigger::Repeat, &late_end, None).is_ok());
+        assert!(clean_ai_action(AiTrigger::Risk, &input).is_ok());
+        assert!(clean_ai_action(AiTrigger::Due, &input).is_ok());
+        assert!(clean_ai_action(AiTrigger::Repeat, &input).is_err());
+        assert!(clean_ai_action(AiTrigger::Step, &input).is_err());
+        assert_eq!(AiTrigger::from_task_str("repeat"), None);
+        assert_eq!(AiTrigger::from_task_str("risk"), Some(AiTrigger::Risk));
     }
-
 }

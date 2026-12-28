@@ -110,27 +110,28 @@ async fn http_transport_handles_initialize_and_tool_calls() {
     .await;
     assert!(task.contains("建议先处理法务审核") && task.contains("aiRiskAction"), "get_task missing AI result: {task}");
 
-    let repeat = post(
+    let trigger = post(
         port,
-        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"set_task_ai_action","arguments":{"taskId":1,"trigger":"repeat","enabled":true,"prompt":"定时检查进展","repeatStart":"2026-12-20T09:00","repeatEnd":"2026-12-20T18:00","intervalMinutes":30}}}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"set_flow_trigger","arguments":{"taskId":1,"enabled":true,"startAt":"2026-12-20T09:00","intervalMinutes":30,"repeatEndAt":"2026-12-20T18:00"}}}"#,
     )
     .await;
     assert!(
-        repeat.contains("repeat") && repeat.contains("定时检查进展") && repeat.contains("2026-12-20T09:00"),
-        "set_task_ai_action repeat failed: {repeat}"
+        trigger.contains("2026-12-20T09:00")
+            && trigger.contains("intervalMinutes")
+            && trigger.contains("2026-12-20T18:00"),
+        "set_flow_trigger failed: {trigger}"
     );
 
-    let repeat_task = post(
+    let triggered_flow = post(
         port,
-        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_task","arguments":{"id":1}}}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_task_flow","arguments":{"taskId":1}}}"#,
     )
     .await;
     assert!(
-        repeat_task.contains("aiRepeatAction")
-            && repeat_task.contains("intervalMinutes")
-            && repeat_task.contains("定时检查进展")
-            && repeat_task.contains("2026-12-20T18:00"),
-        "get_task missing repeat action: {repeat_task}"
+        triggered_flow.contains("trigger")
+            && triggered_flow.contains("2026-12-20T09:00")
+            && triggered_flow.contains("intervalMinutes"),
+        "get_task_flow missing trigger: {triggered_flow}"
     );
 
     // Task steps: read, create, update and delete flow steps.
@@ -161,7 +162,7 @@ async fn http_transport_handles_initialize_and_tool_calls() {
     let updated_step = post(
         port,
         &format!(
-            r#"{{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{{"name":"update_step","arguments":{{"taskId":1,"nodeId":"{step_id}","description":"需求梳理完成","done":true,"aiEnabled":true,"aiTrigger":"manual","aiPrompt":"整理需求清单"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{{"name":"update_step","arguments":{{"taskId":1,"nodeId":"{step_id}","description":"需求梳理完成","done":true,"aiEnabled":true,"aiTrigger":"enter","aiPrompt":"整理需求清单","aiAutoComplete":true}}}}}}"#
         ),
     )
     .await;
@@ -178,14 +179,37 @@ async fn http_transport_handles_initialize_and_tool_calls() {
         assert!(step.ai.as_ref().is_some_and(|ai| ai.enabled && ai.prompt == "整理需求清单"));
     }
 
+    let started_flow = post(
+        port,
+        r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"run_task_flow","arguments":{"taskId":1}}}"#,
+    )
+    .await;
+    assert!(
+        started_flow.contains("waiting") && started_flow.contains("runs"),
+        "run_task_flow failed: {started_flow}"
+    );
+    {
+        let db = db_handle.lock().unwrap();
+        let snapshot = db.snapshot().unwrap();
+        let flow_run = snapshot.flow_runs.last().expect("flow run instance");
+        assert_eq!(flow_run.state.current.as_deref(), Some(step_id.as_str()));
+        let step_run = snapshot
+            .ai_runs
+            .iter()
+            .find(|run| run.flow_run_id == Some(flow_run.id))
+            .expect("enter step AI run");
+        assert_eq!(step_run.step_id.as_deref(), Some(step_id.as_str()));
+        assert_eq!(step_run.prompt, "整理需求清单");
+    }
+
     let deleted_step = post(
         port,
         &format!(
-            r#"{{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{{"name":"delete_step","arguments":{{"taskId":1,"nodeId":"{step_id}"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{{"name":"delete_step","arguments":{{"taskId":1,"nodeId":"{step_id}"}}}}}}"#
         ),
     )
     .await;
-    assert!(!deleted_step.contains("需求梳理完成"), "delete_step failed: {deleted_step}");
+    assert!(deleted_step.contains("stepCount"), "delete_step failed: {deleted_step}");
     {
         let db = db_handle.lock().unwrap();
         let snapshot = db.snapshot().unwrap();

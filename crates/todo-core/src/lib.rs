@@ -226,6 +226,9 @@ pub struct AppSnapshot {
     /// Per-task step/branch/loop flows and progress settings.
     #[serde(default)]
     pub flows: Vec<TaskFlowRecord>,
+    /// Flow run instances started by triggers or manually.
+    #[serde(default)]
+    pub flow_runs: Vec<TaskFlowRun>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

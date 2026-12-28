@@ -373,13 +373,54 @@ pub async fn save_task_flow(input: TaskFlowInput) -> Result<AppSnapshot, String>
     call("save_task_flow", json!({ "input": input })).await
 }
 
-/// Runs the AI action configured on a process step.
+/// Runs the AI action configured on the current step of the active flow run.
 pub async fn run_step_ai_action(todo_id: i64, node_id: String) -> Result<AppSnapshot, String> {
     call(
         "run_step_ai_action",
         json!({ "todoId": todo_id, "nodeId": node_id }),
     )
     .await
+}
+
+/// Starts a manual flow run instance for a task.
+pub async fn run_task_flow(todo_id: i64) -> Result<AppSnapshot, String> {
+    call("run_task_flow", json!({ "todoId": todo_id })).await
+}
+
+/// Completes the active step of a flow run instance.
+pub async fn complete_flow_step(flow_run_id: i64, step_id: String) -> Result<AppSnapshot, String> {
+    call(
+        "complete_flow_step",
+        json!({ "flowRunId": flow_run_id, "stepId": step_id }),
+    )
+    .await
+}
+
+/// Marks the active step of a flow run instance as failed.
+pub async fn fail_flow_step(flow_run_id: i64, step_id: String) -> Result<AppSnapshot, String> {
+    call(
+        "fail_flow_step",
+        json!({ "flowRunId": flow_run_id, "stepId": step_id }),
+    )
+    .await
+}
+
+/// Chooses a branch at the active decision of a flow run instance.
+pub async fn choose_flow_branch(
+    flow_run_id: i64,
+    decision_id: String,
+    branch_id: String,
+) -> Result<AppSnapshot, String> {
+    call(
+        "choose_flow_branch",
+        json!({ "flowRunId": flow_run_id, "decisionId": decision_id, "branchId": branch_id }),
+    )
+    .await
+}
+
+/// Cancels an unfinished flow run instance.
+pub async fn cancel_flow_run(flow_run_id: i64) -> Result<AppSnapshot, String> {
+    call("cancel_flow_run", json!({ "flowRunId": flow_run_id })).await
 }
 
 pub async fn ai_detect_agents() -> Result<Vec<AiAgentInfo>, String> {

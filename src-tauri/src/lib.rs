@@ -267,33 +267,75 @@ fn save_task_flow(
     with_db(&state, |db| db.save_task_flow(input))
 }
 
-/// Executes the AI action configured on one process step by creating a manual
-/// AI run with the step's prompt, then letting the existing AI runner pick it up.
+/// Executes the AI action configured on the current step of the active flow
+/// run instance, then lets the AI runner pick the new step run up.
 #[tauri::command]
 fn run_step_ai_action(
     state: State<'_, AppState>,
     todo_id: i64,
     node_id: String,
 ) -> Result<AppSnapshot, String> {
-    let prompt = {
-        let snapshot = with_db(&state, |db| db.snapshot())?;
-        snapshot
-            .flows
-            .iter()
-            .find(|record| record.todo_id == todo_id)
-            .and_then(|record| record.flow.node(&node_id))
-            .and_then(|node| node.ai.as_ref())
-            .filter(|ai| ai.enabled && !ai.prompt.trim().is_empty())
-            .map(|ai| ai.prompt.trim().to_string())
-            .ok_or_else(|| super_todo_core::t("error.ai.step_missing").to_string())?
-    };
+    with_db(&state, |db| db.run_step_ai_action(todo_id, &node_id))?;
+    #[cfg(desktop)]
+    ai_actions::tick_state(&state);
+    with_db(&state, |db| db.snapshot())
+}
+
+/// Starts a manual flow run instance for a task.
+#[tauri::command]
+fn run_task_flow(state: State<'_, AppState>, todo_id: i64) -> Result<AppSnapshot, String> {
+    with_db(&state, |db| db.run_task_flow(todo_id))?;
+    #[cfg(desktop)]
+    ai_actions::tick_state(&state);
+    with_db(&state, |db| db.snapshot())
+}
+
+/// Completes the active step of a flow run instance.
+#[tauri::command]
+fn complete_flow_step(
+    state: State<'_, AppState>,
+    flow_run_id: i64,
+    step_id: String,
+) -> Result<AppSnapshot, String> {
+    with_db(&state, |db| db.complete_flow_step(flow_run_id, &step_id))?;
+    #[cfg(desktop)]
+    ai_actions::tick_state(&state);
+    with_db(&state, |db| db.snapshot())
+}
+
+/// Marks the active step of a flow run instance as failed.
+#[tauri::command]
+fn fail_flow_step(
+    state: State<'_, AppState>,
+    flow_run_id: i64,
+    step_id: String,
+) -> Result<AppSnapshot, String> {
+    with_db(&state, |db| db.fail_flow_step(flow_run_id, &step_id))?;
+    #[cfg(desktop)]
+    ai_actions::tick_state(&state);
+    with_db(&state, |db| db.snapshot())
+}
+
+/// Chooses a branch at the active decision node of a flow run instance.
+#[tauri::command]
+fn choose_flow_branch(
+    state: State<'_, AppState>,
+    flow_run_id: i64,
+    decision_id: String,
+    branch_id: String,
+) -> Result<AppSnapshot, String> {
     with_db(&state, |db| {
-        db.create_ai_run(todo_id, AiTrigger::Step, AiRunSource::Manual, None, prompt)?;
-        db.snapshot()
+        db.choose_flow_branch(flow_run_id, &decision_id, &branch_id)
     })?;
     #[cfg(desktop)]
     ai_actions::tick_state(&state);
     with_db(&state, |db| db.snapshot())
+}
+
+/// Cancels an unfinished flow run instance.
+#[tauri::command]
+fn cancel_flow_run(state: State<'_, AppState>, flow_run_id: i64) -> Result<AppSnapshot, String> {
+    with_db(&state, |db| db.cancel_flow_run(flow_run_id))
 }
 
 #[tauri::command]
@@ -749,7 +791,7 @@ fn run_task_ai_action(
     todo_id: i64,
     trigger: String,
 ) -> Result<AppSnapshot, String> {
-    let trigger = AiTrigger::from_str(&trigger)
+    let trigger = AiTrigger::from_task_str(&trigger)
         .ok_or_else(|| super_todo_core::t("error.ai.invalid_trigger").to_string())?;
     with_db(&state, |db| {
         let snapshot = db.snapshot()?;
@@ -1102,6 +1144,11 @@ pub fn run() {
             run_task_ai_action,
             save_task_flow,
             run_step_ai_action,
+            run_task_flow,
+            complete_flow_step,
+            fail_flow_step,
+            choose_flow_branch,
+            cancel_flow_run,
             ai_detect_agents,
             ai_list_models,
             ai_list_all_models,
