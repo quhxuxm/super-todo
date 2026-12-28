@@ -1277,7 +1277,7 @@ impl TodoMcpServer {
 
     #[tool(
         name = "update_step",
-        description = "Modify a step: description, completion, or its AI action (enabled/trigger/prompt)."
+        description = "Modify a step: description, completion, or its AI action (enabled/prompt/auto-complete; AI runs when entering the step)."
     )]
     async fn update_step(&self, Parameters(args): Parameters<UpdateStepArgs>) -> Result<CallToolResult, ErrorData> {
         let view = self.mutate(|db| {
@@ -1300,34 +1300,23 @@ impl TodoMcpServer {
                 if let Some(done) = args.done {
                     node.done = done;
                 }
-                let trigger = match &args.ai_trigger {
-                    Some(value) => Some(
-                        StepAiTrigger::from_str(value)
-                            .ok_or_else(|| format!("unknown step AI trigger: {value}"))?,
-                    ),
-                    None => None,
-                };
                 if args.ai_enabled.is_some()
-                    || trigger.is_some()
+                    || args.ai_trigger.is_some()
                     || args.ai_prompt.is_some()
                     || args.ai_auto_complete.is_some()
                 {
                     let ai = node.ai.get_or_insert_with(StepAiAction::default);
-                    if let Some(enabled) = args.ai_enabled {
-                        ai.enabled = enabled;
-                    }
-                    if let Some(trigger) = trigger {
-                        ai.trigger = trigger;
-                    }
+                    ai.trigger = StepAiTrigger::Enter;
                     if let Some(prompt) = &args.ai_prompt {
                         ai.prompt = prompt.clone();
                     }
                     if let Some(auto_complete) = args.ai_auto_complete {
                         ai.auto_complete = auto_complete;
                     }
-                    if ai.enabled && ai.prompt.trim().is_empty() {
+                    if args.ai_enabled == Some(true) && ai.prompt.trim().is_empty() {
                         return Err(super_todo_core::t("error.ai.prompt_empty").to_string());
                     }
+                    ai.enabled = !ai.prompt.trim().is_empty();
                 }
             }
             save_flow_record(db, &record)?;

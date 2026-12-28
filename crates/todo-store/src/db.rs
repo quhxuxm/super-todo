@@ -1761,7 +1761,13 @@ impl Database {
         let mut records = Vec::new();
         for row in rows {
             let (todo_id, mode, manual_progress, json, trigger_json, updated_at) = row.map_err(db_error)?;
-            let flow: TaskFlow = serde_json::from_str(&json).unwrap_or_default();
+            let mut flow: TaskFlow = serde_json::from_str(&json).unwrap_or_default();
+            for node in flow.nodes.iter_mut() {
+                if let Some(ai) = node.ai.as_mut() {
+                    ai.enabled = !ai.prompt.trim().is_empty();
+                    ai.trigger = StepAiTrigger::Enter;
+                }
+            }
             let trigger: FlowTrigger = serde_json::from_str(&trigger_json).unwrap_or_default();
             records.push(TaskFlowRecord {
                 todo_id,
@@ -1979,7 +1985,7 @@ impl Database {
         let Some(ai) = node
             .ai
             .as_ref()
-            .filter(|ai| ai.enabled && !ai.prompt.trim().is_empty())
+            .filter(|ai| !ai.prompt.trim().is_empty())
         else {
             return Err(t("error.ai.step_missing").to_string());
         };
@@ -2583,13 +2589,16 @@ fn apply_flow_outcome_tx(
     )
     .map_err(db_error)?;
     for event in &outcome.events {
+        if event.trigger != StepAiTrigger::Enter {
+            continue;
+        }
         let Some(node) = flow.node(&event.step_id) else {
             continue;
         };
         let Some(ai) = node
             .ai
             .as_ref()
-            .filter(|ai| ai.enabled && ai.trigger == event.trigger && !ai.prompt.trim().is_empty())
+            .filter(|ai| !ai.prompt.trim().is_empty())
         else {
             continue;
         };
@@ -2599,7 +2608,7 @@ fn apply_flow_outcome_tx(
             flow_run_id,
             &event.step_id,
             &node.description,
-            step_trigger_to_ai(event.trigger),
+            step_trigger_to_ai(StepAiTrigger::Enter),
             AiRunSource::Trigger,
             ai.prompt.trim(),
             now,
@@ -3929,8 +3938,8 @@ mod tests {
         });
         flow.node_mut("s2").unwrap().ai = Some(StepAiAction {
             enabled: true,
-            trigger: StepAiTrigger::Complete,
-            prompt: "完成第二步时总结".into(),
+            trigger: StepAiTrigger::Enter,
+            prompt: "进入第二步时总结".into(),
             auto_complete: false,
         });
         flow
@@ -3992,33 +4001,36 @@ mod tests {
             Some("2026-12-18T09:30")
         );
 
-        // Completing s1 advances to s2 and does not create a complete run for s1
-        // (its AI action is configured for enter only).
+        // Completing s1 advances to s2, which triggers s2's AI action on entry.
         let snapshot = db.complete_flow_step(run.id, "s1").unwrap();
         let updated = snapshot.flow_runs.iter().find(|r| r.id == run.id).unwrap();
         assert_eq!(updated.status, FlowRunStatus::Waiting);
         assert_eq!(updated.state.current.as_deref(), Some("s2"));
+        let step_runs: Vec<_> = snapshot
+            .ai_runs
+            .iter()
+            .filter(|item| item.target_kind == AiRunTarget::Step && item.flow_run_id == Some(run.id))
+            .collect();
+        assert_eq!(step_runs.len(), 2);
+        let s2_run = step_runs
+            .iter()
+            .find(|item| item.step_id.as_deref() == Some("s2"))
+            .expect("entering s2 creates its step AI run");
+        assert_eq!(s2_run.trigger, AiTrigger::Enter);
+        assert_eq!(s2_run.prompt, "进入第二步时总结");
+
+        // Completing s2 finishes the instance without another AI run.
+        let snapshot = db.complete_flow_step(run.id, "s2").unwrap();
+        let updated = snapshot.flow_runs.iter().find(|r| r.id == run.id).unwrap();
+        assert_eq!(updated.status, FlowRunStatus::Completed);
         assert_eq!(
             snapshot
                 .ai_runs
                 .iter()
-                .filter(|item| item.target_kind == AiRunTarget::Step)
+                .filter(|item| item.target_kind == AiRunTarget::Step && item.flow_run_id == Some(run.id))
                 .count(),
-            1
+            2
         );
-
-        // Completing s2 triggers its complete AI action and finishes the instance.
-        let snapshot = db.complete_flow_step(run.id, "s2").unwrap();
-        let updated = snapshot.flow_runs.iter().find(|r| r.id == run.id).unwrap();
-        assert_eq!(updated.status, FlowRunStatus::Completed);
-        let complete_run = snapshot
-            .ai_runs
-            .iter()
-            .find(|item| item.trigger == AiTrigger::Complete)
-            .expect("complete event creates a step AI run");
-        assert_eq!(complete_run.flow_run_id, Some(run.id));
-        assert_eq!(complete_run.step_id.as_deref(), Some("s2"));
-        assert_eq!(complete_run.prompt, "完成第二步时总结");
 
         // A new slot can start a fresh instance once the previous one completed.
         assert!(db.start_flow_run_at(task_id, "2026-12-18T10:00").unwrap());
@@ -4069,7 +4081,7 @@ mod tests {
         ]);
         flow.node_mut("s3").unwrap().ai = Some(StepAiAction {
             enabled: true,
-            trigger: StepAiTrigger::Fail,
+            trigger: StepAiTrigger::Enter,
             prompt: "发布失败时分析原因".into(),
             auto_complete: false,
         });
@@ -4093,26 +4105,35 @@ mod tests {
         let run = &snapshot.flow_runs[0];
         assert_eq!(run.status, FlowRunStatus::Waiting);
         assert_eq!(run.state.current.as_deref(), Some("s3"));
-        let snapshot = db.fail_flow_step(run_id, "s3").unwrap();
-        let run = &snapshot.flow_runs[0];
-        assert_eq!(run.status, FlowRunStatus::Failed);
         assert!(snapshot
             .ai_runs
             .iter()
             .any(|item| item.target_kind == AiRunTarget::Step
-                && item.trigger == AiTrigger::Fail
+                && item.trigger == AiTrigger::Enter
                 && item.step_id.as_deref() == Some("s3")));
+        let snapshot = db.fail_flow_step(run_id, "s3").unwrap();
+        let run = &snapshot.flow_runs[0];
+        assert_eq!(run.status, FlowRunStatus::Failed);
+        assert_eq!(
+            snapshot
+                .ai_runs
+                .iter()
+                .filter(|item| item.target_kind == AiRunTarget::Step
+                    && item.step_id.as_deref() == Some("s3"))
+                .count(),
+            1
+        );
     }
 
     #[test]
-    fn manual_step_ai_run_and_auto_complete_advance_the_flow() {
+    fn step_ai_runs_on_enter_and_auto_complete_advances_the_flow() {
         use super_todo_core::{starter_flow, StepAiAction, StepAiTrigger};
         let mut db = Database::open_in_memory().unwrap();
         let task_id = create_task(&mut db, "自动完成流程");
         let mut flow = starter_flow("自动步骤", "s1");
         flow.node_mut("s1").unwrap().ai = Some(StepAiAction {
             enabled: true,
-            trigger: StepAiTrigger::Manual,
+            trigger: StepAiTrigger::Enter,
             prompt: "整理结论".into(),
             auto_complete: true,
         });
@@ -4124,17 +4145,18 @@ mod tests {
             trigger: FlowTrigger::default(),
         })
         .unwrap();
-        assert!(db.run_step_ai_action(task_id, "s1").is_err());
         let snapshot = db.run_task_flow(task_id).unwrap();
         let flow_run_id = snapshot.flow_runs[0].id;
-        assert!(snapshot.ai_runs.is_empty());
-
-        let snapshot = db.run_step_ai_action(task_id, "s1").unwrap();
-        let step_run = snapshot.ai_runs[0].clone();
-        assert_eq!(step_run.target_kind, AiRunTarget::Step);
-        assert_eq!(step_run.trigger, AiTrigger::Manual);
-        assert_eq!(step_run.source, AiRunSource::Manual);
+        let step_run = snapshot
+            .ai_runs
+            .iter()
+            .find(|item| item.target_kind == AiRunTarget::Step)
+            .cloned()
+            .expect("entering the step creates its AI run");
+        assert_eq!(step_run.trigger, AiTrigger::Enter);
+        assert_eq!(step_run.source, AiRunSource::Trigger);
         assert_eq!(step_run.flow_run_id, Some(flow_run_id));
+        assert_eq!(step_run.prompt, "整理结论");
         db.claim_ai_run(step_run.id, "codex").unwrap();
         db.finish_ai_run(
             step_run.id,

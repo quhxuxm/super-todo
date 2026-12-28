@@ -282,7 +282,7 @@ impl TaskFlow {
 
     pub fn ai_step_count(&self) -> usize {
         self.step_nodes()
-            .filter(|node| node.ai.as_ref().is_some_and(|ai| ai.enabled && !ai.prompt.trim().is_empty()))
+            .filter(|node| node.ai.as_ref().is_some_and(|ai| !ai.prompt.trim().is_empty()))
             .count()
     }
 
@@ -1171,8 +1171,8 @@ pub fn clean_flow(flow: &TaskFlow) -> Result<TaskFlow, String> {
                         return Err(crate::t("error.ai.prompt_empty").to_string());
                     }
                     Some(StepAiAction {
-                        enabled: ai.enabled,
-                        trigger: ai.trigger,
+                        enabled: !prompt.is_empty(),
+                        trigger: StepAiTrigger::Enter,
                         prompt: prompt.to_string(),
                         auto_complete: ai.auto_complete,
                     })

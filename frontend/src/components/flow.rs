@@ -3859,16 +3859,15 @@ fn FlowNodeInspector(
 
     let ai_mutate = {
         let id = id.clone();
-        move |enabled: bool,
-              trigger: StepAiTrigger,
-              prompt: String,
-              auto_complete: bool| {
+        move |prompt: String, auto_complete: bool| {
+            let prompt = live_text(&prompt, STEP_AI_PROMPT_MAX_CHARS);
+            let enabled = !prompt.trim().is_empty();
             apply_mutation(todo_id, draft, &id, on_save, move |rec, nid| {
                 if let Some(node) = rec.flow.node_mut(nid) {
                     let action = node.ai.get_or_insert_with(StepAiAction::default);
                     action.enabled = enabled;
-                    action.trigger = trigger;
-                    action.prompt = live_text(&prompt, STEP_AI_PROMPT_MAX_CHARS);
+                    action.trigger = StepAiTrigger::Enter;
+                    action.prompt = prompt;
                     action.auto_complete = auto_complete;
                 }
             });
@@ -3952,68 +3951,17 @@ fn FlowNodeInspector(
             }
             div { class: "flow-subhead",
                 span { {t("flow.inspector.ai")} }
-                label { class: "flow-toggle",
-                    input {
-                        r#type: "checkbox",
-                        checked: ai.enabled,
-                        onchange: {
-                            let ai_mutate = ai_mutate.clone();
-                            let prompt = ai.prompt.clone();
-                            let trigger = ai.trigger;
-                            let auto_complete = ai.auto_complete;
-                            move |event| {
-                                ai_mutate(event.checked(), trigger, prompt.clone(), auto_complete)
-                            }
-                        }
-                    }
-                    {t("flow.inspector.ai_enable")}
-                }
             }
             div { class: "flow-inspector-box",
-                div { class: "flow-field",
-                    label { {t("flow.inspector.ai_trigger")} }
-                    div { class: "flow-seg", role: "group", aria_label: t("flow.inspector.ai_trigger"),
-                        for option in StepAiTrigger::ALL {
-                            {
-                                let key = match option {
-                                    StepAiTrigger::Enter => "flow.step_ai.enter",
-                                    StepAiTrigger::Complete => "flow.step_ai.complete",
-                                    StepAiTrigger::Fail => "flow.step_ai.fail",
-                                    StepAiTrigger::Manual => "flow.step_ai.manual",
-                                };
-                                let selected = ai.trigger == option;
-                                rsx! {
-                                    button {
-                                        key: "{key}",
-                                        r#type: "button",
-                                        class: if selected { "on" } else { "" },
-                                        onclick: {
-                                            let ai_mutate = ai_mutate.clone();
-                                            let enabled = ai.enabled;
-                                            let prompt = ai.prompt.clone();
-                                            let auto_complete = ai.auto_complete;
-                                            move |_| {
-                                                ai_mutate(enabled, option, prompt.clone(), auto_complete)
-                                            }
-                                        },
-                                        {t(key)}
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
                 div { class: "flow-field",
                     label { {t("flow.inspector.ai_prompt")} }
                     textarea {
                         maxlength: "{STEP_AI_PROMPT_MAX_CHARS}",
                         oninput: {
                             let ai_mutate = ai_mutate.clone();
-                            let enabled = ai.enabled;
-                            let trigger = ai.trigger;
                             let auto_complete = ai.auto_complete;
                             move |event| {
-                                ai_mutate(enabled, trigger, event.value(), auto_complete)
+                                ai_mutate(event.value(), auto_complete)
                             }
                         },
                         "{ai.prompt}"
@@ -4025,11 +3973,9 @@ fn FlowNodeInspector(
                         checked: ai.auto_complete,
                         onchange: {
                             let ai_mutate = ai_mutate.clone();
-                            let enabled = ai.enabled;
-                            let trigger = ai.trigger;
                             let prompt = ai.prompt.clone();
                             move |event| {
-                                ai_mutate(enabled, trigger, prompt.clone(), event.checked())
+                                ai_mutate(prompt.clone(), event.checked())
                             }
                         }
                     }
@@ -4037,7 +3983,7 @@ fn FlowNodeInspector(
                 }
                 button {
                     r#type: "button", class: "flow-tool",
-                    disabled: !ai.enabled || ai.prompt.trim().is_empty(),
+                    disabled: ai.prompt.trim().is_empty(),
                     onclick: {
                         let run_id = id.clone();
                         move |_| on_run_ai.call(run_id.clone())
