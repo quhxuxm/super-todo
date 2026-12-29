@@ -6,6 +6,7 @@
 #[cfg(all(desktop, not(target_os = "macos")))]
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicI32, Ordering};
 #[cfg(not(target_os = "macos"))]
 use std::sync::Mutex;
 #[cfg(all(desktop, not(target_os = "macos")))]
@@ -121,6 +122,60 @@ pub fn compute_plans(snapshot: &AppSnapshot, now: time::OffsetDateTime) -> Vec<N
     }
     plans.sort_by_key(|plan| (plan.at, plan.id));
     plans
+}
+
+/// Immediate notification shown when a flow's AI execution finishes.
+/// `body` carries the execution result (or the failure reason).
+static RESULT_NOTIFICATION_ID: AtomicI32 = AtomicI32::new(0x4000_0000);
+
+fn next_result_notification_id() -> i32 {
+    RESULT_NOTIFICATION_ID.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff
+}
+
+/// Collapses an AI result into a single notification-friendly line.
+pub fn result_excerpt(text: &str, max_chars: usize) -> String {
+    let collapsed: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = collapsed.chars();
+    let excerpt: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{excerpt}…")
+    } else {
+        excerpt
+    }
+}
+
+pub fn notify_flow_result(app: &AppHandle, title: String, body: String) {
+    let body = result_excerpt(&body, 500);
+    if body.is_empty() {
+        return;
+    }
+    let id = next_result_notification_id();
+    #[cfg(target_os = "macos")]
+    macos::present(&format!("super-todo-ai-result-{id}"), &title, &body);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Some(notification) = app.try_state::<Notification<Wry>>() else {
+            return;
+        };
+        let mut builder = notification
+            .builder()
+            .id(id)
+            .title(title)
+            .body(body)
+            .sound("default");
+        #[cfg(target_os = "android")]
+        {
+            builder = builder.channel_id(REMINDER_CHANNEL_ID);
+        }
+        if let Err(error) = builder.show() {
+            eprintln!("[super-todo] could not show AI result notification: {error}");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let _ = app;
 }
 
 /// Tracks the notifications (and desktop timer tasks) currently scheduled so
@@ -374,6 +429,14 @@ mod tests {
         );
         assert!(plans.windows(2).all(|pair| pair[0].at <= pair[1].at));
         assert!(plans[0].body.contains("任务 1"));
+    }
+
+    #[test]
+    fn result_excerpt_collapses_whitespace_and_truncates() {
+        assert_eq!(result_excerpt("  第一行\n\n第二行  ", 100), "第一行 第二行");
+        let long = "a".repeat(12);
+        assert_eq!(result_excerpt(&long, 10), "aaaaaaaaaa…");
+        assert_eq!(result_excerpt("  ", 10), "");
     }
 
     #[test]

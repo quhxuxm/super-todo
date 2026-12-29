@@ -20,6 +20,7 @@ use super_todo_store::Database;
 use tauri::{AppHandle, Manager};
 use time::macros::format_description;
 
+use crate::notifications;
 use crate::storage::AgentInfo;
 use crate::AppState;
 
@@ -681,7 +682,7 @@ pub fn tick_state(state: &AppState) -> bool {
         .filter(|settings| settings.enabled)
         .and_then(|settings| resolve_agent(&settings.agent));
 
-    let dispatch_jobs: Vec<(i64, ResolvedAgent, String)> = {
+    let dispatch_jobs: Vec<(i64, i64, ResolvedAgent, String)> = {
         let Ok(mut db) = state.db.lock() else {
             return false;
         };
@@ -771,7 +772,7 @@ pub fn tick_state(state: &AppState) -> bool {
                 if let Ok(claimed) = db.claim_ai_run(run.id, agent.id) {
                     changed = true;
                     let prompt = build_agent_prompt(&snapshot, &claimed);
-                    jobs.push((claimed.id, agent.clone(), prompt));
+                    jobs.push((claimed.id, claimed.todo_id, agent.clone(), prompt));
                 }
             }
         }
@@ -786,11 +787,13 @@ pub fn tick_state(state: &AppState) -> bool {
         .as_ref()
         .map(|settings| settings.model.trim().to_string())
         .unwrap_or_default();
-    for (run_id, agent, prompt) in dispatch_jobs {
+    for (run_id, todo_id, agent, prompt) in dispatch_jobs {
         spawn_worker(
             state.db.clone(),
             state.data_dir.clone(),
+            state.app_handle.clone(),
             run_id,
+            todo_id,
             agent,
             prompt,
             model.clone(),
@@ -802,7 +805,9 @@ pub fn tick_state(state: &AppState) -> bool {
 fn spawn_worker(
     db: Arc<Mutex<Database>>,
     data_dir: PathBuf,
+    app_handle: Option<AppHandle>,
     run_id: i64,
+    todo_id: i64,
     agent: ResolvedAgent,
     prompt: String,
     model: String,
@@ -817,12 +822,31 @@ fn spawn_worker(
                 COMMAND_TIMEOUT,
                 &std::env::temp_dir(),
             );
-            if let Ok(mut db) = db.lock() {
-                let status = if outcome.succeeded {
+            let succeeded = outcome.succeeded;
+            let notification_body = if succeeded {
+                outcome.output.clone()
+            } else if outcome.error.trim().is_empty() {
+                outcome.output.clone()
+            } else {
+                outcome.error.clone()
+            };
+            let task_title = if let Ok(mut db) = db.lock() {
+                let status = if succeeded {
                     AiRunStatus::Succeeded
                 } else {
                     AiRunStatus::Failed
                 };
+                let title = db
+                    .snapshot()
+                    .ok()
+                    .and_then(|snapshot| {
+                        snapshot
+                            .todos
+                            .into_iter()
+                            .find(|todo| todo.id == todo_id)
+                            .map(|todo| todo.title)
+                    })
+                    .unwrap_or_default();
                 if let Err(error) = db.finish_ai_run(
                     run_id,
                     status,
@@ -832,6 +856,18 @@ fn spawn_worker(
                 ) {
                     eprintln!("[super-todo] could not store AI run result: {error}");
                 }
+                title
+            } else {
+                String::new()
+            };
+            if let Some(app) = app_handle {
+                let key = if succeeded {
+                    "notification.ai.done_title"
+                } else {
+                    "notification.ai.failed_title"
+                };
+                let title = t_args(key, &[task_title.as_str()]).to_string();
+                notifications::notify_flow_result(&app, title, notification_body);
             }
             stamp_changes(&data_dir);
         })

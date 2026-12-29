@@ -61,6 +61,41 @@ pub(super) fn setup() {
     DELEGATE.set(Some(delegate));
 }
 
+/// Delivers an immediate notification (no calendar trigger) with the flow's
+/// execution result. Requests authorization on first use if needed.
+pub(super) fn present(identifier: &str, title: &str, body: &str) {
+    if NSBundle::mainBundle().bundleIdentifier().is_none() {
+        return;
+    }
+    let identifier = NSString::from_str(identifier);
+    let title = NSString::from_str(title);
+    let body = NSString::from_str(body);
+    let completion = RcBlock::new(move |granted: Bool, error: *mut NSError| {
+        log_error(error, "申请 macOS 通知权限失败");
+        if granted.as_bool() {
+            let content = UNMutableNotificationContent::new();
+            content.setTitle(&title);
+            content.setBody(&body);
+            content.setSound(Some(&UNNotificationSound::defaultSound()));
+            let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+                &identifier,
+                &content,
+                None,
+            );
+            let done = RcBlock::new(|error: *mut NSError| {
+                log_error(error, "发送 macOS 通知失败");
+            });
+            UNUserNotificationCenter::currentNotificationCenter()
+                .addNotificationRequest_withCompletionHandler(&request, Some(&done));
+        }
+    });
+    UNUserNotificationCenter::currentNotificationCenter()
+        .requestAuthorizationWithOptions_completionHandler(
+        UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+        &completion,
+    );
+}
+
 #[derive(Default)]
 struct ScheduleState {
     desired: Vec<NotificationPlan>,
