@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use super_todo_core::{t, t_args};
 
+use crate::proxy::{self, ProxySettings};
+
 pub const DB_FILE_NAME: &str = "super-todo.db";
 const SETTINGS_FILE_NAME: &str = "app-settings.json";
 
@@ -30,6 +32,9 @@ struct StoredSettings {
     /// Legacy command template from earlier builds; migrated into `ai_agent`.
     #[serde(default)]
     ai_agent_command: Option<String>,
+    /// Application-level HTTP / SOCKS5 proxy.
+    #[serde(default)]
+    proxy: Option<ProxySettings>,
 }
 
 /// Installed AI agent discovered on this machine.
@@ -105,6 +110,7 @@ pub struct AppSettings {
     ai_agent_enabled: bool,
     ai_agent: String,
     ai_agent_model: String,
+    proxy: ProxySettings,
 }
 
 impl AppSettings {
@@ -148,6 +154,7 @@ impl AppSettings {
                 .map(|model| model.trim().to_string())
                 .filter(|model| !model.is_empty())
                 .unwrap_or_default(),
+            proxy: stored.proxy.unwrap_or_default(),
         }
     }
 
@@ -165,6 +172,29 @@ impl AppSettings {
             agent: self.ai_agent.clone(),
             model: self.ai_agent_model.clone(),
         }
+    }
+
+    pub fn proxy_settings(&self) -> ProxySettings {
+        self.proxy.clone()
+    }
+
+    pub fn set_proxy_settings(&mut self, settings: ProxySettings) -> Result<ProxySettings, String> {
+        let normalized = ProxySettings {
+            enabled: settings.enabled,
+            scheme: settings.scheme.trim().to_ascii_lowercase(),
+            host: settings.host.trim().to_string(),
+            port: settings.port,
+            username: settings.username.trim().to_string(),
+            password: settings.password.clone(),
+        };
+        normalized.url()?;
+        let previous = std::mem::replace(&mut self.proxy, normalized.clone());
+        if let Err(error) = self.persist() {
+            self.proxy = previous;
+            return Err(error);
+        }
+        proxy::configure(&normalized)?;
+        Ok(normalized)
     }
 
     pub fn set_ai_agent_settings(&mut self, settings: AiAgentSettings) -> Result<(), String> {
@@ -223,6 +253,7 @@ impl AppSettings {
             ai_agent: Some(self.ai_agent.clone()),
             ai_agent_model: Some(self.ai_agent_model.clone()),
             ai_agent_command: None,
+            proxy: Some(self.proxy.clone()),
         })
         .map_err(|error| t_args(error_key, &[error.to_string()]))?;
         let temp_path = self.path.with_extension("json.tmp");
@@ -440,5 +471,35 @@ mod tests {
         let legacy = AppSettings::load(legacy_path);
         assert_eq!(legacy.ai_agent_settings().agent, "codex");
         assert!(legacy.ai_agent_settings().enabled);
+    }
+
+    #[test]
+    fn persists_and_reloads_proxy_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = AppSettings::config_path(dir.path());
+        let mut settings = AppSettings::load(path.clone());
+        assert_eq!(settings.proxy_settings(), ProxySettings::default());
+        assert!(settings
+            .set_proxy_settings(ProxySettings {
+                enabled: true,
+                scheme: "ftp".into(),
+                host: "127.0.0.1".into(),
+                port: 7890,
+                ..Default::default()
+            })
+            .is_err());
+        let saved = ProxySettings {
+            enabled: true,
+            scheme: "socks5".into(),
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+        };
+        assert_eq!(settings.set_proxy_settings(saved.clone()).unwrap(), saved);
+        let mut reloaded = AppSettings::load(path);
+        assert_eq!(reloaded.proxy_settings(), saved);
+        // Restore global proxy state so other tests are unaffected.
+        reloaded.set_proxy_settings(ProxySettings::default()).unwrap();
     }
 }

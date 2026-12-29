@@ -231,7 +231,7 @@ fn augmented_path() -> Option<std::ffi::OsString> {
 /// whenever it starts one of these console agents in the background.
 fn agent_command(path: &Path) -> Command {
     #[cfg(windows)]
-    {
+    let mut command = {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -248,11 +248,12 @@ fn agent_command(path: &Path) -> Command {
         };
         command.creation_flags(CREATE_NO_WINDOW);
         command
-    }
+    };
     #[cfg(not(windows))]
-    {
-        Command::new(path)
-    }
+    let mut command = Command::new(path);
+
+    crate::proxy::apply_to_command(&mut command);
+    command
 }
 
 fn is_executable_file(path: &Path) -> bool {

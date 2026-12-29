@@ -150,6 +150,7 @@ pub fn Sidebar(
     today_label: String,
     sync_config: GithubSyncConfigView,
     sync_running: bool,
+    proxy_enabled: bool,
     mcp_status: McpStatus,
     theme: Theme,
     is_collapsed: bool,
@@ -163,6 +164,7 @@ pub fn Sidebar(
     on_reorder_lists: EventHandler<Vec<i64>>,
     on_open_sync: EventHandler<()>,
     on_sync_now: EventHandler<()>,
+    on_open_proxy: EventHandler<()>,
     on_open_theme: EventHandler<()>,
     on_open_language: EventHandler<()>,
     on_open_mcp: EventHandler<()>,
@@ -625,6 +627,30 @@ pub fn Sidebar(
                                 }
                                 span { class: "config-item-icon", aria_hidden: "true",
                                     Icon { name: "cloud", size: 15 }
+                                }
+                            }
+                            button {
+                                class: "config-item",
+                                r#type: "button",
+                                role: "menuitem",
+                                title: t("proxy.sidebar.tooltip"),
+                                onclick: move |_| {
+                                    config_menu.set(false);
+                                    on_open_proxy.call(());
+                                },
+                                span { class: "status-dot" }
+                                span { class: "config-item-copy",
+                                    span { class: "config-item-title", {t("proxy.sidebar.title")} }
+                                    span { class: "config-item-value",
+                                        if proxy_enabled {
+                                            {t("proxy.sidebar.on")}
+                                        } else {
+                                            {t("proxy.sidebar.off")}
+                                        }
+                                    }
+                                }
+                                span { class: "config-item-icon", aria_hidden: "true",
+                                    Icon { name: "globe", size: 15 }
                                 }
                             }
                             if !crate::api::is_mobile() {

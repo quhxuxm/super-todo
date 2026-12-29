@@ -394,6 +394,43 @@ pub async fn ai_save_agent_settings(input: AiAgentSettings) -> Result<AiAgentSet
     call("ai_save_agent_settings", json!({ "input": input })).await
 }
 
+/// Application-level HTTP / SOCKS5 proxy settings.
+#[derive(serde::Deserialize, serde::Serialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxySettings {
+    pub enabled: bool,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+}
+
+impl Default for ProxySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            scheme: "http".into(),
+            host: String::new(),
+            port: 7890,
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+}
+
+pub async fn proxy_get_settings() -> Result<ProxySettings, String> {
+    call("proxy_get_settings", json!({})).await
+}
+
+pub async fn proxy_save_settings(input: ProxySettings) -> Result<ProxySettings, String> {
+    call("proxy_save_settings", json!({ "input": input })).await
+}
+
+pub async fn proxy_test(input: ProxySettings) -> Result<(), String> {
+    call_void("proxy_test", json!({ "input": input })).await
+}
+
 /// Returns the current and configured SQLite storage folders.
 pub async fn sqlite_get_location() -> Result<SqliteLocation, String> {
     call("sqlite_get_location", json!({})).await

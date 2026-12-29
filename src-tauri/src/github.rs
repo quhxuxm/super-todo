@@ -389,10 +389,14 @@ fn repository_payload<'a>(
 }
 
 pub fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .user_agent(format!("SuperTodo/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(45))
+        .timeout(Duration::from_secs(45));
+    if let Some(proxy) = crate::proxy::reqwest_proxy()? {
+        builder = builder.proxy(proxy);
+    }
+    builder
         .build()
         .map_err(|error| t_args("github.client.init_failed", &[error.to_string()]))
 }

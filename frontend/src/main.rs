@@ -30,6 +30,7 @@ use components::modals::{
     ListFormValues, ModalHost, ModalState, Toast, ToastTone, ToastView, UndoAction,
 };
 use components::project_menu::{ProjectDialogMode, ProjectListDialog, ProjectPicker};
+use components::proxy_modal::ProxyModal;
 use components::sidebar::{
     load_pinned_projects, save_pinned_projects, save_sidebar_collapsed, sidebar_collapsed, Sidebar,
 };
@@ -269,6 +270,13 @@ fn App() -> Element {
     let mut storage_location = use_signal(|| None::<api::SqliteLocation>);
     let mut storage_busy = use_signal(|| false);
     let mut storage_error = use_signal(|| None::<String>);
+    // HTTP / SOCKS5 proxy for all outbound connections.
+    let mut proxy_modal_open = use_signal(|| false);
+    let mut proxy_settings = use_signal(api::ProxySettings::default);
+    let mut proxy_busy = use_signal(|| false);
+    let mut proxy_testing = use_signal(|| false);
+    let mut proxy_error = use_signal(|| None::<String>);
+    let mut proxy_test_ok = use_signal(|| false);
     let mut sync_modal_error = use_signal(|| None::<String>);
     let mut sync_saving = use_signal(|| false);
     let sync_running = use_signal(|| false);
@@ -332,6 +340,9 @@ fn App() -> Element {
             }
             if let Ok(location) = api::sqlite_get_location().await {
                 storage_location.set(Some(location));
+            }
+            if let Ok(settings) = api::proxy_get_settings().await {
+                proxy_settings.set(settings);
             }
             if let Ok(version) = api::app_version().await {
                 app_version.set(version);
@@ -630,6 +641,57 @@ fn App() -> Element {
                 Err(message) => storage_error.set(Some(message)),
             }
             storage_busy.set(false);
+        });
+    };
+
+    let open_proxy_modal = move |_| {
+        if api::is_mobile() {
+            return;
+        }
+        proxy_error.set(None);
+        proxy_test_ok.set(false);
+        proxy_modal_open.set(true);
+        spawn(async move {
+            match api::proxy_get_settings().await {
+                Ok(settings) => proxy_settings.set(settings),
+                Err(message) => proxy_error.set(Some(message)),
+            }
+        });
+    };
+
+    let save_proxy_settings = move |input: api::ProxySettings| {
+        if proxy_busy() || proxy_testing() {
+            return;
+        }
+        proxy_busy.set(true);
+        proxy_error.set(None);
+        proxy_test_ok.set(false);
+        spawn(async move {
+            match api::proxy_save_settings(input).await {
+                Ok(saved) => {
+                    proxy_settings.set(saved);
+                    proxy_modal_open.set(false);
+                    toast_now(toast, t("proxy.saved"), ToastTone::Success);
+                }
+                Err(message) => proxy_error.set(Some(message)),
+            }
+            proxy_busy.set(false);
+        });
+    };
+
+    let test_proxy_settings = move |input: api::ProxySettings| {
+        if proxy_busy() || proxy_testing() {
+            return;
+        }
+        proxy_testing.set(true);
+        proxy_error.set(None);
+        proxy_test_ok.set(false);
+        spawn(async move {
+            match api::proxy_test(input).await {
+                Ok(()) => proxy_test_ok.set(true),
+                Err(message) => proxy_error.set(Some(message)),
+            }
+            proxy_testing.set(false);
         });
     };
 
@@ -1324,6 +1386,7 @@ fn App() -> Element {
     let mcp_modal_open_value = !api::is_mobile() && mcp_modal_open();
     let update_modal_open_value = !api::is_mobile() && update_modal_open();
     let storage_modal_open_value = !api::is_mobile() && storage_modal_open();
+    let proxy_modal_open_value = !api::is_mobile() && proxy_modal_open();
 
     let lists = snapshot_value
         .as_ref()
@@ -1416,7 +1479,8 @@ fn App() -> Element {
         || language_modal_open_value
         || mcp_modal_open_value
         || update_modal_open_value
-        || storage_modal_open_value;
+        || storage_modal_open_value
+        || proxy_modal_open_value;
     let show_list_in_rows = !matches!(normalized_view, View::List(_));
     let placeholder = match &normalized_view {
         View::Today => tr("为今天添加一件小事…", "Add something for today…"),
@@ -1540,6 +1604,7 @@ fn App() -> Element {
                     today_label: today_text.clone(),
                     sync_config: sync_config(),
                     sync_running: sync_running(),
+                    proxy_enabled: proxy_settings().enabled,
                     mcp_status: mcp_status(),
                     theme: theme(),
                     is_collapsed: sidebar_preference && !sidebar_temporarily_open,
@@ -1587,6 +1652,7 @@ fn App() -> Element {
                         load_agent_models(());
                     },
                     on_open_storage: open_storage_modal,
+                    on_open_proxy: open_proxy_modal,
                     on_open_update: open_update_modal,
                 }
 
@@ -2132,6 +2198,23 @@ fn App() -> Element {
                                 storage_error.set(None);
                             },
                         }
+                    }
+                }
+
+                if proxy_modal_open_value {
+                    ProxyModal {
+                        settings: proxy_settings(),
+                        busy: proxy_busy(),
+                        testing: proxy_testing(),
+                        error: proxy_error(),
+                        test_ok: proxy_test_ok(),
+                        on_save: save_proxy_settings,
+                        on_test: test_proxy_settings,
+                        on_close: move |_| {
+                            proxy_modal_open.set(false);
+                            proxy_error.set(None);
+                            proxy_test_ok.set(false);
+                        },
                     }
                 }
 

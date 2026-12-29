@@ -19,6 +19,7 @@ mod github;
 #[cfg(test)]
 mod ipc_tests;
 mod notifications;
+mod proxy;
 #[cfg_attr(mobile, allow(dead_code))]
 mod storage;
 #[cfg(desktop)]
@@ -817,6 +818,34 @@ fn ai_save_agent_settings(
     Ok(settings.ai_agent_settings())
 }
 
+// ---------------------------------------------------------------- proxy
+
+#[tauri::command]
+fn proxy_get_settings(state: State<'_, AppState>) -> Result<proxy::ProxySettings, String> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| super_todo_core::t("storage.error.unavailable").to_string())?;
+    Ok(settings.proxy_settings())
+}
+
+#[tauri::command]
+fn proxy_save_settings(
+    state: State<'_, AppState>,
+    input: proxy::ProxySettings,
+) -> Result<proxy::ProxySettings, String> {
+    let mut settings = state
+        .settings
+        .lock()
+        .map_err(|_| super_todo_core::t("storage.error.unavailable").to_string())?;
+    settings.set_proxy_settings(input)
+}
+
+#[tauri::command]
+async fn proxy_test(input: proxy::ProxySettings) -> Result<(), String> {
+    proxy::test_connection(&input).await
+}
+
 // --------------------------------------------------------- storage location
 
 fn sqlite_location_view(state: &AppState) -> storage::SqliteLocationView {
@@ -959,6 +988,9 @@ pub fn run() {
             std::fs::create_dir_all(&config_dir)?;
             let settings =
                 storage::AppSettings::load(storage::AppSettings::config_path(&config_dir));
+            if let Err(error) = proxy::configure(&settings.proxy_settings()) {
+                eprintln!("[super-todo] invalid proxy settings ignored: {error}");
+            }
             let data_dir = storage::resolve_data_dir(&default_data_dir, settings.sqlite_dir());
             std::fs::create_dir_all(&data_dir)?;
             let default_update_download_dir = updater::default_update_download_dir(app.handle());
@@ -1072,7 +1104,10 @@ pub fn run() {
             ai_list_models,
             ai_list_all_models,
             ai_get_agent_settings,
-            ai_save_agent_settings
+            ai_save_agent_settings,
+            proxy_get_settings,
+            proxy_save_settings,
+            proxy_test
         ])
         .build(tauri::generate_context!())
         .expect("error while building Super Todo")

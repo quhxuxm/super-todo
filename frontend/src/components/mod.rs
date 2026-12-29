@@ -10,6 +10,7 @@ pub mod mcp_modal;
 pub mod modals;
 pub mod project_menu;
 pub mod project_tree;
+pub mod proxy_modal;
 pub mod sidebar;
 pub mod storage_modal;
 pub mod sync_modal;

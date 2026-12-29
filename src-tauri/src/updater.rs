@@ -24,8 +24,21 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_updater::UpdaterExt;
 
 #[cfg(desktop)]
-use crate::storage;
+use crate::{proxy, storage};
 use crate::AppState;
+
+#[cfg(desktop)]
+fn updater_for(
+    app: &AppHandle,
+) -> Result<tauri_plugin_updater::Updater, tauri_plugin_updater::Error> {
+    let mut builder = app.updater_builder();
+    if let Some(url) = proxy::url() {
+        if let Ok(parsed) = reqwest::Url::parse(&url) {
+            builder = builder.proxy(parsed);
+        }
+    }
+    builder.build()
+}
 
 /// Update metadata shown in the update dialog.
 #[derive(Debug, Clone, Serialize)]
@@ -272,8 +285,7 @@ pub async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> 
 
     #[cfg(desktop)]
     {
-        let update = app
-            .updater()
+        let update = updater_for(&app)
             .map_err(|error| t_args("update.error.init_check", &[error.to_string()]))?
             .check()
             .await
@@ -382,8 +394,7 @@ pub async fn install_update(
 
     #[cfg(desktop)]
     {
-        let update = app
-            .updater()
+        let update = updater_for(&app)
             .map_err(|error| t_args("update.error.init_install", &[error.to_string()]))?
             .check()
             .await
