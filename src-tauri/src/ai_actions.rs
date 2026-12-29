@@ -153,6 +153,93 @@ fn add_node_version_bins(dirs: &mut Vec<PathBuf>, base: &Path, suffix: &[&str]) 
     }
 }
 
+/// Expands `%VAR%` placeholders in a Windows registry PATH value.
+fn expand_windows_env(value: &str) -> String {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push('%');
+            out.push_str(after);
+            return out;
+        };
+        let key = &after[..end];
+        if key.is_empty() {
+            out.push('%');
+        } else if let Ok(expanded) = std::env::var(key) {
+            out.push_str(&expanded);
+        } else {
+            out.push('%');
+            out.push_str(key);
+            out.push('%');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parses the PATH value from `reg.exe query <key> /v Path` output.
+fn parse_reg_query_path(output: &str) -> Vec<PathBuf> {
+    for line in output.lines() {
+        let Some(type_pos) = line
+            .find("REG_EXPAND_SZ")
+            .or_else(|| line.find("REG_SZ"))
+        else {
+            continue;
+        };
+        let rest = line[type_pos..].trim_start_matches(|c: char| !c.is_whitespace());
+        let value = rest.trim();
+        if value.is_empty() {
+            continue;
+        }
+        return expand_windows_env(value)
+            .split(';')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(PathBuf::from)
+            .collect();
+    }
+    Vec::new()
+}
+
+/// Reads the persisted User and Machine PATH from the Windows registry. A GUI
+/// app inherits the Explorer PATH captured at logon, so agents installed or
+/// added to PATH afterwards are invisible to `std::env::var_os("PATH")`.
+#[cfg(windows)]
+fn windows_registry_dirs() -> Vec<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let mut dirs = Vec::new();
+    for key in [
+        r"HKCU\Environment",
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+    ] {
+        let Ok(output) = Command::new("reg.exe")
+            .args(["query", key, "/v", "Path"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        for dir in parse_reg_query_path(&String::from_utf8_lossy(&output.stdout)) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
+}
+
+#[cfg(not(windows))]
+fn windows_registry_dirs() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 fn candidate_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(path) = std::env::var_os("PATH") {
@@ -197,13 +284,27 @@ fn candidate_dirs() -> Vec<PathBuf> {
     }
     #[cfg(windows)]
     {
+        for dir in windows_registry_dirs() {
+            add(dir);
+        }
         if let Some(appdata) = std::env::var_os("APPDATA") {
             add(PathBuf::from(&appdata).join("npm"));
+            add(PathBuf::from(&appdata).join("pnpm"));
         }
+        let mut app_roots = Vec::new();
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            add(PathBuf::from(&local).join("Programs"));
-            add(PathBuf::from(&local).join("pnpm"));
-            add(PathBuf::from(&local).join("Volta").join("bin"));
+            let local = PathBuf::from(local);
+            add(local.join("Programs"));
+            add(local.join("pnpm"));
+            add(local.join("Volta").join("bin"));
+            add(local.join("Microsoft").join("WinGet").join("Links"));
+            app_roots.push(local.join("Programs"));
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            app_roots.push(PathBuf::from(program_files));
+        }
+        if let Some(program_files_x86) = std::env::var_os("PROGRAMFILES(X86)") {
+            app_roots.push(PathBuf::from(program_files_x86));
         }
         if let Some(home) = home_dir() {
             add(home.join(".local").join("bin"));
@@ -211,11 +312,36 @@ fn candidate_dirs() -> Vec<PathBuf> {
             add(home.join(".cargo").join("bin"));
             add(home.join(".opencode").join("bin"));
             add(home.join(".workbuddy").join("bin"));
+            add(home.join(".codebuddy").join("bin"));
             add(home.join(".codex").join("bin"));
             add(home.join("scoop").join("shims"));
         }
         if let Some(program_data) = std::env::var_os("ProgramData") {
             add(PathBuf::from(program_data).join("chocolatey").join("bin"));
+        }
+        // Windows installers put CLIs inside per-app folders under
+        // `%LOCALAPPDATA%\Programs` and `Program Files`, sometimes bundled
+        // inside Electron `resources/app.asar.unpacked/cli/bin`.
+        let mut app_dirs = Vec::new();
+        for root in app_roots {
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        app_dirs.push(path);
+                    }
+                }
+            }
+        }
+        for app_dir in app_dirs {
+            add(app_dir.clone());
+            add(app_dir.join("bin"));
+            add(app_dir.join("cmd"));
+            add(app_dir
+                .join("resources")
+                .join("app.asar.unpacked")
+                .join("cli")
+                .join("bin"));
         }
     }
     dirs
@@ -344,7 +470,44 @@ fn shell_find_executable(names: &[&str]) -> Option<PathBuf> {
     None
 }
 
-#[cfg(not(unix))]
+/// Asks `where.exe` to resolve a command using the augmented PATH (which
+/// includes the persisted Windows registry PATH). This handles `PATHEXT` shims
+/// such as `codex.cmd` and `workbuddy.cmd`.
+#[cfg(windows)]
+fn shell_find_executable(names: &[&str]) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let path = augmented_path()?;
+    for name in names {
+        let mut command = Command::new("cmd.exe");
+        command
+            .args(["/D", "/C", &format!("where {name}")])
+            .env("PATH", &path)
+            .env("PATHEXT", ".EXE;.CMD;.BAT;.COM")
+            .current_dir(std::env::temp_dir())
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        let Ok(output) = command.output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let found = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .find(|path| is_executable_file(path));
+        if let Some(path) = found {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
 fn shell_find_executable(_names: &[&str]) -> Option<PathBuf> {
     None
 }
@@ -1864,6 +2027,25 @@ mod tests {
         let agents = detect_agents();
         let ids: Vec<String> = agents.into_iter().map(|agent| agent.id).collect();
         assert_eq!(ids, vec!["codex", "opencode", "workbuddy"]);
+    }
+
+    #[test]
+    fn parses_windows_registry_path() {
+        let out = "\r\n    HKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    C:\\Tools\\bin;%USERPROFILE%\\.workbuddy\\bin\r\n";
+        let dirs = parse_reg_query_path(out);
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs[0], PathBuf::from("C:\\Tools\\bin"));
+        assert!(dirs[1].to_string_lossy().ends_with(".workbuddy\\bin"));
+        assert!(parse_reg_query_path("    Path    REG_SZ    \r\n").is_empty());
+    }
+
+    #[test]
+    fn expands_windows_env_vars() {
+        let expanded = expand_windows_env("%UNKNOWN_SUPER_TODO_VAR%\\bin;C:\\Tools");
+        assert_eq!(expanded, "%UNKNOWN_SUPER_TODO_VAR%\\bin;C:\\Tools");
+        let key = if cfg!(windows) { "USERPROFILE" } else { "PATH" };
+        let expanded = expand_windows_env(&format!("%{key}%\\bin"));
+        assert_eq!(expanded, format!("{}\\bin", std::env::var(key).unwrap()));
     }
 
     #[test]
