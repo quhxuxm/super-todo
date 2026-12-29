@@ -10712,9 +10712,9 @@ html.graph-zen .graph-board:focus {
     gap: 10px;
     min-height: 92px;
     padding: 18px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--t-border, var(--line));
     border-radius: 16px;
-    background: #fffefa;
+    background: var(--t-surface-2, #fffefa);
 }
 
 .update-state-empty {
@@ -10753,9 +10753,9 @@ html.graph-zen .graph-board:focus {
     flex-direction: column;
     gap: 6px;
     padding: 10px 12px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--t-border, var(--line));
     border-radius: 10px;
-    background: #faf8f2;
+    background: var(--t-surface, #faf8f2);
 }
 
 .update-release-notes-title {
@@ -10795,8 +10795,8 @@ html.graph-zen .graph-board:focus {
     margin: 0 0 14px;
     padding: 10px 13px;
     border-radius: 10px;
-    background: #fff0eb;
-    color: #a63b1c;
+    background: var(--red-soft, #fff0eb);
+    color: var(--red, #a63b1c);
     font-size: 12.5px;
     line-height: 1.5;
 }
@@ -10811,13 +10811,13 @@ html.graph-zen .graph-board:focus {
     height: 8px;
     overflow: hidden;
     border-radius: 999px;
-    background: var(--line);
+    background: var(--t-surface-3, var(--line));
 }
 
 .update-progress-fill {
     height: 100%;
     border-radius: 999px;
-    background: linear-gradient(90deg, var(--coral), #f3a17f);
+    background: linear-gradient(90deg, var(--coral), var(--coral-deep));
     transition: width 0.18s ease;
 }
 
@@ -12982,6 +12982,19 @@ button.relation-chip:focus-visible {
 .mcp-model-check-space {
     width: 12px;
     flex: 0 0 12px;
+}
+.mcp-model-option-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.mcp-model-credits {
+    flex: 0 0 auto;
+    color: var(--muted);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
 }
 
 @media (max-width: 940px) {

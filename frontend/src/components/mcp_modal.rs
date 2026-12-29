@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 use std::collections::HashMap;
 
-use crate::api::{AiAgentInfo, AiAgentSettings, McpConfigResult, McpStatus};
+use crate::api::{AiAgentInfo, AiAgentSettings, AiModelOption, McpConfigResult, McpStatus};
 use crate::components::icons::Icon;
 use crate::i18n::{t, t_args, tr};
 
@@ -18,7 +18,7 @@ pub fn McpModal(
     agent_settings: AiAgentSettings,
     agent_saving: bool,
     agent_error: Option<String>,
-    models: HashMap<String, Vec<String>>,
+    models: HashMap<String, Vec<AiModelOption>>,
     models_loading: bool,
     on_start: EventHandler<()>,
     on_stop: EventHandler<()>,
@@ -85,6 +85,18 @@ pub fn McpModal(
 
     let current_models = models.get(&effective_selected).cloned().unwrap_or_default();
     let current_models_for_menu = current_models.clone();
+    let selected_model_label = {
+        let id = selected_model();
+        if id.is_empty() {
+            t("mcp.agent.model_default").to_string()
+        } else {
+            current_models
+                .iter()
+                .find(|option| option.id == id)
+                .map(|option| option.name.clone())
+                .unwrap_or(id)
+        }
+    };
     let agent_dirty = agent_checked != agent_settings.enabled
         || selected_agent() != agent_settings.agent
         || selected_model() != agent_settings.model;
@@ -408,13 +420,7 @@ pub fn McpModal(
                                     class: "mcp-model-trigger",
                                     disabled: agent_saving,
                                     onclick: toggle_model_menu,
-                                    span { class: "mcp-model-value",
-                                        if selected_model().is_empty() {
-                                            {t("mcp.agent.model_default")}
-                                        } else {
-                                            "{selected_model()}"
-                                        }
-                                    }
+                                    span { class: "mcp-model-value", "{selected_model_label}" }
                                     Icon { name: "chevron-down", size: 14 }
                                 }
                                 if current_models.is_empty() && !models_loading && !model_open() {
@@ -474,11 +480,12 @@ pub fn McpModal(
                     }
                     for model in current_models_for_menu.iter() {
                         {
-                            let model_id = model.clone();
-                            let active = selected_model() == model.as_str();
+                            let model_id = model.id.clone();
+                            let active = selected_model() == model.id;
+                            let credits = model.credits.clone();
                             rsx! {
                                 button {
-                                    key: "{effective_selected}-{model}",
+                                    key: "{effective_selected}-{model_id}",
                                     r#type: "button",
                                     class: if active { "mcp-model-option active" } else { "mcp-model-option" },
                                     onclick: move |_| {
@@ -490,7 +497,10 @@ pub fn McpModal(
                                     } else {
                                         span { class: "mcp-model-check-space" }
                                     }
-                                    span { "{model}" }
+                                    span { class: "mcp-model-option-name", "{model.name}" }
+                                    if let Some(credits) = credits {
+                                        span { class: "mcp-model-credits", "{credits}" }
+                                    }
                                 }
                             }
                         }

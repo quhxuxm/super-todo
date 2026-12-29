@@ -250,7 +250,8 @@ fn App() -> Element {
     let mut ai_agent_error = use_signal(|| None::<String>);
     let mut ai_agents = use_signal(Vec::<api::AiAgentInfo>::new);
     let ai_agents_detecting = use_signal(|| false);
-    let mut agent_models = use_signal(std::collections::HashMap::<String, Vec<String>>::new);
+    let mut agent_models =
+        use_signal(std::collections::HashMap::<String, Vec<crate::api::AiModelOption>>::new);
     let mut agent_models_loading = use_signal(|| false);
     // Desktop auto-update state. The modal is opened on a successful startup
     // check when a newer release exists, and from the settings menu otherwise.

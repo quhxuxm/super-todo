@@ -354,6 +354,16 @@ pub struct AiAgentInfo {
     pub path: Option<String>,
 }
 
+/// Model option offered by an installed agent.
+#[derive(serde::Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiModelOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub credits: Option<String>,
+}
+
 /// Saves one task AI execution flow (creates or updates according to `id`).
 pub async fn save_task_flow(input: TaskFlowInput) -> Result<AppSnapshot, String> {
     call("save_task_flow", json!({ "input": input })).await
@@ -382,7 +392,8 @@ pub async fn ai_list_models(agent_id: String) -> Result<Vec<String>, String> {
     call("ai_list_models", json!({ "agentId": agent_id })).await
 }
 
-pub async fn ai_list_all_models() -> Result<std::collections::HashMap<String, Vec<String>>, String> {
+pub async fn ai_list_all_models(
+) -> Result<std::collections::HashMap<String, Vec<AiModelOption>>, String> {
     call("ai_list_all_models", json!({})).await
 }
 

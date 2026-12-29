@@ -47,6 +47,16 @@ pub struct AgentInfo {
     pub path: Option<String>,
 }
 
+/// A model option offered by an installed AI agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<String>,
+}
+
 /// Settings for automatic execution of task AI actions with an installed
 /// agent. An empty `agent` means "auto-select the first available agent".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -764,7 +764,7 @@ async fn ai_list_models(agent_id: String) -> Vec<String> {
 }
 
 #[tauri::command]
-async fn ai_list_all_models() -> std::collections::HashMap<String, Vec<String>> {
+async fn ai_list_all_models() -> std::collections::HashMap<String, Vec<storage::ModelOption>> {
     #[cfg(desktop)]
     {
         tauri::async_runtime::spawn_blocking(|| {
@@ -777,7 +777,7 @@ async fn ai_list_all_models() -> std::collections::HashMap<String, Vec<String>> 
                 .into_iter()
                 .map(|id| {
                     std::thread::spawn(move || {
-                        let models = ai_actions::list_models(&id);
+                        let models = ai_actions::list_model_options(&id);
                         (id, models)
                     })
                 })

@@ -21,7 +21,7 @@ use tauri::{AppHandle, Manager};
 use time::macros::format_description;
 
 use crate::notifications;
-use crate::storage::AgentInfo;
+use crate::storage::{AgentInfo, ModelOption};
 use crate::AppState;
 
 const TICK_INTERVAL: Duration = Duration::from_secs(2);
@@ -65,7 +65,7 @@ const AGENTS: [(&str, &str, AgentKind, &[&str]); 3] = [
 
 /// Known model ids per agent, used when the agent cannot be queried at
 /// runtime (for example a CLI that exposes no model-list command).
-const FALLBACK_MODELS: [(&str, &[&str]); 3] = [
+const FALLBACK_MODELS: [(&str, &[&str]); 2] = [
     (
         "codex",
         &[
@@ -90,16 +90,6 @@ const FALLBACK_MODELS: [(&str, &[&str]); 3] = [
             "google/gemini-2.0-flash",
             "deepseek/deepseek-chat",
             "zhipuai-coding-plan/glm-4.7",
-        ],
-    ),
-    (
-        "workbuddy",
-        &[
-            "hy3",
-            "kimi-k3-2",
-            "glm-4.7",
-            "deepseek-v3",
-            "minimax-m2",
         ],
     ),
 ];
@@ -608,23 +598,37 @@ fn resolve_agent(preferred: &str) -> Option<ResolvedAgent> {
 /// Returns the models advertised by the selected agent itself, so the model
 /// picker always matches what that agent can actually run.
 pub fn list_models(agent_id: &str) -> Vec<String> {
+    list_model_options(agent_id)
+        .into_iter()
+        .map(|option| option.id)
+        .collect()
+}
+
+/// Returns model ids together with their display names and credit multipliers
+/// when the agent exposes them (e.g. WorkBuddy's product config).
+pub fn list_model_options(agent_id: &str) -> Vec<ModelOption> {
     let id = agent_id.trim().to_ascii_lowercase();
     let key = if id.is_empty() { "codex" } else { id.as_str() };
-    let mut models = match key {
+    if key == "workbuddy" {
+        return list_workbuddy_model_options();
+    }
+    let mut ids = match key {
         "codex" => list_codex_models(),
         "opencode" => list_command_models("opencode", &["models"]),
-        "workbuddy" => list_workbuddy_models(),
         _ => Vec::new(),
     };
-    if models.is_empty() {
+    if ids.is_empty() {
         if let Some((_, fallback)) = FALLBACK_MODELS.iter().find(|(agent, _)| *agent == key) {
-            models = fallback
-                .iter()
-                .map(|model| (*model).to_string())
-                .collect();
+            ids = fallback.iter().map(|model| (*model).to_string()).collect();
         }
     }
-    models
+    ids.into_iter()
+        .map(|id| ModelOption {
+            name: id.clone(),
+            id,
+            credits: None,
+        })
+        .collect()
 }
 
 /// Codex has no plain `models` subcommand; its app-server exposes the full
@@ -723,11 +727,18 @@ fn list_command_models(agent_id: &str, args: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// WorkBuddy has no non-interactive model command, so read the user-level
-/// model definitions it uses for `/model list`.
-fn list_workbuddy_models() -> Vec<String> {
+/// WorkBuddy has no non-interactive model command, so read the product config
+/// snapshot that its own model picker uses, followed by any custom models.
+fn list_workbuddy_model_options() -> Vec<ModelOption> {
     let mut models = Vec::new();
+    for raw in workbuddy_product_configs() {
+        models = parse_workbuddy_product_config(&raw);
+        if !models.is_empty() {
+            break;
+        }
+    }
     if let Some(home) = home_dir() {
+        let mut custom = Vec::new();
         for relative in [
             ".workbuddy/models.json",
             ".codebuddy/models.json",
@@ -735,13 +746,176 @@ fn list_workbuddy_models() -> Vec<String> {
         ] {
             let path = home.join(relative);
             if let Ok(raw) = std::fs::read_to_string(&path) {
-                collect_model_ids(&raw, &mut models);
+                collect_model_ids(&raw, &mut custom);
+            }
+        }
+        for id in custom {
+            if !models.iter().any(|option| option.id == id) {
+                models.push(ModelOption {
+                    name: id.clone(),
+                    id,
+                    credits: None,
+                });
             }
         }
     }
-    models.sort();
-    models.dedup();
     models
+}
+
+fn push_workbuddy_config(path: PathBuf, files: &mut Vec<(SystemTime, PathBuf)>) {
+    if let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified()) {
+        files.push((modified, path));
+    }
+}
+
+fn collect_workbuddy_configs(data_dir: &Path, files: &mut Vec<(SystemTime, PathBuf)>) {
+    if let Ok(users) = std::fs::read_dir(data_dir.join("storage")) {
+        for user in users.flatten() {
+            if let Ok(scopes) = std::fs::read_dir(user.path().join("scoped")) {
+                for scope in scopes.flatten() {
+                    push_workbuddy_config(
+                        scope.path().join("wb-product-config.json"),
+                        files,
+                    );
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(data_dir.join("cache")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("acc-product-config-v3-") && name.ends_with(".json") {
+                push_workbuddy_config(entry.path(), files);
+            }
+        }
+    }
+}
+
+/// Returns WorkBuddy product config snapshots, newest first.
+fn workbuddy_product_configs() -> Vec<String> {
+    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
+    if let Some(home) = home_dir() {
+        for data_dir in [home.join(".workbuddy"), home.join(".codebuddy")] {
+            collect_workbuddy_configs(&data_dir, &mut files);
+        }
+    }
+    if let Some(path) = std::env::var_os("ACC_PRODUCT_CONFIG_PATH") {
+        push_workbuddy_config(PathBuf::from(path), &mut files);
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files
+        .into_iter()
+        .filter_map(|(_, path)| std::fs::read_to_string(path).ok())
+        .collect()
+}
+
+/// Normalizes `x0.29` / `x0.00 credits` into the client's `0.29x` form.
+fn normalize_credits(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('x');
+    let number: String = trimmed
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit() || *ch == '.')
+        .collect();
+    if number.is_empty() {
+        None
+    } else {
+        Some(format!("{number}x"))
+    }
+}
+
+/// Extracts the models shown by WorkBuddy's own model picker, preserving its
+/// order, display names and credit multipliers while skipping internal tier
+/// aliases and duplicate display names.
+fn parse_workbuddy_product_config(raw: &str) -> Vec<ModelOption> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let data = root
+        .get("product-config-snapshot")
+        .and_then(|snapshot| snapshot.get("data"))
+        .unwrap_or(&root);
+    let Some(models) = data.get("models").and_then(|value| value.as_array()) else {
+        return Vec::new();
+    };
+    let cli_models = data
+        .get("agents")
+        .and_then(|value| value.as_array())
+        .and_then(|agents| {
+            agents.iter().find(|agent| {
+                agent
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .is_some_and(|name| name == "cli")
+            })
+        })
+        .and_then(|cli| cli.get("models").and_then(|value| value.as_array()))
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        });
+
+    const ALIASES: [&str; 3] = ["fast-model", "balanced-model", "deep-model"];
+    let mut result: Vec<ModelOption> = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
+    let mut push = |id: &str, name: &str, credits: Option<String>| {
+        if id.is_empty()
+            || ALIASES.contains(&id)
+            || result.iter().any(|option| option.id == id)
+            || !seen_names.insert(name.to_string())
+        {
+            return;
+        }
+        result.push(ModelOption {
+            id: id.to_string(),
+            name: name.to_string(),
+            credits,
+        });
+    };
+    if let Some(ids) = cli_models {
+        for id in ids {
+            let Some(model) = models
+                .iter()
+                .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+            else {
+                push(&id, &id, None);
+                continue;
+            };
+            if model
+                .get("disabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let name = model.get("name").and_then(|v| v.as_str()).unwrap_or(&id);
+            let credits = model
+                .get("credits")
+                .and_then(|v| v.as_str())
+                .and_then(normalize_credits);
+            push(&id, name, credits);
+        }
+    } else {
+        for model in models {
+            if model
+                .get("disabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(id) = model.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let name = model.get("name").and_then(|v| v.as_str()).unwrap_or(id);
+            let credits = model
+                .get("credits")
+                .and_then(|v| v.as_str())
+                .and_then(normalize_credits);
+            push(id, name, credits);
+        }
+    }
+    result
 }
 
 fn collect_model_ids(raw: &str, out: &mut Vec<String>) {
@@ -2046,6 +2220,49 @@ mod tests {
         let key = if cfg!(windows) { "USERPROFILE" } else { "PATH" };
         let expanded = expand_windows_env(&format!("%{key}%\\bin"));
         assert_eq!(expanded, format!("{}\\bin", std::env::var(key).unwrap()));
+    }
+
+    #[test]
+    fn parses_workbuddy_product_config_models_in_client_order() {
+        let raw = r#"{
+            "product-config-snapshot": {
+                "savedAt": "2026-12-29",
+                "data": {
+                    "models": [
+                        {"id": "fast-model", "name": "快速"},
+                        {"id": "hy4std", "name": "Hy4", "credits": "x0.29"},
+                        {"id": "hy4.1-flash", "name": "Hy4.1 flash", "credits": "x0.00"},
+                        {"id": "hy4.1-flash-paid", "name": "Hy4.1 flash", "credits": "x0.03"},
+                        {"id": "kimi-k3.2-flash", "name": "Kimi-K3.2-Flash", "credits": "x0.10"},
+                        {"id": "disabled-model", "name": "Disabled", "disabled": true}
+                    ],
+                    "agents": [
+                        {"name": "cli", "models": ["fast-model", "hy4std", "hy4.1-flash", "hy4.1-flash-paid", "kimi-k3.2-flash", "disabled-model"]}
+                    ]
+                }
+            }
+        }"#;
+        assert_eq!(
+            parse_workbuddy_product_config(raw),
+            vec![
+                ModelOption {
+                    id: "hy4std".into(),
+                    name: "Hy4".into(),
+                    credits: Some("0.29x".into()),
+                },
+                ModelOption {
+                    id: "hy4.1-flash".into(),
+                    name: "Hy4.1 flash".into(),
+                    credits: Some("0.00x".into()),
+                },
+                ModelOption {
+                    id: "kimi-k3.2-flash".into(),
+                    name: "Kimi-K3.2-Flash".into(),
+                    credits: Some("0.10x".into()),
+                },
+            ]
+        );
+        assert!(parse_workbuddy_product_config("{}").is_empty());
     }
 
     #[test]
