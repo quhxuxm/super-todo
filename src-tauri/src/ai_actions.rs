@@ -59,7 +59,9 @@ const AGENTS: [(&str, &str, AgentKind, &[&str]); 3] = [
         "workbuddy",
         "WorkBuddy",
         AgentKind::WorkBuddy,
-        &["workbuddy", "workbuddy-code", "codebuddy"],
+        // `workbuddy` on Windows is the desktop-app activation launcher;
+        // `codebuddy` / `workbuddy-code` is the non-interactive CLI.
+        &["codebuddy", "workbuddy-code", "workbuddy"],
     ),
 ];
 
@@ -1563,7 +1565,22 @@ fn execute_agent(
     timeout: Duration,
     cwd: &Path,
 ) -> CommandOutcome {
-    let mut command = agent_command(&agent.path);
+    #[cfg(windows)]
+    let path = if agent.kind == AgentKind::WorkBuddy
+        && agent
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.to_ascii_lowercase().starts_with("workbuddy"))
+    {
+        find_executable(&["codebuddy", "workbuddy-code"]).unwrap_or_else(|| agent.path.clone())
+    } else {
+        agent.path.clone()
+    };
+    #[cfg(not(windows))]
+    let path = agent.path.clone();
+
+    let mut command = agent_command(&path);
     let model = model.trim();
     let schema_guard = if agent.kind == AgentKind::Codex {
         write_codex_result_schema().map(TempFileGuard)
@@ -1708,6 +1725,13 @@ fn execute_agent(
     }
     let status = status.unwrap();
     if status.success() {
+        if is_workbuddy_launcher_output(&stdout) {
+            return CommandOutcome {
+                succeeded: false,
+                output: stdout,
+                error: t("ai.error.workbuddy_launcher").to_string(),
+            };
+        }
         return match agent.kind {
             AgentKind::Codex => parse_codex_json(&stdout)
                 .unwrap_or_else(|| verify_plain_output(&stdout, &stderr)),
@@ -1808,6 +1832,16 @@ fn parse_result_envelope(text: &str) -> Option<ActionEnvelope> {
     })
 }
 
+/// WorkBuddy's Windows `workbuddy.exe`/`.cmd` is a desktop-app activation
+/// launcher: it prints `activation-log ...` lines and exits 0 without running
+/// the prompt. Detect that so it is never stored as an AI result.
+fn is_workbuddy_launcher_output(text: &str) -> bool {
+    text.contains("activation-log")
+        && (text.contains("wait-connect")
+            || text.contains("WorkBuddyActivation")
+            || text.contains("verify-signature"))
+}
+
 fn verify_result_text(text: &str) -> CommandOutcome {
     let trimmed = text.trim();
     if let Some(envelope) = parse_result_envelope(trimmed) {
@@ -1862,6 +1896,13 @@ fn verify_result_text(text: &str) -> CommandOutcome {
             succeeded: false,
             output: String::new(),
             error: t("ai.error.empty_result").to_string(),
+        };
+    }
+    if is_workbuddy_launcher_output(trimmed) {
+        return CommandOutcome {
+            succeeded: false,
+            output: trimmed.to_string(),
+            error: t("ai.error.workbuddy_launcher").to_string(),
         };
     }
     if let Some(error) = output_failure_reason(trimmed) {
@@ -2437,6 +2478,16 @@ mod tests {
             ]
         );
         assert!(parse_workbuddy_product_config("{}").is_empty());
+    }
+
+    #[test]
+    fn rejects_workbuddy_activation_launcher_logs() {
+        let raw = r"activation-log verify-signature role=self ms=47 result=trusted activation-log create-pipe ok=true err=0 firstInstance=true name=\.\pipe\WorkBuddyActivation-8be71c1eaa89217c activation-log wait-connect wait-aborted result=0 err=183 (child exited) activation-log observe child-exited exitCode=0";
+        assert!(is_workbuddy_launcher_output(raw));
+        let outcome = verify_result_text(raw);
+        assert!(!outcome.succeeded);
+        assert_eq!(outcome.error, t("ai.error.workbuddy_launcher"));
+        assert!(!is_workbuddy_launcher_output("已完成：共找到 12 个 Bug。"));
     }
 
     #[test]
