@@ -612,30 +612,37 @@ pub fn list_model_options(agent_id: &str) -> Vec<ModelOption> {
     if key == "workbuddy" {
         return list_workbuddy_model_options();
     }
-    let mut ids = match key {
-        "codex" => list_codex_models(),
-        "opencode" => list_command_models("opencode", &["models"]),
+    let lookup = model_credits_lookup();
+    let mut options = match key {
+        "codex" => list_codex_model_options(),
+        "opencode" => list_command_model_options("opencode", &["models"]),
         _ => Vec::new(),
     };
-    if ids.is_empty() {
+    if options.is_empty() {
         if let Some((_, fallback)) = FALLBACK_MODELS.iter().find(|(agent, _)| *agent == key) {
-            ids = fallback.iter().map(|model| (*model).to_string()).collect();
+            options = fallback
+                .iter()
+                .map(|model| ModelOption {
+                    name: (*model).to_string(),
+                    id: (*model).to_string(),
+                    credits: None,
+                })
+                .collect();
         }
     }
-    ids.into_iter()
-        .map(|id| ModelOption {
-            name: id.clone(),
-            id,
-            credits: None,
-        })
-        .collect()
+    for option in &mut options {
+        if option.credits.is_none() {
+            option.credits = lookup_model_credits(&lookup, &option.id, &option.name);
+        }
+    }
+    options
 }
 
 /// Codex has no plain `models` subcommand; its app-server exposes the full
 /// catalog through the `model/list` JSON-RPC method. A short handshake delay
 /// is required because the server emits startup notifications before it
 /// accepts requests.
-fn list_codex_models() -> Vec<String> {
+fn list_codex_model_options() -> Vec<ModelOption> {
     let Some(path) = find_agent_path("codex") else {
         return Vec::new();
     };
@@ -688,7 +695,7 @@ fn list_codex_models() -> Vec<String> {
         else {
             continue;
         };
-        let models: Vec<String> = data
+        let models: Vec<ModelOption> = data
             .iter()
             .filter(|model| {
                 !model
@@ -697,22 +704,46 @@ fn list_codex_models() -> Vec<String> {
                     .unwrap_or(false)
             })
             .filter_map(|model| {
-                model
+                let id = model
                     .get("id")
                     .or_else(|| model.get("model"))
+                    .and_then(|value| value.as_str())?;
+                if id.is_empty() {
+                    return None;
+                }
+                let name = model
+                    .get("displayName")
+                    .or_else(|| model.get("name"))
                     .and_then(|value| value.as_str())
-                    .map(str::to_string)
+                    .unwrap_or(id)
+                    .to_string();
+                let credits = credits_from_value(
+                    model
+                        .get("credits")
+                        .or_else(|| model.get("creditMultiplier")),
+                );
+                Some(ModelOption {
+                    id: id.to_string(),
+                    name,
+                    credits,
+                })
             })
-            .filter(|model| !model.is_empty())
             .collect();
         return models;
     }
     Vec::new()
 }
 
+fn list_codex_models() -> Vec<String> {
+    list_codex_model_options()
+        .into_iter()
+        .map(|option| option.id)
+        .collect()
+}
+
 /// Agents such as OpenCode list their models with a single CLI command, one
 /// `provider/model` id per line.
-fn list_command_models(agent_id: &str, args: &[&str]) -> Vec<String> {
+fn list_command_model_options(agent_id: &str, args: &[&str]) -> Vec<ModelOption> {
     let Some(path) = find_agent_path(agent_id) else {
         return Vec::new();
     };
@@ -723,7 +754,26 @@ fn list_command_models(agent_id: &str, args: &[&str]) -> Vec<String> {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_string)
+        .map(|line| {
+            let id = line.split_whitespace().next().unwrap_or(line).to_string();
+            let name = id
+                .rsplit('/')
+                .next()
+                .unwrap_or(&id)
+                .to_string();
+            ModelOption {
+                name,
+                id,
+                credits: None,
+            }
+        })
+        .collect()
+}
+
+fn list_command_models(agent_id: &str, args: &[&str]) -> Vec<String> {
+    list_command_model_options(agent_id, args)
+        .into_iter()
+        .map(|option| option.id)
         .collect()
 }
 
@@ -731,10 +781,22 @@ fn list_command_models(agent_id: &str, args: &[&str]) -> Vec<String> {
 /// snapshot that its own model picker uses, followed by any custom models.
 fn list_workbuddy_model_options() -> Vec<ModelOption> {
     let mut models = Vec::new();
-    for raw in workbuddy_product_configs() {
+    for (path, raw) in agent_product_configs() {
+        if path.file_name().and_then(|name| name.to_str()) == Some("models_cache.json") {
+            continue;
+        }
         models = parse_workbuddy_product_config(&raw);
         if !models.is_empty() {
             break;
+        }
+    }
+    if models.is_empty() {
+        return Vec::new();
+    }
+    let lookup = model_credits_lookup();
+    for option in &mut models {
+        if option.credits.is_none() {
+            option.credits = lookup_model_credits(&lookup, &option.id, &option.name);
         }
     }
     if let Some(home) = home_dir() {
@@ -768,7 +830,7 @@ fn push_workbuddy_config(path: PathBuf, files: &mut Vec<(SystemTime, PathBuf)>) 
     }
 }
 
-fn collect_workbuddy_configs(data_dir: &Path, files: &mut Vec<(SystemTime, PathBuf)>) {
+fn collect_product_configs(data_dir: &Path, files: &mut Vec<(SystemTime, PathBuf)>) {
     if let Ok(users) = std::fs::read_dir(data_dir.join("storage")) {
         for user in users.flatten() {
             if let Ok(scopes) = std::fs::read_dir(user.path().join("scoped")) {
@@ -781,23 +843,57 @@ fn collect_workbuddy_configs(data_dir: &Path, files: &mut Vec<(SystemTime, PathB
             }
         }
     }
-    if let Ok(entries) = std::fs::read_dir(data_dir.join("cache")) {
+    let cache = data_dir.join("cache");
+    if let Ok(entries) = std::fs::read_dir(&cache) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with("acc-product-config-v3-") && name.ends_with(".json") {
                 push_workbuddy_config(entry.path(), files);
+            } else if entry.path().is_dir() {
+                if let Ok(nested) = std::fs::read_dir(entry.path()) {
+                    for item in nested.flatten() {
+                        let nested_name = item.file_name().to_string_lossy().to_string();
+                        if nested_name.starts_with("acc-product-config-v3-")
+                            && nested_name.ends_with(".json")
+                        {
+                            push_workbuddy_config(item.path(), files);
+                        }
+                    }
+                }
             }
         }
     }
+    if data_dir.join("models_cache.json").is_file() {
+        push_workbuddy_config(data_dir.join("models_cache.json"), files);
+    }
 }
 
-/// Returns WorkBuddy product config snapshots, newest first.
-fn workbuddy_product_configs() -> Vec<String> {
-    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
+fn agent_config_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     if let Some(home) = home_dir() {
-        for data_dir in [home.join(".workbuddy"), home.join(".codebuddy")] {
-            collect_workbuddy_configs(&data_dir, &mut files);
+        for name in [".workbuddy", ".codebuddy", ".opencode", ".codex"] {
+            dirs.push(home.join(name));
         }
+    }
+    #[cfg(windows)]
+    for key in ["APPDATA", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(key) {
+            for name in ["WorkBuddy", "CodeBuddy", "OpenCode", "Codex"] {
+                let dir = PathBuf::from(&base).join(name);
+                if dir.is_dir() && !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// Returns product config snapshots from all installed agents, newest first.
+fn agent_product_configs() -> Vec<(PathBuf, String)> {
+    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for data_dir in agent_config_dirs() {
+        collect_product_configs(&data_dir, &mut files);
     }
     if let Some(path) = std::env::var_os("ACC_PRODUCT_CONFIG_PATH") {
         push_workbuddy_config(PathBuf::from(path), &mut files);
@@ -805,21 +901,105 @@ fn workbuddy_product_configs() -> Vec<String> {
     files.sort_by(|a, b| b.0.cmp(&a.0));
     files
         .into_iter()
-        .filter_map(|(_, path)| std::fs::read_to_string(path).ok())
+        .filter_map(|(_, path)| {
+            std::fs::read_to_string(&path)
+                .ok()
+                .map(|raw| (path, raw))
+        })
         .collect()
 }
 
-/// Normalizes `x0.29` / `x0.00 credits` into the client's `0.29x` form.
+fn normalize_model_key(raw: &str) -> String {
+    let tail = raw.rsplit('/').next().unwrap_or(raw);
+    tail.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect()
+}
+
+/// Builds a lookup of model display names and credits multipliers from all
+/// product config snapshots so Codex and OpenCode can reuse published credits.
+fn model_credits_lookup() -> std::collections::HashMap<String, (String, Option<String>)> {
+    let mut lookup: std::collections::HashMap<String, (String, Option<String>)> =
+        std::collections::HashMap::new();
+    for (_, raw) in agent_product_configs() {
+        let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let data = root
+            .get("product-config-snapshot")
+            .and_then(|snapshot| snapshot.get("data"))
+            .unwrap_or(&root);
+        let Some(models) = data.get("models").and_then(|value| value.as_array()) else {
+            continue;
+        };
+        for model in models {
+            let Some(id) = model
+                .get("id")
+                .or_else(|| model.get("slug"))
+                .and_then(|value| value.as_str())
+            else {
+                continue;
+            };
+            let name = model
+                .get("name")
+                .or_else(|| model.get("display_name"))
+                .or_else(|| model.get("displayName"))
+                .and_then(|value| value.as_str())
+                .unwrap_or(id)
+                .to_string();
+            let credits = credits_from_value(model.get("credits"));
+            for key in [normalize_model_key(id), normalize_model_key(&name)] {
+                if key.is_empty() {
+                    continue;
+                }
+                match lookup.get_mut(&key) {
+                    Some(existing) => {
+                        if credits.is_some() && existing.1.is_none() {
+                            existing.1 = credits.clone();
+                        }
+                    }
+                    None => {
+                        lookup.insert(key, (name.clone(), credits.clone()));
+                    }
+                }
+            }
+        }
+    }
+    lookup
+}
+
+/// Attaches a credit multiplier from the shared catalog when available.
+fn lookup_model_credits(
+    lookup: &std::collections::HashMap<String, (String, Option<String>)>,
+    id: &str,
+    name: &str,
+) -> Option<String> {
+    [id, name]
+        .iter()
+        .find_map(|candidate| lookup.get(&normalize_model_key(candidate)))
+        .and_then(|(_, credits)| credits.clone())
+}
+
+/// Normalizes `x0.29` / `x0.00 credits` / `0.29` into the client's `0.29x` form.
 fn normalize_credits(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_start_matches('x');
     let number: String = trimmed
         .chars()
         .take_while(|ch| ch.is_ascii_digit() || *ch == '.')
         .collect();
-    if number.is_empty() {
+    if number.is_empty() || number == "." {
         None
     } else {
         Some(format!("{number}x"))
+    }
+}
+
+fn credits_from_value(value: Option<&serde_json::Value>) -> Option<String> {
+    match value? {
+        serde_json::Value::String(raw) => normalize_credits(raw),
+        serde_json::Value::Number(number) => Some(format!("{number}x")),
+        _ => None,
     }
 }
 
@@ -889,10 +1069,7 @@ fn parse_workbuddy_product_config(raw: &str) -> Vec<ModelOption> {
                 continue;
             }
             let name = model.get("name").and_then(|v| v.as_str()).unwrap_or(&id);
-            let credits = model
-                .get("credits")
-                .and_then(|v| v.as_str())
-                .and_then(normalize_credits);
+            let credits = credits_from_value(model.get("credits"));
             push(&id, name, credits);
         }
     } else {
@@ -908,10 +1085,7 @@ fn parse_workbuddy_product_config(raw: &str) -> Vec<ModelOption> {
                 continue;
             };
             let name = model.get("name").and_then(|v| v.as_str()).unwrap_or(id);
-            let credits = model
-                .get("credits")
-                .and_then(|v| v.as_str())
-                .and_then(normalize_credits);
+            let credits = credits_from_value(model.get("credits"));
             push(id, name, credits);
         }
     }
@@ -2263,6 +2437,28 @@ mod tests {
             ]
         );
         assert!(parse_workbuddy_product_config("{}").is_empty());
+    }
+
+    #[test]
+    fn matches_credits_across_provider_prefix_and_case() {
+        let mut lookup = std::collections::HashMap::new();
+        lookup.insert(
+            normalize_model_key("glm-5.4"),
+            ("GLM-5.4".into(), Some("0.69x".into())),
+        );
+        lookup.insert(
+            normalize_model_key("DeepSeek-V4.1-Flash"),
+            ("DeepSeek-V4.1-Flash".into(), Some("0.11x".into())),
+        );
+        assert_eq!(
+            lookup_model_credits(&lookup, "scnet/GLM-5.4", "GLM-5.4"),
+            Some("0.69x".into())
+        );
+        assert_eq!(
+            lookup_model_credits(&lookup, "deepseek-v4.1-flash", "DeepSeek-V4.1-Flash"),
+            Some("0.11x".into())
+        );
+        assert_eq!(lookup_model_credits(&lookup, "gpt-6.3-astra", "GPT-6.3-Astra"), None);
     }
 
     #[test]
