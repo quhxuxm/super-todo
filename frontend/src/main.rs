@@ -2,6 +2,7 @@ mod api;
 mod components;
 mod date;
 mod i18n;
+mod markdown;
 mod richtext;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1973,6 +1974,7 @@ fn App() -> Element {
                                                                         on_toggle: move |id| toggle_todo(id),
                                                                         on_edit: move |todo| open_modal(ModalState::EditTodo { todo, ai_tab: false }),
                                                                         on_view_notes: move |todo| open_modal(ModalState::ViewNotes(todo)),
+                                                                        on_view_ai_result: move |detail| open_modal(ModalState::ViewAiResult(detail)),
                                                                         on_delete: move |id| delete_todo(id),
                                                                     }
                                                                 }

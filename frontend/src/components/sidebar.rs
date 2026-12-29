@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 use dioxus::web::WebEventExt;
 use gloo_timers::future::TimeoutFuture;
 use super_todo_core::{
-    list_open_count, view_counts, GithubSyncConfigView, Todo, TodoList, View,
+    list_open_count, project_progress, view_counts, GithubSyncConfigView, Todo, TodoList, View,
 };
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::JsCast;
@@ -719,17 +719,7 @@ pub fn Sidebar(
 #[component]
 fn ProgressCard(lists: Vec<TodoList>, todos: Vec<Todo>, default_project: Option<i64>) -> Element {
     let project = default_project.filter(|id| lists.iter().any(|list| list.id == *id));
-    let (total, done) = todos
-        .iter()
-        .filter(|todo| project.is_none_or(|id| todo.list_id == id))
-        .fold((0, 0), |(total, done), todo| {
-            (total + 1, done + usize::from(todo.completed))
-        });
-    let percent = if total == 0 {
-        0
-    } else {
-        ((done as f64 / total as f64) * 100.0).round() as u32
-    };
+    let (percent, done, total) = project_progress(&todos, project);
     let scope_name = lists
         .iter()
         .find(|list| Some(list.id) == project)

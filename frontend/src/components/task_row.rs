@@ -7,8 +7,11 @@ use crate::components::ai_action_modal::{
     trigger_label,
 };
 use crate::components::icons::Icon;
+use crate::components::modals::AiResultDetail;
 use crate::date;
 use crate::i18n::{t, tf, tr};
+
+const AI_RESULT_PREVIEW_CHARS: usize = 420;
 
 #[component]
 pub fn TaskRow(
@@ -24,6 +27,7 @@ pub fn TaskRow(
     on_toggle: EventHandler<i64>,
     on_edit: EventHandler<Todo>,
     on_view_notes: EventHandler<Todo>,
+    on_view_ai_result: EventHandler<AiResultDetail>,
     on_delete: EventHandler<i64>,
 ) -> Element {
     let id = todo.id;
@@ -296,6 +300,13 @@ pub fn TaskRow(
                                     status_label(run.status).to_string()
                                 };
                                 let summary = excerpt(&text, 90);
+                                let (preview_text, truncated) =
+                                    crate::markdown::preview(&text, AI_RESULT_PREVIEW_CHARS);
+                                let preview_html = crate::markdown::to_html(&preview_text);
+                                let detail = AiResultDetail {
+                                    todo_title: title.clone(),
+                                    run: run.clone(),
+                                };
                                 let status = status_label(run.status);
                                 let class = status_class(run.status);
                                 let meta = run_meta_label(run);
@@ -336,7 +347,25 @@ pub fn TaskRow(
                                         if expanded {
                                             div { class: "task-ai-result-body",
                                                 div { class: "task-ai-result-meta", "{meta}" }
-                                                div { class: "task-ai-result-text", "{text}" }
+                                                div { class: "task-ai-result-preview",
+                                                    div { class: "task-ai-result-text notes-rich",
+                                                        dangerous_inner_html: "{preview_html}",
+                                                    }
+                                                    if truncated {
+                                                        div { class: "task-ai-result-more", "…" }
+                                                    }
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "task-ai-result-details",
+                                                    onclick: move |event| {
+                                                        event.stop_propagation();
+                                                        on_view_ai_result.call(detail.clone());
+                                                    },
+                                                    onkeydown: move |event| event.stop_propagation(),
+                                                    {t("ai.row.view_details")}
+                                                    Icon { name: "chevron-right", size: 11 }
+                                                }
                                             }
                                         } else {
                                             div { class: "task-ai-result-excerpt", "{summary}" }

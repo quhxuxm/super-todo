@@ -343,6 +343,7 @@ impl Database {
                     interval_minutes,
                     end_at: raw_end.clone(),
                 }),
+                repeat_anchor: None,
             };
             let trigger = clean_flow_trigger(&raw_trigger).unwrap_or(raw_trigger);
             let flow_json = serde_json::to_string(&flow)
@@ -1884,7 +1885,7 @@ impl Database {
     pub fn save_task_flow(&mut self, input: TaskFlowInput) -> Result<AppSnapshot, String> {
         self.ensure_task_exists(input.todo_id)?;
         let flow = clean_flow(&input.flow)?;
-        let trigger = clean_flow_trigger(&input.trigger)?;
+        let mut trigger = clean_flow_trigger(&input.trigger)?;
         let name: String = input
             .name
             .trim()
@@ -1925,6 +1926,34 @@ impl Database {
                 .optional()
                 .map_err(db_error)?
         };
+        // Re-anchor repeat slots when the interval or start time changes, so
+        // the next scheduled trigger follows the edit instead of staying on
+        // the old grid aligned to `start_at`.
+        let previous_trigger = existing_id.and_then(|id| {
+            self.conn
+                .query_row(
+                    "SELECT trigger_json FROM task_flows WHERE id = ?1",
+                    [id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<FlowTrigger>(&raw).ok())
+        });
+        if let Some(old) = previous_trigger {
+            let start_changed = old.start_at != trigger.start_at;
+            let interval_changed = old.repeat.as_ref().map(|r| r.interval_minutes)
+                != trigger.repeat.as_ref().map(|r| r.interval_minutes);
+            let repeat_enabled = old.repeat.is_none() && trigger.repeat.is_some();
+            trigger.repeat_anchor = if start_changed {
+                None
+            } else if interval_changed || repeat_enabled {
+                Some(now_local_minute())
+            } else {
+                old.repeat_anchor.clone()
+            };
+        }
         let now = now_ms();
         let tx = self.conn.transaction().map_err(db_error)?;
         let json = serde_json::to_string(&flow).map_err(|e| t_args("db.error", &[e.to_string()]))?;
@@ -2418,6 +2447,19 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or_default()
+}
+
+fn now_local_minute() -> String {
+    let now = time::OffsetDateTime::now_local()
+        .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute()
+    )
 }
 
 fn db_error(error: rusqlite::Error) -> String {
@@ -3621,6 +3663,7 @@ mod tests {
                         interval_minutes: 30,
                         end_at: Some("2026-12-18T18:00".into()),
                     }),
+                    repeat_anchor: None,
                 },
             })
             .unwrap();
@@ -3662,6 +3705,58 @@ mod tests {
     }
 
     #[test]
+    fn changing_repeat_interval_reanchors_saved_trigger() {
+        let mut db = Database::open_in_memory().unwrap();
+        let task_id = create_task(&mut db, "重复间隔任务");
+        let input = |id, interval: u32| TaskFlowInput {
+            id,
+            todo_id: task_id,
+            name: String::new(),
+            flow_mode: FlowMode::Description,
+            description: "检查状态".into(),
+            flow: TaskFlow::default(),
+            trigger: FlowTrigger {
+                enabled: true,
+                start_at: Some("2026-12-29T10:00".into()),
+                repeat: Some(FlowRepeat {
+                    interval_minutes: interval,
+                    end_at: None,
+                }),
+                repeat_anchor: None,
+            },
+        };
+        let first = db.save_task_flow(input(0, 30)).unwrap();
+        let flow_id = first.flows.iter().find(|r| r.todo_id == task_id).unwrap().id;
+        assert_eq!(first.flows[0].trigger.repeat_anchor, None);
+
+        let changed = db.save_task_flow(input(flow_id, 15)).unwrap();
+        let anchor = changed.flows[0].trigger.repeat_anchor.clone();
+        assert!(anchor.is_some());
+        assert_eq!(changed.flows[0].trigger.start_at.as_deref(), Some("2026-12-29T10:00"));
+        let anchor_minute = super_todo_core::local_minute_value(anchor.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            super_todo_core::next_flow_trigger_slot(
+                &changed.flows[0].trigger,
+                anchor.as_deref().unwrap()
+            )
+            .as_deref(),
+            Some(super_todo_core::format_local_minute_value(anchor_minute + 15).as_str())
+        );
+
+        // Editing unrelated text keeps the anchor.
+        let mut unrelated = input(flow_id, 15);
+        unrelated.description = "检查状态并汇总".into();
+        let unchanged = db.save_task_flow(unrelated).unwrap();
+        assert_eq!(unchanged.flows[0].trigger.repeat_anchor, anchor);
+
+        // Editing start_at clears the anchor so slots realign to the new start.
+        let mut reset = input(flow_id, 15);
+        reset.trigger.start_at = Some("2026-12-29T12:00".into());
+        let reset = db.save_task_flow(reset).unwrap();
+        assert_eq!(reset.flows[0].trigger.repeat_anchor, None);
+    }
+
+    #[test]
     fn flow_chart_mode_renders_prompt_and_empty_flow_is_rejected() {
         let mut db = Database::open_in_memory().unwrap();
         let task_id = create_task(&mut db, "流程图任务");
@@ -3698,6 +3793,7 @@ mod tests {
                 enabled: true,
                 start_at: Some("2026-12-18T09:00".into()),
                 repeat: None,
+                repeat_anchor: None,
             },
         })
         .unwrap();
@@ -3871,6 +3967,7 @@ mod tests {
                 enabled: true,
                 start_at: Some("2026-12-18T09:00".into()),
                 repeat: None,
+                repeat_anchor: None,
             },
         })
         .unwrap();
@@ -3886,6 +3983,7 @@ mod tests {
                     enabled: true,
                     start_at: Some("2026-12-18T21:00".into()),
                     repeat: None,
+                    repeat_anchor: None,
                 },
             })
             .unwrap();
@@ -4004,6 +4102,7 @@ mod tests {
                         interval_minutes: 60,
                         end_at: None,
                     }),
+                    repeat_anchor: None,
                 },
             })
             .unwrap();

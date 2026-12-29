@@ -302,6 +302,11 @@ pub struct FlowTrigger {
     pub start_at: Option<String>,
     #[serde(default)]
     pub repeat: Option<FlowRepeat>,
+    /// Base minute used for repeat slots after the repeat interval is edited.
+    /// `None` aligns repeat slots to `start_at` (used by flows created before
+    /// interval re-anchoring and after `start_at` is edited).
+    #[serde(default)]
+    pub repeat_anchor: Option<String>,
 }
 
 /// Validates and normalizes a flow trigger.
@@ -349,10 +354,22 @@ pub fn clean_flow_trigger(trigger: &FlowTrigger) -> Result<FlowTrigger, String> 
         }
         None => None,
     };
+    let repeat_anchor = if repeat.is_some() {
+        match trigger.repeat_anchor.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            Some(value) => Some(
+                crate::normalize_datetime_value(value)
+                    .ok_or_else(|| crate::t("error.datetime.format").to_string())?,
+            ),
+            None => None,
+        }
+    } else {
+        None
+    };
     Ok(FlowTrigger {
         enabled: trigger.enabled,
         start_at,
         repeat,
+        repeat_anchor,
     })
 }
 
@@ -450,11 +467,19 @@ pub fn latest_due_flow_slot(trigger: &FlowTrigger, now_local: &str) -> Option<St
                 Some(end) => Some(end.max(start)),
                 None => None,
             };
+            // After the interval changes, slots are anchored to the edit time
+            // and start one full interval later; no catch-up run is invented
+            // for slots that never existed under the previous interval.
+            let (base, first_slot_offset) =
+                match trigger.repeat_anchor.as_deref().and_then(crate::local_minute_value) {
+                    Some(anchor) => (anchor, interval),
+                    None => (start, 0),
+                };
             let effective_now = end.map(|end| now.min(end)).unwrap_or(now);
-            if effective_now < start {
+            if effective_now < base + first_slot_offset {
                 return None;
             }
-            let slot = start + ((effective_now - start) / interval) * interval;
+            let slot = base + ((effective_now - base) / interval) * interval;
             Some(crate::format_local_minute_value(slot))
         }
     }
@@ -477,13 +502,18 @@ pub fn next_flow_trigger_slot(trigger: &FlowTrigger, now_local: &str) -> Option<
                 Some(end) => Some(end),
                 None => None,
             };
-            if end.is_some_and(|end| end < start) {
+            let (base, min_slot) =
+                match trigger.repeat_anchor.as_deref().and_then(crate::local_minute_value) {
+                    Some(anchor) => (anchor, anchor + interval),
+                    None => (start, start),
+                };
+            if end.is_some_and(|end| end < min_slot) {
                 return None;
             }
-            let slot = if now < start {
-                start
+            let slot = if now < base {
+                min_slot
             } else {
-                start + ((now - start) / interval + 1) * interval
+                (base + ((now - base) / interval + 1) * interval).max(min_slot)
             };
             if end.is_some_and(|end| slot > end) {
                 return None;
@@ -940,6 +970,7 @@ mod tests {
                 interval_minutes: 60,
                 end_at: Some("2026-12-28T11:00".into()),
             }),
+            ..Default::default()
         };
         assert_eq!(latest_due_flow_slot(&trigger, "2026-12-28T08:59"), None);
         assert_eq!(
@@ -960,12 +991,60 @@ mod tests {
             enabled: true,
             start_at: Some("2026-12-28T09:00".into()),
             repeat: None,
+            ..Default::default()
         };
         assert_eq!(
             latest_due_flow_slot(&once, "2026-12-28T12:00").as_deref(),
             Some("2026-12-28T09:00")
         );
         assert_eq!(latest_due_flow_slot(&FlowTrigger::default(), "2026-12-28T12:00"), None);
+    }
+
+    #[test]
+    fn flow_trigger_json_includes_repeat_anchor() {
+        let trigger = FlowTrigger {
+            enabled: true,
+            start_at: Some("2026-12-29T10:00".into()),
+            repeat: None,
+            repeat_anchor: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&trigger).unwrap(),
+            r#"{"enabled":true,"startAt":"2026-12-29T10:00","repeat":null,"repeatAnchor":null}"#
+        );
+        let mut anchored = trigger;
+        anchored.repeat_anchor = Some("2026-12-29T11:22".into());
+        assert!(serde_json::to_string(&anchored)
+            .unwrap()
+            .contains(r#""repeatAnchor":"2026-12-29T11:22""#));
+    }
+
+    #[test]
+    fn changing_repeat_interval_reanchors_next_slot_without_catch_up() {
+        // The interval was changed at 10:57 from 30 to 15 minutes; the old
+        // start time stays at 10:00, but future slots follow the new interval.
+        let trigger = FlowTrigger {
+            enabled: true,
+            start_at: Some("2026-12-29T10:00".into()),
+            repeat: Some(FlowRepeat {
+                interval_minutes: 15,
+                end_at: None,
+            }),
+            repeat_anchor: Some("2026-12-29T10:57".into()),
+        };
+        assert_eq!(latest_due_flow_slot(&trigger, "2026-12-29T10:57"), None);
+        assert_eq!(
+            next_flow_trigger_slot(&trigger, "2026-12-29T10:57").as_deref(),
+            Some("2026-12-29T11:12")
+        );
+        assert_eq!(
+            latest_due_flow_slot(&trigger, "2026-12-29T11:20").as_deref(),
+            Some("2026-12-29T11:12")
+        );
+        assert_eq!(
+            next_flow_trigger_slot(&trigger, "2026-12-29T11:20").as_deref(),
+            Some("2026-12-29T11:27")
+        );
     }
 
     #[test]

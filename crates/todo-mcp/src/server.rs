@@ -1320,6 +1320,7 @@ impl TodoMcpServer {
                     interval_minutes,
                     end_at: args.repeat_end_at.clone(),
                 }),
+                repeat_anchor: None,
             };
             save_flow_record(db, &record)
         })?;

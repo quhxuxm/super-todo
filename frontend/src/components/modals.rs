@@ -31,6 +31,8 @@ pub enum ModalState {
     EditTodo { todo: Todo, ai_tab: bool },
     CreateTodo { list_id: i64 },
     ViewNotes(Todo),
+    /// Full Markdown AI execution result opened from a task row.
+    ViewAiResult(AiResultDetail),
     /// Graph-only dialog showing a task's title, notes and both dates.
     TaskOverview(Todo),
     CreateList,
@@ -39,6 +41,12 @@ pub enum ModalState {
     DeleteList(TodoList),
     CompleteList(TodoList),
     ClearCompleted(usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AiResultDetail {
+    pub todo_title: String,
+    pub run: TaskAiRun,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -206,6 +214,12 @@ pub fn ModalHost(
                 }
             }
         }
+        ModalState::ViewAiResult(detail) => rsx! {
+            AiResultModal {
+                detail,
+                on_close: on_close,
+            }
+        },
         ModalState::TaskOverview(todo) => {
             let key = "task-overview";
             let todo_for_edit = todo.clone();
@@ -693,6 +707,62 @@ fn NotesViewerModal(
                             {tr("关闭", "Close")} }
                         button { r#type: "button", class: "btn-primary", onclick: move |_| on_edit.call(()),
                             "{edit_label}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn AiResultModal(detail: AiResultDetail, on_close: EventHandler<()>) -> Element {
+    let run = detail.run;
+    let text = if !run.result.trim().is_empty() {
+        run.result.clone()
+    } else if !run.error.trim().is_empty() {
+        run.error.clone()
+    } else {
+        status_label(run.status).to_string()
+    };
+    let html = crate::markdown::to_html(&text);
+    let trigger = trigger_label(run.trigger).to_string();
+    let status = status_label(run.status).to_string();
+    let status_kind = status_class(run.status);
+    let meta = run_meta_label(&run);
+    let close = move |_| on_close.call(());
+
+    rsx! {
+        div { class: "modal-overlay notes-editor-overlay", role: "presentation",
+            div { class: "modal-backdrop", onclick: close }
+            div { class: "modal-card notes-viewer-card ai-result-modal", role: "dialog",
+                aria_modal: "true", aria_label: t("ai.detail.title"),
+                div { class: "modal-head",
+                    div { class: "ai-result-modal-head-copy",
+                        div { class: "modal-eyebrow", "AI RESULT" }
+                        h2 { class: "modal-title", {t("ai.detail.title")} }
+                        div { class: "ai-result-modal-subtitle", "{detail.todo_title}" }
+                    }
+                    button {
+                        class: "icon-btn modal-close",
+                        title: t("ai.detail.close"),
+                        aria_label: t("ai.detail.close"),
+                        onclick: close,
+                        Icon { name: "close", size: 18 }
+                    }
+                }
+                div { class: "ai-result-modal-meta",
+                    span { class: "task-ai-result-trigger", "{trigger}" }
+                    span { class: "task-ai-result-status {status_kind}", "{status}" }
+                    span { class: "task-ai-result-meta", "{meta}" }
+                }
+                div { class: "rich-surface notes-viewer-surface ai-result-modal-body",
+                    dangerous_inner_html: "{html}",
+                }
+                div { class: "rich-footer",
+                    span { class: "rich-count-wrap", {tr("只读预览", "Read-only preview")} }
+                    div { class: "rich-footer-actions",
+                        button { r#type: "button", class: "btn-secondary", onclick: close,
+                            {t("ai.detail.close")} }
                     }
                 }
             }

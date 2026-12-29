@@ -12199,14 +12199,13 @@ html.graph-zen .graph-board:focus {
     opacity: 0.86;
 }
 .task-ai-result-body {
-    max-height: 190px;
     margin: 6px 10px 8px 35px;
     padding-top: 6px;
     border-top: 1px solid color-mix(in srgb, var(--t-border, var(--line)) 75%, transparent);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    scrollbar-width: thin;
-    scrollbar-color: var(--t-border-strong, #c9bbab) transparent;
+}
+.task-ai-result-preview {
+    max-height: 140px;
+    overflow: hidden;
 }
 .task-ai-result-meta {
     color: var(--muted);
@@ -12218,9 +12217,96 @@ html.graph-zen .graph-board:focus {
     color: var(--ink-soft);
     font-size: 11.5px;
     line-height: 1.55;
-    white-space: pre-wrap;
+    white-space: normal;
     overflow-wrap: anywhere;
     word-break: break-word;
+}
+.task-ai-result-text.notes-rich > :first-child {
+    margin-top: 0;
+}
+.task-ai-result-text.notes-rich > :last-child {
+    margin-bottom: 0;
+}
+.task-ai-result-text.notes-rich p,
+.task-ai-result-text.notes-rich ul,
+.task-ai-result-text.notes-rich ol,
+.task-ai-result-text.notes-rich pre,
+.task-ai-result-text.notes-rich table {
+    margin: 4px 0;
+}
+.task-ai-result-text.notes-rich h1,
+.task-ai-result-text.notes-rich h2,
+.task-ai-result-text.notes-rich h3,
+.task-ai-result-text.notes-rich h4,
+.task-ai-result-text.notes-rich h5,
+.task-ai-result-text.notes-rich h6 {
+    margin: 6px 0 4px;
+    font-size: 12px;
+}
+.task-ai-result-text.notes-rich th,
+.task-ai-result-text.notes-rich td {
+    padding: 4px 6px;
+    font-size: 11px;
+}
+.task-ai-result-text.notes-rich pre {
+    padding: 6px 8px;
+    font-size: 11px;
+}
+.task-ai-result-more {
+    margin-top: 2px;
+    color: var(--muted);
+    font-size: 12px;
+    letter-spacing: 0.15em;
+}
+.task-ai-result-details {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    margin-top: 5px;
+    padding: 3px 8px;
+    border: 1px solid var(--t-border-strong, #c9bbab);
+    border-radius: 7px;
+    background: var(--t-surface-2, #fffefa);
+    color: var(--ink-soft);
+    font: inherit;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.task-ai-result-details:hover {
+    border-color: var(--coral);
+    color: var(--coral-deep);
+}
+
+/* Full Markdown AI execution result dialog */
+.ai-result-modal {
+    width: min(860px, 100%);
+}
+.ai-result-modal-head-copy {
+    min-width: 0;
+}
+.ai-result-modal-subtitle {
+    margin-top: 3px;
+    color: var(--muted);
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.ai-result-modal-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--t-border, var(--line));
+}
+.ai-result-modal-body {
+    max-height: min(62vh, 680px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--t-border-strong, #c9bbab) transparent;
 }
 
 .graph-node {

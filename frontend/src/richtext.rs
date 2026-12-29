@@ -6,7 +6,7 @@
 //! drops everything else, and `plain_text` gives an unformatted representation
 //! for emptiness checks, searching and accessibility labels.
 
-const ALLOWED_TAGS: [&str; 30] = [
+  const ALLOWED_TAGS: [&str; 33] = [
     "p",
     "div",
     "span",
@@ -29,6 +29,9 @@ const ALLOWED_TAGS: [&str; 30] = [
     "h1",
     "h2",
     "h3",
+    "h4",
+    "h5",
+    "h6",
     "table",
     "thead",
     "tbody",

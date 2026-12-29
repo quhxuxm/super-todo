@@ -760,6 +760,37 @@ pub fn list_open_count(todos: &[Todo], list_id: i64) -> usize {
         .count()
 }
 
+/// Effective progress of one task (0-100). Completed tasks always count as 100%.
+pub fn task_progress_percent(todo: &Todo) -> u32 {
+    if todo.completed {
+        100
+    } else {
+        u32::from(todo.progress.min(100))
+    }
+}
+
+/// Average effective task progress of a project (`None` means all projects).
+/// Returns `(percent, completed_count, total_count)` for the progress card.
+pub fn project_progress(todos: &[Todo], list_id: Option<i64>) -> (u32, usize, usize) {
+    let mut sum = 0u64;
+    let mut done = 0usize;
+    let mut total = 0usize;
+    for todo in todos {
+        if list_id.is_some_and(|id| todo.list_id != id) {
+            continue;
+        }
+        total += 1;
+        done += usize::from(todo.completed);
+        sum += u64::from(task_progress_percent(todo));
+    }
+    let percent = if total == 0 {
+        0
+    } else {
+        (sum as f64 / total as f64).round() as u32
+    };
+    (percent, done, total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1239,5 +1270,25 @@ mod tests {
         );
         assert_eq!(list_open_count(&todos, 2), 3);
         assert_eq!(list_open_count(&todos, INBOX_LIST_ID), 1);
+    }
+
+    #[test]
+    fn project_progress_averages_task_progress_and_counts_completed_as_100() {
+        let mut a = todo(1, "a", Priority::Medium, None, 2);
+        a.progress = 30;
+        let mut b = todo(2, "b", Priority::Medium, None, 2);
+        b.progress = 70;
+        let mut c = todo(3, "c", Priority::Medium, None, 2);
+        c.completed = true;
+        c.progress = 0;
+        let mut other = todo(4, "other", Priority::Medium, None, 3);
+        other.progress = 100;
+
+        // (30 + 70 + 100) / 3 = 66.67 -> 67; completed task counts as 100%.
+        assert_eq!(project_progress(&[a.clone(), b.clone(), c.clone(), other.clone()], Some(2)), (67, 1, 3));
+        // Overall: (30 + 70 + 100 + 100) / 4 = 75.
+        assert_eq!(project_progress(&[a.clone(), b.clone(), c.clone(), other], None), (75, 1, 4));
+        assert_eq!(project_progress(&[], Some(2)), (0, 0, 0));
+        assert_eq!(task_progress_percent(&c), 100);
     }
 }

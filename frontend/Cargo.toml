@@ -14,3 +14,4 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Window", "Document", "Element", "DomRect", "EventTarget", "PointerEvent", "MediaQueryList", "HtmlDialogElement"] }
 gloo-timers = { version = "0.3", features = ["futures"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
