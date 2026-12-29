@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 use super_todo_core::{
     clean_todo_fields, critical_path, date_part, direct_dependencies, direct_dependents,
     graph_stats, list_open_count, project_graph_scope, sort_todos, view_anchor_date, AiRunStatus,
-    CreateTodoInput, GithubSyncConfigView, Priority, TaskAiAction, TaskAiRun, Todo, TodoDependency,
+    CreateTodoInput, GithubSyncConfigView, Priority, TaskAiRun, Todo, TodoDependency,
     TodoList, INBOX_LIST_ID,
 };
 
@@ -120,7 +120,6 @@ pub fn AndroidShell(
     lists: Vec<TodoList>,
     todos: Vec<Todo>,
     dependencies: Vec<TodoDependency>,
-    ai_actions: Vec<TaskAiAction>,
     ai_runs: Vec<TaskAiRun>,
     today: String,
     today_label: String,
@@ -353,7 +352,6 @@ pub fn AndroidShell(
     let task_todos = todos.clone();
     let task_dependencies = dependencies.clone();
     let task_ai_runs = ai_runs.clone();
-    let task_ai_actions = ai_actions.clone();
     let search_value = search.clone();
     let tab_key = match tab_value {
         AndroidTab::Tasks => "tasks",
@@ -532,7 +530,6 @@ pub fn AndroidShell(
                                     lists: task_lists.clone(),
                                     todos_all: task_todos.clone(),
                                     dependencies: task_dependencies.clone(),
-                                    ai_actions: task_ai_actions.clone(),
                                     ai_runs: task_ai_runs.clone(),
                                     today: today.clone(),
                                     on_toggle: move |id| on_toggle.call(id),
@@ -550,7 +547,6 @@ pub fn AndroidShell(
                                     lists: task_lists.clone(),
                                     todos_all: task_todos.clone(),
                                     dependencies: task_dependencies.clone(),
-                                    ai_actions: task_ai_actions.clone(),
                                     ai_runs: task_ai_runs.clone(),
                                     today: today.clone(),
                                     action_label: Some(tr("清除", "Clear").to_string()),
@@ -656,7 +652,6 @@ pub fn AndroidShell(
                                     lists: task_lists.clone(),
                                     todos_all: task_todos.clone(),
                                     dependencies: task_dependencies.clone(),
-                                    ai_actions: task_ai_actions.clone(),
                                     ai_runs: task_ai_runs.clone(),
                                     today: today.clone(),
                                     on_toggle: move |id| on_toggle.call(id),
@@ -674,7 +669,6 @@ pub fn AndroidShell(
                                     lists: task_lists.clone(),
                                     todos_all: task_todos.clone(),
                                     dependencies: task_dependencies.clone(),
-                                    ai_actions: task_ai_actions.clone(),
                                     ai_runs: task_ai_runs.clone(),
                                     today: today.clone(),
                                     on_toggle: move |id| on_toggle.call(id),
@@ -1403,7 +1397,6 @@ fn AndroidTaskSection(
     lists: Vec<TodoList>,
     todos_all: Vec<Todo>,
     dependencies: Vec<TodoDependency>,
-    ai_actions: Vec<TaskAiAction>,
     ai_runs: Vec<TaskAiRun>,
     today: String,
     action_label: Option<String>,
@@ -1452,9 +1445,6 @@ fn AndroidTaskSection(
                             })
                             .collect();
                         let ai_latest = latest_run_for_task(&ai_runs, row_id).cloned();
-                        let _ = ai_actions
-                            .iter()
-                            .any(|action| action.todo_id == row_id && action.enabled);
                         rsx! {
                             AndroidTaskCard {
                                 key: "android-task-{row_id}",

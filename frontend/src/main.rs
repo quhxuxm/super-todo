@@ -11,13 +11,13 @@ use gloo_timers::future::TimeoutFuture;
 use super_todo_core::{
     clean_todo_fields, date_part, direct_dependencies, direct_dependents, external_project_links,
     filter_todos, graph_stats, list_open_count, project_graph_scope, view_anchor_date,
-    view_counts, would_create_cycle, AiTrigger, AppSnapshot, CreateListInput, CreateTodoInput,
+    view_counts, would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput,
     GithubSyncConfigView, GithubSyncSettingsInput, Priority, RestoreCompletionInput,
-    RestoreTodoInput, SaveTaskAiActionsInput, SyncDirection, TaskFlowInput, Todo, TodoCompletionState,
+    RestoreTodoInput, SyncDirection, TaskFlowInput, Todo, TodoCompletionState,
     TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, View, ViewCounts, INBOX_LIST_ID,
 };
 
-use components::ai_action_modal::{latest_ai_run, latest_run_for_task};
+use components::ai_action_modal::latest_run_for_task;
 use components::android::AndroidShell;
 use components::composer::Composer;
 use components::graph::{
@@ -242,9 +242,7 @@ fn App() -> Element {
     });
     let mut mcp_results = use_signal(Vec::<api::McpConfigResult>::new);
     let mut mcp_busy = use_signal(|| false);
-    // Task AI action editor state and optional CLI execution settings.
-    let mut ai_modal_busy = use_signal(|| false);
-    let mut ai_modal_error = use_signal(|| None::<String>);
+    // Optional CLI execution settings.
     let mut ai_agent_settings = use_signal(api::AiAgentSettings::default);
     let mut ai_agent_saving = use_signal(|| false);
     let mut ai_agent_error = use_signal(|| None::<String>);
@@ -959,7 +957,7 @@ fn App() -> Element {
         apply_redo_action(action, toast, graph_history_version);
     };
 
-    let mut save_todo = move |(input, ai_input): (UpdateTodoInput, Option<SaveTaskAiActionsInput>)| {
+    let mut save_todo = move |input: UpdateTodoInput| {
         if modal_busy() {
             return;
         }
@@ -973,19 +971,7 @@ fn App() -> Element {
         });
         modal_busy.set(true);
         spawn(async move {
-            let result = match api::update_todo(input).await {
-                Ok(data) => match ai_input {
-                    Some(ai) => match api::save_task_ai_actions(ai).await {
-                        Ok(data) => Ok(data),
-                        Err(message) => {
-                            snapshot.set(Some(data));
-                            Err(message)
-                        }
-                    },
-                    None => Ok(data),
-                },
-                Err(message) => Err(message),
-            };
+            let result = api::update_todo(input).await;
             modal_busy.set(false);
             match result {
                 Ok(data) => {
@@ -1013,24 +999,6 @@ fn App() -> Element {
         });
     };
 
-    let run_ai_action = move |(todo_id, trigger): (i64, AiTrigger)| {
-        if ai_modal_busy() {
-            return;
-        }
-        ai_modal_busy.set(true);
-        ai_modal_error.set(None);
-        spawn(async move {
-            match api::run_task_ai_action(todo_id, trigger.as_str()).await {
-                Ok(data) => {
-                    snapshot.set(Some(data));
-                    auto_sync();
-                }
-                Err(message) => ai_modal_error.set(Some(message)),
-            }
-            ai_modal_busy.set(false);
-        });
-    };
-
     let save_flow = move |input: TaskFlowInput| {
         spawn(async move {
             match api::save_task_flow(input).await {
@@ -1044,24 +1012,12 @@ fn App() -> Element {
         });
     };
 
-    let run_step_ai = move |(todo_id, node_id): (i64, String)| {
+    let delete_flow = move |flow_id: i64| {
         spawn(async move {
-            match api::run_step_ai_action(todo_id, node_id).await {
+            match api::delete_task_flow(flow_id).await {
                 Ok(data) => {
                     snapshot.set(Some(data));
-                    auto_sync();
-                    toast_now(toast, t("flow.toast.ai_run"), ToastTone::Success);
-                }
-                Err(message) => modal_error.set(Some(message)),
-            }
-        });
-    };
-
-    let run_flow = move |todo_id: i64| {
-        spawn(async move {
-            match api::run_task_flow(todo_id).await {
-                Ok(data) => {
-                    snapshot.set(Some(data));
+                    modal_error.set(None);
                     auto_sync();
                 }
                 Err(message) => modal_error.set(Some(message)),
@@ -1069,9 +1025,9 @@ fn App() -> Element {
         });
     };
 
-    let complete_flow_step = move |(flow_run_id, step_id): (i64, String)| {
+    let save_progress = move |(todo_id, progress): (i64, i64)| {
         spawn(async move {
-            match api::complete_flow_step(flow_run_id, step_id).await {
+            match api::set_task_progress(todo_id, progress).await {
                 Ok(data) => {
                     snapshot.set(Some(data));
                     auto_sync();
@@ -1081,34 +1037,9 @@ fn App() -> Element {
         });
     };
 
-    let fail_flow_step = move |(flow_run_id, step_id): (i64, String)| {
+    let run_flow = move |(todo_id, flow_id): (i64, Option<i64>)| {
         spawn(async move {
-            match api::fail_flow_step(flow_run_id, step_id).await {
-                Ok(data) => {
-                    snapshot.set(Some(data));
-                    auto_sync();
-                }
-                Err(message) => modal_error.set(Some(message)),
-            }
-        });
-    };
-
-    let choose_flow_branch =
-        move |(flow_run_id, decision_id, branch_id): (i64, String, String)| {
-            spawn(async move {
-                match api::choose_flow_branch(flow_run_id, decision_id, branch_id).await {
-                    Ok(data) => {
-                        snapshot.set(Some(data));
-                        auto_sync();
-                    }
-                    Err(message) => modal_error.set(Some(message)),
-                }
-            });
-        };
-
-    let cancel_flow_run = move |flow_run_id: i64| {
-        spawn(async move {
-            match api::cancel_flow_run(flow_run_id).await {
+            match api::run_task_flow(todo_id, flow_id).await {
                 Ok(data) => {
                     snapshot.set(Some(data));
                     auto_sync();
@@ -1406,10 +1337,6 @@ fn App() -> Element {
         .as_ref()
         .map(|data| data.dependencies.clone())
         .unwrap_or_default();
-    let ai_actions = snapshot_value
-        .as_ref()
-        .map(|data| data.ai_actions.clone())
-        .unwrap_or_default();
     let ai_runs = snapshot_value
         .as_ref()
         .map(|data| data.ai_runs.clone())
@@ -1417,10 +1344,6 @@ fn App() -> Element {
     let flows = snapshot_value
         .as_ref()
         .map(|data| data.flows.clone())
-        .unwrap_or_default();
-    let flow_runs = snapshot_value
-        .as_ref()
-        .map(|data| data.flow_runs.clone())
         .unwrap_or_default();
     let arrow_direction = snapshot_value
         .as_ref()
@@ -1568,7 +1491,6 @@ fn App() -> Element {
                         lists: lists.clone(),
                         todos: todos.clone(),
                         dependencies: dependencies.clone(),
-                        ai_actions: ai_actions.clone(),
                         ai_runs: ai_runs.clone(),
                         today: today.clone(),
                         today_label: today_text.clone(),
@@ -1805,8 +1727,8 @@ fn App() -> Element {
                                         all_todos: todos.clone(),
                                         lists: lists.clone(),
                                         dependencies: dependencies.clone(),
-                                        ai_actions: ai_actions.clone(),
-                                        ai_runs: ai_runs.clone(),
+                                                        ai_runs: ai_runs.clone(),
+                                        flows: flows.clone(),
                                         project_id: graph_project_value,
                                         today: today.clone(),
                                         focus_todo: graph_selected_todo,
@@ -1978,10 +1900,10 @@ fn App() -> Element {
                                                                         prerequisite_count: prerequisite_count,
                                                                         dependent_count: dependent_count,
                                                                         ai_latest: latest_run_for_task(&ai_runs, todo.id).cloned(),
-                                                                        ai_risk: latest_ai_run(&ai_runs, todo.id, AiTrigger::Risk).cloned(),
-                                                                        ai_due: latest_ai_run(&ai_runs, todo.id, AiTrigger::Due).cloned(),
-                                                                        ai_repeat: None,
-                                                                        ai_configured: ai_actions.iter().any(|action| action.todo_id == todo.id && action.enabled),
+                                                                        ai_configured: flows.iter().any(|record| {
+                                                                            record.todo_id == todo.id
+                                                                                && !record.ai_prompt().trim().is_empty()
+                                                                        }),
                                                                         on_toggle: move |id| toggle_todo(id),
                                                                         on_edit: move |todo| open_modal(ModalState::EditTodo { todo, ai_tab: false }),
                                                                         on_view_notes: move |todo| open_modal(ModalState::ViewNotes(todo)),
@@ -2036,20 +1958,12 @@ fn App() -> Element {
                             snapshot.set(Some(data));
                             auto_sync();
                         },
-                        ai_actions: ai_actions.clone(),
                         ai_runs: ai_runs.clone(),
-                        ai_busy: ai_modal_busy(),
-                        ai_error: ai_modal_error(),
-                        on_run_ai_action: run_ai_action,
                         flows: flows.clone(),
-                        flow_runs: flow_runs.clone(),
                         on_save_flow: save_flow,
-                        on_run_step_ai: run_step_ai,
+                        on_delete_flow: delete_flow,
                         on_run_flow: run_flow,
-                        on_complete_step: complete_flow_step,
-                        on_fail_step: fail_flow_step,
-                        on_choose_branch: choose_flow_branch,
-                        on_cancel_flow: cancel_flow_run,
+                        on_save_progress: save_progress,
                         on_created_todo: move |new_id| {
                             modal.set(None);
                             modal_error.set(None);

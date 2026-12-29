@@ -3995,14 +3995,45 @@ button:focus-visible {
 .dep-selected {
     display: flex;
     flex-wrap: wrap;
+    align-content: flex-start;
     align-items: center;
     gap: 6px;
     min-height: 34px;
+    max-height: 64px;
+    overflow-y: auto;
+    flex: 0 0 auto;
     margin-bottom: 6px;
     padding: 5px 8px;
     background: #f8f4ed;
     border: 1px solid #ebe2d6;
     border-radius: 12px;
+}
+.dep-selected.expanded {
+    max-height: 260px;
+}
+.dep-selected::-webkit-scrollbar {
+    width: 5px;
+}
+.dep-selected::-webkit-scrollbar-thumb {
+    background: var(--line-strong, #d8cdbe);
+    border-radius: 99px;
+}
+.dep-label-side {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+}
+.dep-expand-toggle {
+    border: 0;
+    background: none;
+    padding: 0 2px;
+    color: var(--coral-deep, #cf512b);
+    font-size: 11px;
+    font-weight: 700;
+    white-space: nowrap;
+}
+.dep-expand-toggle:hover {
+    text-decoration: underline;
 }
 
 .dep-empty {
@@ -12237,26 +12268,26 @@ html.graph-zen .graph-board:focus {
     .edit-modal .modal-form > * {
         flex: 0 0 auto;
     }
-    .edit-modal .deps-field {
+    .edit-modal .modal-form > .deps-field {
         flex: 1 1 auto;
         min-height: 0;
         display: flex;
         flex-direction: column;
     }
-    .edit-modal .deps-field > * {
+    .edit-modal .modal-form > .deps-field > * {
         flex: 0 0 auto;
     }
-    .edit-modal .dep-picker {
+    .edit-modal .modal-form > .deps-field .dep-picker {
         flex: 1 1 auto;
         min-height: 0;
         display: flex;
         flex-direction: column;
         overflow: hidden;
     }
-    .edit-modal .dep-toolbar {
+    .edit-modal .modal-form > .deps-field .dep-toolbar {
         flex: 0 0 auto;
     }
-    .edit-modal .dep-cand-list {
+    .edit-modal .modal-form > .deps-field .dep-cand-list {
         flex: 1 1 auto;
         min-height: 96px;
         max-height: none;
@@ -12334,6 +12365,18 @@ html.graph-zen .graph-board:focus {
     color: var(--coral-deep, #c8552f);
     box-shadow: 0 1px 4px rgba(57, 45, 32, 0.12),
         0 0 0 1px color-mix(in srgb, var(--coral) 22%, transparent);
+}
+.edit-tab-count {
+    display: inline-grid;
+    place-items: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--coral-soft, #fcebe4);
+    color: var(--coral-deep, #cf512b);
+    font-size: 10.5px;
+    font-weight: 750;
 }
 .edit-tab:focus-visible {
     outline: 2px solid var(--coral);

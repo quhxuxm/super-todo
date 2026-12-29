@@ -135,33 +135,6 @@ pub struct TaskIdArgs {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct SetTaskAiActionArgs {
-    /// Id of the task.
-    pub task_id: i64,
-    pub trigger: String,
-    /// Whether this AI action is enabled.
-    pub enabled: bool,
-    /// Instructions sent to the AI agent when the trigger fires.
-    #[serde(default)]
-    pub prompt: String,
-    #[serde(default)]
-    pub repeat_start: Option<String>,
-    #[serde(default)]
-    pub repeat_end: Option<String>,
-    #[serde(default)]
-    pub interval_minutes: Option<u32>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ClearTaskAiActionArgs {
-    /// Id of the task.
-    pub task_id: i64,
-    pub trigger: String,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
 pub struct ListAiActionsArgs {
     /// Filter by status: pending (default), running, succeeded, failed, cancelled or all.
     #[serde(default)]
@@ -214,6 +187,9 @@ pub struct CancelAiActionArgs {
 pub struct GetTaskFlowArgs {
     /// Id of the task.
     pub task_id: i64,
+    /// Optional execution flow id; defaults to the task's first execution.
+    #[serde(default)]
+    pub flow_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -223,9 +199,6 @@ pub struct CreateStepArgs {
     pub task_id: i64,
     /// Description of the new step.
     pub description: String,
-    /// Whether the new step starts completed.
-    #[serde(default)]
-    pub done: Option<bool>,
     /// Decision node id when adding the step into one of its branches.
     #[serde(default)]
     pub decision_id: Option<String>,
@@ -244,57 +217,28 @@ pub struct UpdateStepArgs {
     /// New step description.
     #[serde(default)]
     pub description: Option<String>,
-    /// Mark the step completed or not.
-    #[serde(default)]
-    pub done: Option<bool>,
-    /// Enable or disable the step's AI action.
-    #[serde(default)]
-    pub ai_enabled: Option<bool>,
-    /// Step AI trigger: enter, complete, fail or manual.
-    #[serde(default)]
-    pub ai_trigger: Option<String>,
-    /// Prompt for the step's AI action.
-    #[serde(default)]
-    pub ai_prompt: Option<String>,
-    /// Automatically complete the step when its AI action succeeds.
-    #[serde(default)]
-    pub ai_auto_complete: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct CompleteStepArgs {
-    /// Id of the active flow run instance.
-    pub flow_run_id: i64,
-    /// Node id of the active step to complete.
-    pub step_id: String,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct FailStepArgs {
-    /// Id of the active flow run instance.
-    pub flow_run_id: i64,
-    /// Node id of the active step to mark failed.
-    pub step_id: String,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ChooseBranchArgs {
-    /// Id of the active flow run instance.
-    pub flow_run_id: i64,
-    /// Node id of the decision waiting for a branch.
-    pub decision_id: String,
-    /// Branch id to take.
-    pub branch_id: String,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct FlowRunIdArgs {
-    /// Id of the flow run instance.
-    pub flow_run_id: i64,
+pub struct UpdateTaskFlowArgs {
+    /// Id of the task that owns the flow.
+    pub task_id: i64,
+    /// Optional execution flow id; defaults to the task's first execution.
+    #[serde(default)]
+    pub flow_id: Option<i64>,
+    /// Manual task progress percentage (0..100).
+    #[serde(default)]
+    pub manual_progress: Option<u8>,
+    /// Optional display name for this execution flow.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Flow mode: description (plain text) or flow (advanced flowchart).
+    #[serde(default)]
+    pub flow_mode: Option<String>,
+    /// Plain task description used by AI in description mode.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]

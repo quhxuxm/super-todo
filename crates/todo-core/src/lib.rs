@@ -112,6 +112,9 @@ pub struct Todo {
     /// work that can be done in this app.
     #[serde(default)]
     pub external: bool,
+    /// Manually entered progress percentage (0-100).
+    #[serde(default)]
+    pub progress: u8,
     pub list_id: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -217,18 +220,12 @@ pub struct AppSnapshot {
     /// and the canvas geometry stays independent of the domain model.
     #[serde(default)]
     pub graph_state: String,
-    /// Per-task AI action configuration for risk/due triggers.
-    #[serde(default)]
-    pub ai_actions: Vec<TaskAiAction>,
     /// AI action execution requests and their recorded results.
     #[serde(default)]
     pub ai_runs: Vec<TaskAiRun>,
     /// Per-task step/branch/loop flows and progress settings.
     #[serde(default)]
     pub flows: Vec<TaskFlowRecord>,
-    /// Flow run instances started by triggers or manually.
-    #[serde(default)]
-    pub flow_runs: Vec<TaskFlowRun>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -777,6 +774,7 @@ mod tests {
             due_date: due.map(str::to_string),
             risk_date: None,
             external: false,
+            progress: 0,
             list_id: list,
             created_at: id,
             updated_at: id,

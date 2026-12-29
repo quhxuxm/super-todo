@@ -4,7 +4,7 @@ Super Todo 桌面端内置一个 **Streamable HTTP MCP server**，通过 `http:/
 
 - **建立项目和任务**：创建项目、创建任务、设置截止日期/优先级、建立前置依赖
 - **查询状态**：列出项目与任务、查看任务详情与统计、读取任务之间的依赖关系、查看关键路径
-- **执行任务 AI 动作**：为任务配置风险阈值 / 截止时间 / 重复执行触发时的动作说明，领取到点触发的请求并回写执行结果
+- **执行任务 AI 流程**：为任务编写执行描述或绘制流程图，配置流程定时触发，领取自动或手动生成的请求并回写执行结果
 
 MCP server 与桌面 App 共用同一个 SQLite 数据库和同一套校验规则，AI 的写入会立即反映到桌面端；桌面端也会在约 1 秒内感知外部写入并刷新界面与提醒。
 
@@ -117,9 +117,9 @@ cargo build --release
 | `get_task_dependencies` | 查看单个任务的完整依赖上下文：前置、后续、未完成阻塞、关键路径位置 |
 | `get_critical_path` | 找出最长前置依赖链（关键路径），返回有序任务 id |
 | `query_tasks` | 按标题与备注做不区分大小写的文本搜索 |
-| `get_task_ai_actions` | 查看任务的 AI 动作配置与全部执行记录（含结果和错误） |
-| `list_ai_actions` | 列出 AI 执行请求，默认只返回 `pending`；支持按状态、触发时机、任务过滤，附带任务上下文与 Prompt |
-| `get_task_flow` | 读取任务的步骤流程：进度模式、进度百分比、步骤与分支节点、连线和各步骤的 AI 动作 |
+| `get_task_ai_actions` | 查看任务的全部 AI 执行记录（含结果和错误）；流程触发与手动执行使用 `trigger=flow`，旧记录可能保留历史触发标记 |
+| `list_ai_actions` | 列出 AI 执行请求，默认只返回 `pending`；支持按状态、触发时机（`flow` 或旧版标记）、任务过滤，附带任务上下文与 Prompt |
+| `get_task_flow` | 读取任务的执行流程（可用 `flowId` 指定某条，默认第一条）：执行模式（`description` 描述 / `flow` 流程图）、描述文本、步骤与分支节点、连线、触发配置与渲染后的 Prompt |
 
 ### 写入工具
 
@@ -136,26 +136,28 @@ cargo build --release
 | `add_dependency` | 为一个任务添加前置依赖；自动拦截自依赖、重复、循环 |
 | `remove_dependency` | 移除任务的一个前置依赖 |
 | `clear_completed` | 永久删除所有已完成任务 |
-| `set_task_ai_action` | 配置任务的 AI 动作：`trigger` 为 `risk`、`due` 或 `repeat`，`enabled` 控制开关，`prompt` 为动作说明；重复执行还需 `repeatStart`、`repeatEnd`（`YYYY-MM-DDTHH:MM`）与 `intervalMinutes`（1–10080） |
-| `clear_task_ai_action` | 清除任务某个触发时机的 AI 动作，并取消该时机未执行的请求 |
 | `create_step` | 在任务流程中创建步骤：默认追加到主流程末尾（end 前）；传 `decisionId` + `branchId` 时追加到对应分支末尾 |
-| `update_step` | 修改步骤描述、完成状态，或配置步骤的 AI 动作（`aiEnabled`、`aiTrigger` 取 `enter`/`complete`/`fail`/`manual`、`aiPrompt`） |
+| `update_step` | 修改步骤描述或完成状态 |
+| `update_task_flow` | 更新任务流程（可用 `flowId` 指定某条，默认第一条）的执行模式（`name` 为流程名称，`flowMode` 取 `description`/`flow`）与任务描述（`description`）；`manualProgress` 更新任务的手动进度百分比 |
+| `set_flow_trigger` | 配置任务流程触发：到达 `startAt` 时按任务描述/流程图启动一次 AI 执行；提供 `intervalMinutes` 可重复，可选 `repeatEndAt` |
+| `run_task_flow` | 立即按任务某条执行流程的描述或流程图手动发起一次 AI 执行（可用 `flowId` 指定）；内容为空时失败 |
 | `delete_step` | 删除步骤，并自动把其主流程上下游重新连接 |
 | `claim_ai_action` | 原子领取一条待执行请求（`pending` → `running`），返回任务上下文与 Prompt；已被领取时失败 |
 | `complete_ai_action` | 回写执行结果：`runId` + `status`（`succeeded` / `failed`）+ `result` 或 `error`；标记 `succeeded` 时必须提供非空 `result`，结果保存在任务内 |
-| `cancel_ai_action` | 取消一条待执行的 AI 动作请求 |
+| `cancel_ai_action` | 取消一条待执行的 AI 执行请求 |
 
-### 任务 AI 动作
+### 任务流程 AI 执行
 
-每个任务可以配置三组 AI 动作（`trigger` = `risk` / `due` / `repeat`），分别对应「到达风险阈值时间」「到达截止时间」和「在指定时间段内按固定间隔重复执行」：
+每个任务可以添加多个 AI 执行（`task_flows`），每条执行都有自己的内容与定时触发，分别在不同时间点运行；不再支持风险日期、截止日期或重复规则的个人 AI 动作。任务进度仅由用户手动填写：
 
-1. 用 `set_task_ai_action`（或桌面端任务详情/编辑弹窗里的「AI 动作」）配置动作说明并启用。`repeat` 需要 `repeatStart`、`repeatEnd`（本地时间 `YYYY-MM-DDTHH:MM`，结束时间包含在内）和 `intervalMinutes`（1 到 10080）；`risk`/`due` 会忽略这些计划字段。
-2. 到达对应时间且任务未完成时，调度器在数据库里生成一条 `pending` 的 AI 执行请求；同一任务、触发时机与时间点只会生成一次。修改日期或重复计划后新时间点可再次触发。`repeat` 只在每个到期时刻考虑开始时间到当前时间（不超过结束时间）之间最新的一个槽位，应用关闭后重新打开不会补跑所有过期槽位；若上一轮重复请求仍为 `pending` / `running`，新槽位会生成一条 `cancelled` 记录并跳过，不会重叠执行。任务完成或禁用动作会取消未执行的请求。
-3. Agent 使用 `list_ai_actions` 查看待执行请求（包含任务标题、备注、项目、截止/风险时间、Prompt），用 `claim_ai_action` 领取，然后执行动作。
-4. 使用 `complete_ai_action` 提交 `result`（或 `error`）与 `agent` 名称，结果写入执行记录并显示在任务的 AI 动作区；标记 `succeeded` 必须带非空 `result`。`get_task` / `list_tasks` 返回的 `aiRiskAction` / `aiDueAction` / `aiRepeatAction`（含重复计划字段）也包含最近一次执行状态与结果。
-5. 如需自动执行，可在桌面端「设置 → AI Agent 接入 → AI 动作自动执行」开启自动执行并选择本机 Agent。桌面端会自动检测已安装的 Codex、OpenCode、WorkBuddy（包括桌面应用内置 CLI 与常见的命令行安装位置），无需填写命令；未检测到本机 Agent 时请求会保持 `pending`，等待接入的 MCP Agent 领取，界面会显示安装/登录提示与「重新检测」。
+1. 每条执行用 `flowMode` 选择 `description`（描述模式）或 `flow`（流程图模式）。描述模式下 AI 使用任务描述；流程图模式（高级）下在流程画布中绘制步骤、判断分支和循环，系统会把流程图渲染成文字大纲作为 AI 的 Prompt；流程节点本身不再配置单独的 AI 动作，步骤也不参与进度计算。
+2. 用 `set_flow_trigger` 为当前执行配置定时触发（`startAt` 为本地时间 `YYYY-MM-DDTHH:MM`，可选 `intervalMinutes` 与重复结束时间 `repeatEndAt`）。到达触发时间且任务未完成时会生成一条 `pending` 的 AI 执行请求；同一执行上一轮请求仍为 `pending` / `running` 时新槽位会跳过，不同执行互不影响。
+3. 也可以调用 `run_task_flow` 手动发起某条执行的请求；描述和流程图为空时触发会被跳过或拒绝。
+4. Agent 使用 `list_ai_actions` 查看待执行请求（包含任务标题、备注、项目、日期、Prompt），用 `claim_ai_action` 领取，然后执行动作。
+5. 使用 `complete_ai_action` 提交 `result`（或 `error`）与 `agent` 名称，结果写入执行记录并显示在任务界面；标记 `succeeded` 必须带非空 `result`。
+6. 如需自动执行，可在桌面端「设置 → AI Agent 接入 → AI 自动执行」开启自动执行并选择本机 Agent。桌面端会自动检测已安装的 Codex、OpenCode、WorkBuddy（包括桌面应用内置 CLI 与常见的命令行安装位置），无需填写命令；未检测到本机 Agent 时请求会保持 `pending`，等待接入的 MCP Agent 领取，界面会显示安装/登录提示与「重新检测」。
 
-桌面端任务行的 AI 状态标签和任务详情里的 AI 动作区会实时反映请求状态与结果；`complete_ai_action` 写入后会刷新桌面界面并参与 GitHub 备份同步。
+桌面端任务行的 AI 状态标签、任务流程面板和任务概况会实时显示最近执行状态与结果；任务进度只在任务信息页手动输入；`complete_ai_action` 写入后会刷新桌面界面并参与 GitHub 备份同步。旧版本遗留的 `risk` / `due` / `step` 等执行记录仍可读取，但不会再产生新的触发请求。
 
 ### 依赖语义
 

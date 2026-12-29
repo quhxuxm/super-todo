@@ -20,9 +20,6 @@ pub fn TaskRow(
     prerequisite_count: usize,
     dependent_count: usize,
     ai_latest: Option<TaskAiRun>,
-    ai_risk: Option<TaskAiRun>,
-    ai_due: Option<TaskAiRun>,
-    ai_repeat: Option<TaskAiRun>,
     ai_configured: bool,
     on_toggle: EventHandler<i64>,
     on_edit: EventHandler<Todo>,
@@ -97,14 +94,10 @@ pub fn TaskRow(
         .map(|run| status_label(run.status))
         .unwrap_or_else(|| t("ai.row.configured"));
     let ai_badge_title = format!("{} · {}", t("ai.title"), ai_badge_label);
-    let ai_sections: Vec<(AiTrigger, TaskAiRun)> = [
-        (AiTrigger::Risk, ai_risk),
-        (AiTrigger::Due, ai_due),
-        (AiTrigger::Repeat, ai_repeat),
-    ]
-    .into_iter()
-    .filter_map(|(trigger, run)| run.map(|run| (trigger, run)))
-    .collect();
+    let ai_sections: Vec<(AiTrigger, TaskAiRun)> = ai_latest
+        .iter()
+        .map(|run| (run.trigger, run.clone()))
+        .collect();
     let show_meta = (show_list && list.is_some())
         || todo.external
         || due_label.is_some()

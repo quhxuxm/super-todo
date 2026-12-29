@@ -36,7 +36,7 @@
 super-todo/
 ├── crates/todo-core/          # 共享领域模型与纯逻辑
 │   ├── src/lib.rs             # 模型、校验、排序、筛选、统计、IPC 类型
-│   ├── src/ai.rs              # 任务 AI 动作类型、触发计算与 Prompt 校验
+│   ├── src/ai.rs              # 任务流程 AI 执行记录与触发标记
 │   ├── src/graph.rs           # 依赖 DAG 校验、阻塞/后续计算、拓扑分层布局
 │   ├── src/i18n.rs            # 中英文文本表
 │   └── src/sync.rs            # GitHub 同步配置/结果类型（不含令牌）
@@ -45,12 +45,12 @@ super-todo/
 │   └── src/db.rs              # rusqlite 数据访问、迁移、事务、级联、VACUUM INTO 快照
 ├── crates/todo-mcp/           # MCP server（stdio 二进制 + HTTP 服务）
 │   ├── src/lib.rs             # TodoMcpServer 与工具实现
-│   ├── src/server.rs          # rmcp 工具定义：项目/任务/依赖/AI 动作
+│   ├── src/server.rs          # rmcp 工具定义：项目/任务/依赖/执行流程/AI 执行
 │   ├── src/args.rs            # CLI 参数
 │   └── src/main.rs            # CLI 入口与数据库路径解析（读取 sqliteDir）
 ├── src-tauri/                 # Tauri 2 后端
 │   ├── src/lib.rs             # #[tauri::command]、状态管理与异步同步
-│   ├── src/ai_actions.rs      # AI 动作调度器与 Agent CLI 自动执行
+│   ├── src/ai_actions.rs      # 任务流程 AI 执行调度器与 Agent CLI 自动执行
 │   ├── src/agent_config.rs    # 检测本机 Agent 并写入 MCP 配置
 │   ├── src/github.rs          # 同步配置存储、仓库提交、错误映射
 │   ├── src/notifications.rs   # 提醒计划计算与系统通知调度
@@ -81,7 +81,7 @@ super-todo/
 
 1. `cargo tauri dev` 启动 `dx serve`（开发服务器，端口 `1420`），随后运行桌面窗口；Windows 下 `scripts/run-dx.cmd` 对 `dx` 做了一层封装。
 2. 前端通过 `bridge.js` 调用 `window.__TAURI_INTERNALS__.invoke`，将命令参数序列化为 JSON。
-3. Tauri 命令在 `Mutex<Database>` 上执行 SQLite 操作，并返回完整的 `AppSnapshot`（含项目、任务、依赖、AI 动作与执行记录、箭头方向与 `graphState`）；前端无需处理局部状态合并。
+3. Tauri 命令在 `Mutex<Database>` 上执行 SQLite 操作，并返回完整的 `AppSnapshot`（含项目、任务、依赖、流程、AI 执行记录、箭头方向与 `graphState`）；前端无需处理局部状态合并。
 4. 同步开启时，每次本地写入成功后前端调用 `github_sync_now`；后端在数据库锁之外发起 HTTPS 请求，比较版本后按需导入或导出快照。
 5. 桌面端每约 1 秒轮询 `external_change_stamp`；MCP server 或独立 `super-todo-mcp` 写入后，UI 会近乎实时地重新加载快照并重排提醒。图谱画布状态（位置、卡片尺寸、视口与布局）以 JSON 存入 SQLite 的 `app_settings.graphState`，因此也随 GitHub 备份一起迁移。
 6. `cargo tauri build` 时，`dx build --release --web` 将 WASM、JS、CSS 输出到 `frontend/target/dx/super-todo-ui/release/web/public`，Tauri 会把该目录嵌入安装包。
@@ -96,7 +96,7 @@ super-todo/
 - 图谱与界面：`export_graph_image`、`set_ui_language`、`set_graph_arrow_direction`、`save_graph_state`、`set_graph_fullscreen`
 - 自动更新：`updater::app_version`、`updater::check_update`、`updater::install_update`、`updater::update_progress`、`updater::relaunch_app`、`updater::update_get_download_location`、`updater::update_choose_download_directory`、`updater::update_save_download_location`
 - 数据存储位置：`sqlite_get_location`、`sqlite_save_location`、`sqlite_choose_directory`
-- 任务 AI 动作：`save_task_ai_actions`、`run_task_ai_action`、`ai_detect_agents`、`ai_list_models`、`ai_list_all_models`、`ai_get_agent_settings`、`ai_save_agent_settings`
+- 任务流程与 AI 执行：`save_task_flow`、`delete_task_flow`、`run_task_flow`、`set_task_progress`、`ai_detect_agents`、`ai_list_models`、`ai_list_all_models`、`ai_get_agent_settings`、`ai_save_agent_settings`
 
 其中 `update_todo` 的 `dependsOnIds` 为 `null` 时保留原有依赖，传入数组时整体替换该任务的前置依赖；`restore_todo` 接收 `{ todo, dependsOnIds, dependentIds }` 以支持带依赖的撤销。
 
@@ -130,7 +130,7 @@ super-todo/
   - Linux：`~/.local/share/com.supertodo.desktop/`（数据），`~/.config/com.supertodo.desktop/`（同步配置）
   - Android：`/data/user/0/com.supertodo.desktop/`（应用私有目录，`super-todo.db` 与 `github-sync.json` 位于此处）
   - iOS：应用沙盒内 `Library/Application Support/com.supertodo.desktop/`（模拟器位于对应模拟器设备的数据容器下）
-- SQLite 表（`SCHEMA_VERSION = 9`）：`lists`、`todos`、`todo_dependencies(todo_id, depends_on_id, created_at)`、`sync_revision`、`app_settings`、`task_ai_actions`、`task_ai_runs`；外键 `ON DELETE CASCADE` 保证删除任务时依赖边与 AI 配置/记录自动清理
+- SQLite 表（`SCHEMA_VERSION = 16`）：`lists`、`todos`（含手动 `progress`）、`todo_dependencies(todo_id, depends_on_id, created_at)`、`sync_revision`、`app_settings`、`task_ai_runs`（含关联执行的 `flow_id`）、`task_flows`（一个任务可有多条执行记录：`id`、`todo_id`、`name`、`flow_mode`、`description`、`trigger`）；外键 `ON DELETE CASCADE` 保证删除任务时依赖边、执行流程与 AI 执行记录自动清理；升级时迁移旧单流程数据、把原进度迁入任务行，并删除已废弃的 `task_ai_actions` 表
   - `lists` 包含 `notes`、`color`、`position`、`created_at`；`todos` 包含 `priority`、`risk_date`、`external`、`completed_at` 等字段
   - `app_settings` 以键值形式保存 `graphState` JSON（节点位置、卡片尺寸、视口与布局等），因此图谱画布状态持久化在 SQLite 中并随 GitHub 备份一起迁移，而不只存在于浏览器 localStorage
 - 同步配置：`github-sync.json`，与数据库分开保存；数据存储位置记录在平台配置目录的 `app-settings.json` 中
@@ -151,7 +151,7 @@ super-todo/
 
 桌面端内置 Streamable HTTP MCP server，默认端点 `http://127.0.0.1:39393/mcp`（桌面 App 启动时会自动启动并把端点合并写入已安装的 codex、opencode、workbuddy 与 workbuddy-code 配置文件，包括 `~/.codebuddy/mcp.json`；端口被占用时依次尝试后续端口，实际端口以界面显示为准）。在「设置 → AI Agent 接入 → MCP 接入」中仍可点击「重新配置 Agent」或「启动并配置 Agent」手动覆盖更新，也可临时停止服务，下次启动桌面 App 时会再次自动启动并更新配置。
 
-MCP 工具覆盖项目备注与任务 AI 动作：`update_project`、`get_task_ai_actions`、`set_task_ai_action`、`clear_task_ai_action`、`list_ai_actions`、`claim_ai_action`、`complete_ai_action`、`cancel_ai_action`，以及 `get_snapshot`、`list_projects`、`list_tasks`、`get_task`、`get_stats`、`list_dependencies`、`get_task_dependencies`、`get_critical_path`、`query_tasks`、`create_project`、`delete_project`、`complete_project`、`create_task`、`update_task`、`complete_task`、`delete_task`、`add_dependency`、`remove_dependency`、`clear_completed`。MCP server 与桌面 App 共用同一个 SQLite 数据库和同一套校验规则；桌面端每约 1 秒轮询 `external_change_stamp`，因此 AI 的写入会近乎实时地反映到桌面界面、提醒与同步。另提供独立 stdio 二进制 `super-todo-mcp`，它会从平台配置目录的 `app-settings.json` 读取 `sqliteDir` 以跟随自定义数据存储位置（也可用 `--db` 或 `SUPER_TODO_DB` 覆盖）。完整工具协议见 [MCP.md](MCP.md)。
+MCP 工具覆盖项目备注、任务流程与 AI 执行：`update_project`、`get_task_ai_actions`、`list_ai_actions`、`claim_ai_action`、`complete_ai_action`、`cancel_ai_action`、`get_task_flow`、`update_task_flow`、`set_flow_trigger`、`run_task_flow`、`create_step`、`update_step`、`delete_step`，以及 `get_snapshot`、`list_projects`、`list_tasks`、`get_task`、`get_stats`、`list_dependencies`、`get_task_dependencies`、`get_critical_path`、`query_tasks`、`create_project`、`delete_project`、`complete_project`、`create_task`、`update_task`、`complete_task`、`delete_task`、`add_dependency`、`remove_dependency`、`clear_completed`。MCP server 与桌面 App 共用同一个 SQLite 数据库和同一套校验规则；桌面端每约 1 秒轮询 `external_change_stamp`，因此 AI 的写入会近乎实时地反映到桌面界面、提醒与同步。另提供独立 stdio 二进制 `super-todo-mcp`，它会从平台配置目录的 `app-settings.json` 读取 `sqliteDir` 以跟随自定义数据存储位置（也可用 `--db` 或 `SUPER_TODO_DB` 覆盖）。完整工具协议见 [MCP.md](MCP.md)。
 
 ## 自动更新与全自动发版
 

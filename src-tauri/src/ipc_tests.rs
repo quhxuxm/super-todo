@@ -103,8 +103,6 @@ fn tauri_ipc_smoke_test() {
         "sqlite_save_location",
         "update_get_download_location",
         "update_save_download_location",
-        "save_task_ai_actions",
-        "run_task_ai_action",
         "ai_detect_agents",
         "ai_list_models",
         "ai_list_all_models",
@@ -139,8 +137,6 @@ fn tauri_ipc_smoke_test() {
             sqlite_save_location,
             updater::update_get_download_location,
             updater::update_save_download_location,
-            save_task_ai_actions,
-            run_task_ai_action,
             ai_detect_agents,
             ai_list_models,
             ai_list_all_models,
@@ -664,8 +660,8 @@ fn tauri_ipc_smoke_test() {
         "{relative_update_dir}"
     );
 
-    // 10. Task AI actions: save configuration, create a manual run, and persist
-    // the optional CLI execution command setting.
+    // 10. Task flow AI runs: persist a description, create a manual run, and
+    // persist the optional CLI execution command setting.
     let created = ipc(
         &webview,
         "create_todo",
@@ -680,27 +676,29 @@ fn tauri_ipc_smoke_test() {
         .unwrap()["id"]
         .as_i64()
         .unwrap();
-    let ai_snapshot = ipc(
+    let flow_snapshot = ipc(
         &webview,
-        "save_task_ai_actions",
+        "save_task_flow",
         json!({
             "input": {
                 "todoId": task_id,
-                "risk": { "enabled": true, "prompt": "分析这个任务的风险" },
-                "due": { "enabled": false, "prompt": "" }
+                "mode": "steps",
+                "manualProgress": 0,
+                "flowMode": "description",
+                "description": "分析这个任务的风险",
+                "flow": {},
+                "trigger": {}
             }
         }),
     )
-    .expect("save ai actions");
-    assert_eq!(ai_snapshot["aiActions"].as_array().unwrap().len(), 2);
-    let risk_action = ai_snapshot["aiActions"]
+    .expect("save task flow");
+    let record = flow_snapshot["flows"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|action| action["trigger"] == "risk")
-        .expect("risk action present");
-    assert_eq!(risk_action["enabled"], true);
-    assert_eq!(risk_action["prompt"], json!("分析这个任务的风险"));
+        .find(|flow| flow["todoId"] == task_id)
+        .expect("flow record present");
+    assert_eq!(record["description"], json!("分析这个任务的风险"));
 
     let agents = ipc(&webview, "ai_detect_agents", Value::Null).expect("detect agents");
     assert_eq!(agents.as_array().unwrap().len(), 3);
@@ -720,10 +718,10 @@ fn tauri_ipc_smoke_test() {
 
     let ran = ipc(
         &webview,
-        "run_task_ai_action",
-        json!({ "todoId": task_id, "trigger": "risk" }),
+        "run_task_flow",
+        json!({ "todoId": task_id }),
     )
-    .expect("run ai action");
+    .expect("run ai flow");
     assert_eq!(ran["aiRuns"].as_array().unwrap().len(), 1);
     assert_eq!(ran["aiRuns"][0]["status"], json!("pending"));
     assert_eq!(ran["aiRuns"][0]["source"], json!("manual"));

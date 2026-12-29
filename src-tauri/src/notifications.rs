@@ -306,6 +306,7 @@ mod tests {
             due_date: due.map(str::to_string),
             risk_date: risk.map(str::to_string),
             external: false,
+            progress: 0,
             list_id: 1,
             created_at: 0,
             updated_at: 0,

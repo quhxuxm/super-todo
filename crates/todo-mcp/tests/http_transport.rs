@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use super_todo_core::{AiRunSource, AiTrigger};
+use super_todo_core::{AiRunSource, AiRunStatus, AiTrigger};
 use super_todo_mcp::serve_http;
 use super_todo_store::Database;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -54,19 +54,12 @@ async fn http_transport_handles_initialize_and_tool_calls() {
     .await;
     assert!(listed.contains("default") || listed.contains("\u{9ed8}\u{8ba4}"), "list_projects failed: {listed}");
 
-    // Task AI actions: configure, queue a run, claim it and record the result.
-    let configured = post(
-        port,
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"set_task_ai_action","arguments":{"taskId":1,"trigger":"risk","enabled":true,"prompt":"分析风险"}}}"#,
-    )
-    .await;
-    assert!(configured.contains("分析风险"), "set_task_ai_action failed: {configured}");
-
+    // Task AI runs: queue a flow run, claim it and record the result.
     {
         let mut db = db_handle.lock().unwrap();
         db.create_ai_run(
             1,
-            AiTrigger::Risk,
+            AiTrigger::Flow,
             AiRunSource::Trigger,
             Some("2026-12-20T09:00"),
             "分析风险".into(),
@@ -103,12 +96,12 @@ async fn http_transport_handles_initialize_and_tool_calls() {
     .await;
     assert!(completed.contains("建议先处理法务审核") && completed.contains("succeeded"), "complete_ai_action failed: {completed}");
 
-    let task = post(
+    let task_runs = post(
         port,
-        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"get_task","arguments":{"id":1}}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"get_task_ai_actions","arguments":{"id":1}}}"#,
     )
     .await;
-    assert!(task.contains("建议先处理法务审核") && task.contains("aiRiskAction"), "get_task missing AI result: {task}");
+    assert!(task_runs.contains("建议先处理法务审核") && task_runs.contains("flow"), "get_task_ai_actions missing AI result: {task_runs}");
 
     let trigger = post(
         port,
@@ -162,44 +155,44 @@ async fn http_transport_handles_initialize_and_tool_calls() {
     let updated_step = post(
         port,
         &format!(
-            r#"{{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{{"name":"update_step","arguments":{{"taskId":1,"nodeId":"{step_id}","description":"需求梳理完成","done":true,"aiEnabled":true,"aiTrigger":"enter","aiPrompt":"整理需求清单","aiAutoComplete":true}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{{"name":"update_step","arguments":{{"taskId":1,"nodeId":"{step_id}","description":"需求梳理完成"}}}}}}"#
         ),
     )
     .await;
     assert!(
-        updated_step.contains("需求梳理完成") && updated_step.contains("整理需求清单"),
+        updated_step.contains("需求梳理完成"),
         "update_step failed: {updated_step}"
     );
-    {
-        let db = db_handle.lock().unwrap();
-        let snapshot = db.snapshot().unwrap();
-        let record = snapshot.flows.iter().find(|r| r.todo_id == 1).unwrap();
-        assert_eq!(record.progress(), 100);
-        let step = record.flow.step_nodes().next().unwrap();
-        assert!(step.ai.as_ref().is_some_and(|ai| ai.enabled && ai.prompt == "整理需求清单"));
-    }
 
-    let started_flow = post(
+    let updated_flow = post(
         port,
-        r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"run_task_flow","arguments":{"taskId":1}}}"#,
+        r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"update_task_flow","arguments":{"taskId":1,"flowMode":"description","description":"整理需求清单"}}}"#,
     )
     .await;
     assert!(
-        started_flow.contains("waiting") && started_flow.contains("runs"),
+        updated_flow.contains("description") && updated_flow.contains("整理需求清单"),
+        "update_task_flow failed: {updated_flow}"
+    );
+
+    let started_flow = post(
+        port,
+        r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"run_task_flow","arguments":{"taskId":1}}}"#,
+    )
+    .await;
+    assert!(
+        started_flow.contains("description") && started_flow.contains("整理需求清单"),
         "run_task_flow failed: {started_flow}"
     );
     {
         let db = db_handle.lock().unwrap();
         let snapshot = db.snapshot().unwrap();
-        let flow_run = snapshot.flow_runs.last().expect("flow run instance");
-        assert_eq!(flow_run.state.current.as_deref(), Some(step_id.as_str()));
-        let step_run = snapshot
+        let run = snapshot
             .ai_runs
             .iter()
-            .find(|run| run.flow_run_id == Some(flow_run.id))
-            .expect("enter step AI run");
-        assert_eq!(step_run.step_id.as_deref(), Some(step_id.as_str()));
-        assert_eq!(step_run.prompt, "整理需求清单");
+            .find(|run| run.trigger == AiTrigger::Flow && run.source == AiRunSource::Manual)
+            .expect("flow AI run");
+        assert_eq!(run.prompt, "整理需求清单");
+        assert_eq!(run.status, AiRunStatus::Pending);
     }
 
     let deleted_step = post(

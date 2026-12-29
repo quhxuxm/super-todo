@@ -1,7 +1,7 @@
 //! Scheduler and automatic executor for task AI actions.
 //!
 //! The scheduler is independent from OS notification scheduling because it
-//! needs to mutate the database when a task's risk or due time is reached.
+//! needs to mutate the database when a flow trigger slot is reached.
 //! Installed agents (Codex, OpenCode, WorkBuddy) are discovered from the
 //! GUI app's limited PATH, common install locations and desktop app bundles,
 //! so users only pick a detected agent instead of writing a command template.
@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super_todo_core::{
-    due_ai_triggers, due_flow_triggers, t, t_args, AiRunSource, AiRunStatus, AiRunTarget,
-    AiTrigger, AppSnapshot, FlowRunStatus, TaskAiRun,
+    due_flow_triggers, t, t_args, AiRunSource, AiRunStatus, AiRunTarget,
+    AiTrigger, AppSnapshot, TaskAiRun,
 };
 use super_todo_store::Database;
 use tauri::{AppHandle, Manager};
@@ -710,32 +710,23 @@ pub fn tick_state(state: &AppState) -> bool {
             snapshot = refreshed;
         }
 
-        for trigger in due_ai_triggers(&snapshot, &now_local) {
-            match db.create_ai_run(
+        // Flow triggers start a task AI run from the description or flowchart.
+        for trigger in due_flow_triggers(&snapshot, &now_local) {
+            match db.create_flow_ai_run(
                 trigger.todo_id,
-                trigger.trigger,
+                Some(trigger.flow_id),
                 AiRunSource::Trigger,
                 Some(&trigger.scheduled_for),
                 trigger.prompt,
             ) {
                 Ok(Some(_)) => changed = true,
                 Ok(None) => {}
-                Err(error) => eprintln!("[super-todo] could not create AI run: {error}"),
+                Err(error) => eprintln!("[super-todo] could not start flow AI run: {error}"),
             }
         }
 
-        // Flow triggers start a new flow run instance, or record a skipped
-        // slot when the previous instance has not finished yet.
-        for trigger in due_flow_triggers(&snapshot, &now_local) {
-            match db.start_flow_run_at(trigger.todo_id, &trigger.scheduled_for) {
-                Ok(true) => changed = true,
-                Ok(false) => {}
-                Err(error) => eprintln!("[super-todo] could not start flow run: {error}"),
-            }
-        }
-
-        // Cancel queued runs whose task was completed, whose task action was
-        // disabled/cleared, or whose owning flow run was cancelled.
+        // Cancel queued flow runs whose task was completed or whose flow prompt
+        // became empty.
         for run in snapshot
             .ai_runs
             .iter()
@@ -746,31 +737,20 @@ pub fn tick_state(state: &AppState) -> bool {
                 .iter()
                 .find(|todo| todo.id == run.todo_id)
                 .is_some_and(|todo| !todo.completed);
-            let action_active = if !task_active {
-                false
-            } else {
-                match run.target_kind {
-                    AiRunTarget::Task => snapshot.ai_actions.iter().any(|action| {
-                        action.todo_id == run.todo_id
-                            && action.trigger == run.trigger
-                            && action.enabled
-                            && !action.prompt.trim().is_empty()
-                    }),
-                    AiRunTarget::Step => match run.flow_run_id {
-                        None => true,
-                        Some(flow_run_id) => snapshot
-                            .flow_runs
-                            .iter()
-                            .find(|flow_run| flow_run.id == flow_run_id)
-                            .is_some_and(|flow_run| {
-                                !matches!(
-                                    flow_run.status,
-                                    FlowRunStatus::Cancelled | FlowRunStatus::Skipped
-                                )
-                            }),
-                    },
-                }
-            };
+            let action_active = task_active
+                && run.target_kind == AiRunTarget::Task
+                && run.trigger == AiTrigger::Flow
+                && match run.flow_id {
+                    Some(flow_id) => snapshot
+                        .flows
+                        .iter()
+                        .find(|record| record.id == flow_id && record.todo_id == run.todo_id)
+                        .is_some_and(|record| !record.ai_prompt().is_empty()),
+                    None => snapshot
+                        .flows
+                        .iter()
+                        .any(|record| record.todo_id == run.todo_id && !record.ai_prompt().is_empty()),
+                };
             if !action_active && db.cancel_ai_run(run.id).is_ok() {
                 changed = true;
             }
@@ -887,8 +867,8 @@ fn build_agent_prompt(snapshot: &AppSnapshot, run: &TaskAiRun) -> String {
         AiTrigger::Complete => t("ai.trigger.complete"),
         AiTrigger::Fail => t("ai.trigger.fail"),
         AiTrigger::Manual => t("ai.trigger.manual"),
+        AiTrigger::Flow => t("ai.trigger.flow"),
     };
-    let flow_context = build_flow_context(snapshot, run);
     t_args(
         "ai.prompt.context",
         &[
@@ -898,92 +878,9 @@ fn build_agent_prompt(snapshot: &AppSnapshot, run: &TaskAiRun) -> String {
             due,
             risk,
             notes,
-            flow_context,
             run.prompt.clone(),
         ],
     )
-}
-
-fn flow_run_status_label(status: FlowRunStatus) -> String {
-    let key = match status {
-        FlowRunStatus::Pending => "flow.run.status.pending",
-        FlowRunStatus::Running => "flow.run.status.running",
-        FlowRunStatus::Waiting => "flow.run.status.waiting",
-        FlowRunStatus::WaitingDecision => "flow.run.status.waiting_decision",
-        FlowRunStatus::Completed => "flow.run.status.completed",
-        FlowRunStatus::Failed => "flow.run.status.failed",
-        FlowRunStatus::Cancelled => "flow.run.status.cancelled",
-        FlowRunStatus::Skipped => "flow.run.status.skipped",
-    };
-    t(key).to_string()
-}
-
-fn build_flow_context(snapshot: &AppSnapshot, run: &TaskAiRun) -> String {
-    let flow_run = match run.flow_run_id {
-        Some(id) => snapshot.flow_runs.iter().find(|item| item.id == id),
-        None => snapshot
-            .flow_runs
-            .iter()
-            .rev()
-            .find(|item| item.todo_id == run.todo_id && item.is_active())
-            .or_else(|| {
-                snapshot
-                    .flow_runs
-                    .iter()
-                    .rev()
-                    .find(|item| item.todo_id == run.todo_id)
-            }),
-    };
-    let Some(flow_run) = flow_run else {
-        return t("ai.prompt.flow_none").to_string();
-    };
-    let mut lines = vec![t_args(
-        "ai.prompt.flow_header",
-        &[
-            flow_run.id.to_string(),
-            flow_run_status_label(flow_run.status),
-        ],
-    )];
-    if let Some(current) = flow_run
-        .state
-        .current
-        .as_deref()
-        .and_then(|id| flow_run.state.steps.iter().find(|step| step.step_id == id))
-    {
-        lines.push(t_args("ai.prompt.flow_current", &[current.description.clone()]));
-    }
-    let done = flow_run
-        .state
-        .steps
-        .iter()
-        .filter(|step| step.status == super_todo_core::FlowStepStatus::Done)
-        .count();
-    lines.push(t_args(
-        "ai.prompt.flow_progress",
-        &[done.to_string(), flow_run.state.steps.len().to_string()],
-    ));
-    let mut results = Vec::new();
-    for step in &flow_run.state.steps {
-        let Some(step_run) = snapshot
-            .ai_runs
-            .iter()
-            .filter(|item| {
-                item.flow_run_id == Some(flow_run.id)
-                    && item.step_id.as_deref() == Some(step.step_id.as_str())
-                    && !item.result.trim().is_empty()
-            })
-            .max_by_key(|item| (item.finished_at.unwrap_or(item.created_at), item.id))
-        else {
-            continue;
-        };
-        let excerpt: String = step_run.result.trim().chars().take(400).collect();
-        results.push(t_args(
-            "ai.prompt.flow_result",
-            &[step.description.clone(), excerpt],
-        ));
-    }
-    lines.extend(results);
-    lines.join("\n")
 }
 
 fn plain_text_from_html(html: &str) -> String {
@@ -2012,6 +1909,7 @@ mod tests {
             todo_id: 1,
             target_kind: super_todo_core::AiRunTarget::Task,
             flow_run_id: None,
+            flow_id: None,
             step_id: None,
             step_description: None,
             trigger: AiTrigger::Repeat,

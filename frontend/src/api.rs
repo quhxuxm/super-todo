@@ -24,7 +24,7 @@ pub struct McpConfigResult {
 }
 use super_todo_core::{
     AppSnapshot, CreateListInput, CreateTodoInput, GithubSyncConfigView, GithubSyncResult,
-    GithubSyncSettingsInput, RestoreCompletionInput, RestoreTodoInput, SaveTaskAiActionsInput,
+    GithubSyncSettingsInput, RestoreCompletionInput, RestoreTodoInput,
     ToggleTodoResult, UpdateListInput, UpdateTodoInput,
 };
 
@@ -354,73 +354,24 @@ pub struct AiAgentInfo {
     pub path: Option<String>,
 }
 
-/// Saves the risk/due AI action configuration of one task.
-pub async fn save_task_ai_actions(input: SaveTaskAiActionsInput) -> Result<AppSnapshot, String> {
-    call("save_task_ai_actions", json!({ "input": input })).await
-}
-
-/// Creates a manual AI action run for a task and optionally starts the CLI agent.
-pub async fn run_task_ai_action(todo_id: i64, trigger: &str) -> Result<AppSnapshot, String> {
-    call(
-        "run_task_ai_action",
-        json!({ "todoId": todo_id, "trigger": trigger }),
-    )
-    .await
-}
-
-/// Persists one task's steps, branches, loops and progress settings.
+/// Saves one task AI execution flow (creates or updates according to `id`).
 pub async fn save_task_flow(input: TaskFlowInput) -> Result<AppSnapshot, String> {
     call("save_task_flow", json!({ "input": input })).await
 }
 
-/// Runs the AI action configured on the current step of the active flow run.
-pub async fn run_step_ai_action(todo_id: i64, node_id: String) -> Result<AppSnapshot, String> {
-    call(
-        "run_step_ai_action",
-        json!({ "todoId": todo_id, "nodeId": node_id }),
-    )
-    .await
+/// Deletes one task AI execution flow.
+pub async fn delete_task_flow(flow_id: i64) -> Result<AppSnapshot, String> {
+    call("delete_task_flow", json!({ "flowId": flow_id })).await
 }
 
-/// Starts a manual flow run instance for a task.
-pub async fn run_task_flow(todo_id: i64) -> Result<AppSnapshot, String> {
-    call("run_task_flow", json!({ "todoId": todo_id })).await
+/// Starts a manual AI run for one task execution flow.
+pub async fn run_task_flow(todo_id: i64, flow_id: Option<i64>) -> Result<AppSnapshot, String> {
+    call("run_task_flow", json!({ "todoId": todo_id, "flowId": flow_id })).await
 }
 
-/// Completes the active step of a flow run instance.
-pub async fn complete_flow_step(flow_run_id: i64, step_id: String) -> Result<AppSnapshot, String> {
-    call(
-        "complete_flow_step",
-        json!({ "flowRunId": flow_run_id, "stepId": step_id }),
-    )
-    .await
-}
-
-/// Marks the active step of a flow run instance as failed.
-pub async fn fail_flow_step(flow_run_id: i64, step_id: String) -> Result<AppSnapshot, String> {
-    call(
-        "fail_flow_step",
-        json!({ "flowRunId": flow_run_id, "stepId": step_id }),
-    )
-    .await
-}
-
-/// Chooses a branch at the active decision of a flow run instance.
-pub async fn choose_flow_branch(
-    flow_run_id: i64,
-    decision_id: String,
-    branch_id: String,
-) -> Result<AppSnapshot, String> {
-    call(
-        "choose_flow_branch",
-        json!({ "flowRunId": flow_run_id, "decisionId": decision_id, "branchId": branch_id }),
-    )
-    .await
-}
-
-/// Cancels an unfinished flow run instance.
-pub async fn cancel_flow_run(flow_run_id: i64) -> Result<AppSnapshot, String> {
-    call("cancel_flow_run", json!({ "flowRunId": flow_run_id })).await
+/// Updates the manually entered progress percentage of a task.
+pub async fn set_task_progress(todo_id: i64, progress: i64) -> Result<AppSnapshot, String> {
+    call("set_task_progress", json!({ "todoId": todo_id, "progress": progress })).await
 }
 
 pub async fn ai_detect_agents() -> Result<Vec<AiAgentInfo>, String> {

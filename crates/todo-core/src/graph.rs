@@ -1747,6 +1747,7 @@ mod tests {
             due_date: None,
             risk_date: None,
             external: false,
+            progress: 0,
             list_id: INBOX_LIST_ID,
             created_at: id,
             updated_at: id,

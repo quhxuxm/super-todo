@@ -14,15 +14,15 @@ use dioxus::web::WebEventExt;
 use super_todo_core::{
     critical_path, dependency_ancestors, dependency_descendants, direct_dependencies,
     direct_dependents, external_project_links, is_at_risk, layout_graph_positions_sized,
-    project_graph_scope, route_all_edge_bends, view_anchor_date, AiTrigger, GraphArrowDirection,
-    GraphMode, GraphPoint, RouteBox, TaskAiAction, TaskAiRun, Todo, TodoDependency, TodoList,
+    project_graph_scope, route_all_edge_bends, view_anchor_date, GraphArrowDirection,
+    GraphMode, GraphPoint, RouteBox, TaskAiRun, TaskFlowRecord, Todo, TodoDependency, TodoList,
     NODE_HEIGHT, NODE_WIDTH, ROW_GAP,
 };
 
 use crate::api;
 use crate::components::ai_action_modal::{
-    excerpt, latest_ai_run, latest_run_for_task, run_meta_label, status_class, status_label,
-    trigger_icon, trigger_kind_class, trigger_label,
+    excerpt, latest_run_for_task, run_meta_label, status_class, status_label, trigger_icon,
+    trigger_kind_class, trigger_label,
 };
 use crate::components::icons::Icon;
 use crate::i18n::{t, tf, tr};
@@ -1338,8 +1338,8 @@ pub fn GraphView(
     all_todos: Vec<Todo>,
     lists: Vec<TodoList>,
     dependencies: Vec<TodoDependency>,
-    ai_actions: Vec<TaskAiAction>,
     ai_runs: Vec<TaskAiRun>,
+    flows: Vec<TaskFlowRecord>,
     project_id: i64,
     today: String,
     focus_todo: Signal<Option<i64>>,
@@ -1369,8 +1369,8 @@ pub fn GraphView(
                 all_todos: all_todos,
                 lists: lists,
                 dependencies: dependencies,
-                ai_actions: ai_actions,
                 ai_runs: ai_runs,
+                flows: flows,
                 project_id: project_id,
                 today: today,
                 focus_todo: focus_todo,
@@ -1390,8 +1390,8 @@ pub fn GraphView(
             all_todos: all_todos,
             lists: lists,
             dependencies: dependencies,
-            ai_actions: ai_actions,
             ai_runs: ai_runs,
+            flows: flows,
             project_id: project_id,
             today: today,
             focus_todo: focus_todo,
@@ -1423,8 +1423,8 @@ fn GraphListView(
     all_todos: Vec<Todo>,
     lists: Vec<TodoList>,
     dependencies: Vec<TodoDependency>,
-    ai_actions: Vec<TaskAiAction>,
     ai_runs: Vec<TaskAiRun>,
+    flows: Vec<TaskFlowRecord>,
     project_id: i64,
     today: String,
     focus_todo: Signal<Option<i64>>,
@@ -2089,9 +2089,9 @@ fn GraphListView(
                             .collect();
                         let blocked_count = blocked_names.len();
                         let at_risk = is_at_risk(&todo, &today);
-                        let ai_configured = ai_actions
-                            .iter()
-                            .any(|action| action.todo_id == todo_id && action.enabled);
+                        let ai_configured = flows.iter().any(|record| {
+                            record.todo_id == todo_id && !record.ai_prompt().trim().is_empty()
+                        });
                         let ai_latest = latest_run_for_task(&ai_runs, todo_id);
                         let ai_badge = if let Some(run) = ai_latest {
                             Some((
@@ -2341,8 +2341,8 @@ fn GraphCanvasView(
     all_todos: Vec<Todo>,
     lists: Vec<TodoList>,
     dependencies: Vec<TodoDependency>,
-    ai_actions: Vec<TaskAiAction>,
     ai_runs: Vec<TaskAiRun>,
+    flows: Vec<TaskFlowRecord>,
     project_id: i64,
     today: String,
     focus_todo: Signal<Option<i64>>,
@@ -3855,16 +3855,15 @@ fn GraphCanvasView(
         } else {
             None
         };
-        let ai_configured = ai_actions
-            .iter()
-            .any(|action| action.todo_id == todo.id && action.enabled);
+        let ai_configured = flows.iter().any(|record| {
+            record.todo_id == todo.id && !record.ai_prompt().trim().is_empty()
+        });
         let ai_latest = latest_run_for_task(&ai_runs, todo.id);
         let ai_previews: Vec<NodeAiPreview> = if enlarged {
-            AiTrigger::ALL
-                .into_iter()
-                .filter_map(|trigger| {
-                    let run = latest_ai_run(&ai_runs, todo.id, trigger)?;
-                    let key = format!("{}:{}", todo.id, trigger.as_str());
+            ai_latest
+                .iter()
+                .map(|run| {
+                    let key = format!("{}:{}", todo.id, run.id);
                     let text = if !run.result.trim().is_empty() {
                         run.result.clone()
                     } else if !run.error.trim().is_empty() {
@@ -3873,12 +3872,12 @@ fn GraphCanvasView(
                         status_label(run.status).to_string()
                     };
                     let summary = excerpt(&text, 56);
-                    let icon = trigger_icon(trigger);
-                    let kind_class = trigger_kind_class(trigger);
-                    Some(NodeAiPreview {
+                    let icon = trigger_icon(run.trigger);
+                    let kind_class = trigger_kind_class(run.trigger);
+                    NodeAiPreview {
                         expanded: expanded_ai().contains(&key),
                         key,
-                        trigger_label: trigger_label(trigger).to_string(),
+                        trigger_label: trigger_label(run.trigger).to_string(),
                         icon,
                         kind_class,
                         status: status_label(run.status).to_string(),
@@ -3886,7 +3885,7 @@ fn GraphCanvasView(
                         meta: run_meta_label(run),
                         text,
                         summary,
-                    })
+                    }
                 })
                 .collect()
         } else {

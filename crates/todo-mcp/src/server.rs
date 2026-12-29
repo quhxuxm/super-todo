@@ -10,21 +10,20 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use super_todo_core::{
     completion_blockers, critical_path, direct_dependencies, direct_dependents, filter_todos,
-    latest_ai_run, starter_flow, view_counts, AiRunStatus, AiTrigger, AppSnapshot, CreateListInput,
-    CreateTodoInput, FlowEdge, FlowNode, FlowNodeType, FlowRepeat, FlowTrigger, Priority,
-    ProgressMode, StepAiAction, StepAiTrigger, TaskAiActionInput, TaskAiRun, TaskFlow,
-    TaskFlowInput, TaskFlowRecord, TaskFlowRun, Todo, TodoDependency, UpdateListInput,
-    UpdateTodoInput, View,
+    starter_flow, view_counts, AiRunStatus, AiTrigger, AppSnapshot, CreateListInput,
+    CreateTodoInput, FlowEdge, FlowMode, FlowNode, FlowNodeType, FlowRepeat, FlowTrigger, Priority,
+    TaskAiRun, TaskFlow, TaskFlowInput, TaskFlowRecord, Todo,
+    TodoDependency, UpdateListInput, UpdateTodoInput, View,
 };
 use time::macros::format_description;
 use super_todo_store::Database;
 
 use crate::args::{
-    CancelAiActionArgs, ChooseBranchArgs, ClaimAiActionArgs, ClearTaskAiActionArgs,
-    CompleteAiActionArgs, CompleteStepArgs, CreateProjectArgs, CreateStepArgs, CreateTaskArgs,
-    DeleteStepArgs, DependencyArgs, EmptyArgs, FailStepArgs, FlowRunIdArgs, GetTaskFlowArgs,
-    IdArgs, ListAiActionsArgs, ListTasksArgs, QueryArgs, SetFlowTriggerArgs, SetTaskAiActionArgs,
-    TaskIdArgs, UpdateProjectArgs, UpdateStepArgs, UpdateTaskArgs,
+    CancelAiActionArgs, ClaimAiActionArgs,
+    CompleteAiActionArgs, CreateProjectArgs, CreateStepArgs, CreateTaskArgs,
+    DeleteStepArgs, DependencyArgs, EmptyArgs, GetTaskFlowArgs,
+    IdArgs, ListAiActionsArgs, ListTasksArgs, QueryArgs, SetFlowTriggerArgs,
+    TaskIdArgs, UpdateProjectArgs, UpdateStepArgs, UpdateTaskArgs, UpdateTaskFlowArgs,
 };
 
 #[derive(Clone)]
@@ -80,14 +79,6 @@ struct AiRunSummary {
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct TaskAiActionSummary {
-    enabled: bool,
-    prompt: String,
-    latest_run: Option<AiRunSummary>,
-}
-
-#[derive(Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
 struct TaskSummary {
     id: i64,
     title: String,
@@ -103,17 +94,6 @@ struct TaskSummary {
     blockers: Vec<i64>,
     blocked: bool,
     at_risk: bool,
-    ai_risk_action: Option<TaskAiActionSummary>,
-    ai_due_action: Option<TaskAiActionSummary>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AiActionConfigView {
-    trigger: String,
-    enabled: bool,
-    prompt: String,
-    updated_at: i64,
 }
 
 #[derive(Serialize)]
@@ -121,7 +101,6 @@ struct AiActionConfigView {
 struct TaskAiActionsView {
     task_id: i64,
     task_title: String,
-    actions: Vec<AiActionConfigView>,
     runs: Vec<AiRunSummary>,
 }
 
@@ -239,26 +218,6 @@ fn ai_run_summary(run: &TaskAiRun) -> AiRunSummary {
     }
 }
 
-fn task_ai_action_summary(
-    snapshot: &AppSnapshot,
-    todo_id: i64,
-    trigger: AiTrigger,
-) -> Option<TaskAiActionSummary> {
-    let action = snapshot
-        .ai_actions
-        .iter()
-        .find(|action| action.todo_id == todo_id && action.trigger == trigger);
-    let latest = latest_ai_run(snapshot, todo_id, trigger).map(ai_run_summary);
-    if action.is_none() && latest.is_none() {
-        return None;
-    }
-    Some(TaskAiActionSummary {
-        enabled: action.is_some_and(|action| action.enabled),
-        prompt: action.map(|action| action.prompt.clone()).unwrap_or_default(),
-        latest_run: latest,
-    })
-}
-
 fn ai_action_request(snapshot: &AppSnapshot, run: &TaskAiRun) -> Option<AiActionRequest> {
     let task = find_task(snapshot, run.todo_id)?;
     Some(AiActionRequest {
@@ -309,8 +268,6 @@ fn task_summary(snapshot: &AppSnapshot, task: &Todo) -> TaskSummary {
         blocked: !blockers.is_empty(),
         blockers,
         at_risk,
-        ai_risk_action: task_ai_action_summary(snapshot, task.id, AiTrigger::Risk),
-        ai_due_action: task_ai_action_summary(snapshot, task.id, AiTrigger::Due),
     }
 }
 
@@ -372,44 +329,55 @@ impl TodoMcpServer {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskFlowView {
+    id: i64,
     todo_id: i64,
-    mode: ProgressMode,
-    manual_progress: u8,
-    progress: u8,
+    name: String,
+    flow_mode: FlowMode,
+    description: String,
     step_count: usize,
-    completed_steps: usize,
+    prompt: String,
     flow: TaskFlow,
     trigger: FlowTrigger,
-    runs: Vec<TaskFlowRun>,
 }
 
-fn flow_view(record: &TaskFlowRecord, runs: &[TaskFlowRun]) -> TaskFlowView {
-    let (completed_steps, step_count) = record.step_counts_with_runs(runs);
+fn flow_view(record: &TaskFlowRecord) -> TaskFlowView {
     TaskFlowView {
+        id: record.id,
         todo_id: record.todo_id,
-        mode: record.mode,
-        manual_progress: record.manual_progress,
-        progress: record.progress_with_runs(runs),
-        step_count,
-        completed_steps,
+        name: record.name.clone(),
+        flow_mode: record.flow_mode,
+        description: record.description.clone(),
+        step_count: record.step_count(),
+        prompt: record.ai_prompt(),
         flow: record.flow.clone(),
         trigger: record.trigger.clone(),
-        runs: runs
+    }
+}
+
+fn flow_record_for(
+    snapshot: &AppSnapshot,
+    todo_id: i64,
+    flow_id: Option<i64>,
+) -> Option<TaskFlowRecord> {
+    match flow_id {
+        Some(id) => snapshot
+            .flows
             .iter()
-            .filter(|run| run.todo_id == record.todo_id)
+            .find(|record| record.id == id && record.todo_id == todo_id)
             .cloned()
-            .collect(),
+            .or_else(|| snapshot.flows.iter().find(|record| record.todo_id == todo_id).cloned()),
+        None => snapshot
+            .flows
+            .iter()
+            .find(|record| record.todo_id == todo_id)
+            .cloned(),
     }
 }
 
 fn flow_view_for(snapshot: &AppSnapshot, todo_id: i64) -> Result<TaskFlowView, String> {
-    let record = snapshot
-        .flows
-        .iter()
-        .find(|record| record.todo_id == todo_id)
-        .cloned()
+    let record = flow_record_for(snapshot, todo_id, None)
         .unwrap_or_else(|| TaskFlowRecord::new(todo_id, mcp_now_ms()));
-    Ok(flow_view(&record, &snapshot.flow_runs))
+    Ok(flow_view(&record))
 }
 
 fn mcp_now_ms() -> i64 {
@@ -431,15 +399,19 @@ fn next_flow_id(flow: &TaskFlow, prefix: &str) -> String {
 }
 
 fn load_flow_record(db: &Database, todo_id: i64) -> Result<TaskFlowRecord, String> {
+    load_flow_record_by_id(db, todo_id, None)
+}
+
+fn load_flow_record_by_id(
+    db: &Database,
+    todo_id: i64,
+    flow_id: Option<i64>,
+) -> Result<TaskFlowRecord, String> {
     let snapshot = db.snapshot()?;
     if !snapshot.todos.iter().any(|todo| todo.id == todo_id) {
         return Err(format!("task {todo_id} was not found"));
     }
-    Ok(snapshot
-        .flows
-        .iter()
-        .find(|record| record.todo_id == todo_id)
-        .cloned()
+    Ok(flow_record_for(&snapshot, todo_id, flow_id)
         .unwrap_or_else(|| TaskFlowRecord::new(todo_id, mcp_now_ms())))
 }
 
@@ -573,9 +545,11 @@ fn splice_step_after(flow: &mut TaskFlow, anchor_id: &str, port: &str, mut node:
 
 fn save_flow_record(db: &mut Database, record: &TaskFlowRecord) -> Result<TaskFlowView, String> {
     let snapshot = db.save_task_flow(TaskFlowInput {
+        id: record.id,
         todo_id: record.todo_id,
-        mode: record.mode,
-        manual_progress: record.manual_progress,
+        name: record.name.clone(),
+        flow_mode: record.flow_mode,
+        description: record.description.clone(),
         flow: record.flow.clone(),
         trigger: record.trigger.clone(),
     })?;
@@ -996,7 +970,7 @@ impl TodoMcpServer {
 
     #[tool(
         name = "get_task_ai_actions",
-        description = "Get a task's task-level AI action configuration (risk and due triggers) together with all AI execution runs, including step AI runs that carry flowRunId and stepId.",
+        description = "Get all AI execution runs for a task, including results and errors. Flow-triggered and manual runs use trigger=flow; older records may keep legacy triggers.",
         annotations(read_only_hint = true)
     )]
     async fn get_task_ai_actions(&self, Parameters(args): Parameters<TaskIdArgs>) -> Result<CallToolResult, ErrorData> {
@@ -1004,17 +978,6 @@ impl TodoMcpServer {
         let Some(task) = find_task(&snapshot, args.id) else {
             return fail(format!("task {} not found", args.id));
         };
-        let actions = snapshot
-            .ai_actions
-            .iter()
-            .filter(|action| action.todo_id == args.id)
-            .map(|action| AiActionConfigView {
-                trigger: action.trigger.as_str().to_string(),
-                enabled: action.enabled,
-                prompt: action.prompt.clone(),
-                updated_at: action.updated_at,
-            })
-            .collect();
         let mut runs: Vec<&TaskAiRun> = snapshot
             .ai_runs
             .iter()
@@ -1024,47 +987,13 @@ impl TodoMcpServer {
         ok(TaskAiActionsView {
             task_id: task.id,
             task_title: task.title.clone(),
-            actions,
             runs: runs.into_iter().map(ai_run_summary).collect(),
         })
     }
 
     #[tool(
-        name = "set_task_ai_action",
-        description = "Configure a task-level AI action for a task. trigger is risk or due; it fires once when that time is reached. Repeating flow triggers are configured on the flow with set_flow_trigger, and step AI actions with update_step. Returns the updated snapshot."
-    )]
-    async fn set_task_ai_action(&self, Parameters(args): Parameters<SetTaskAiActionArgs>) -> Result<CallToolResult, ErrorData> {
-        let Some(trigger) = AiTrigger::from_task_str(&args.trigger) else {
-            return fail(super_todo_core::t("error.ai.invalid_trigger").to_string());
-        };
-        let snapshot = self.mutate(|db| {
-            db.save_task_ai_action(
-                args.task_id,
-                trigger,
-                TaskAiActionInput {
-                    enabled: args.enabled,
-                    prompt: args.prompt.clone(),
-                },
-            )
-        })?;
-        ok(snapshot)
-    }
-
-    #[tool(
-        name = "clear_task_ai_action",
-        description = "Remove one AI action configuration from a task and cancel its pending requests. Returns the updated snapshot."
-    )]
-    async fn clear_task_ai_action(&self, Parameters(args): Parameters<ClearTaskAiActionArgs>) -> Result<CallToolResult, ErrorData> {
-        let Some(trigger) = AiTrigger::from_task_str(&args.trigger) else {
-            return fail(super_todo_core::t("error.ai.invalid_trigger").to_string());
-        };
-        let snapshot = self.mutate(|db| db.clear_task_ai_action(args.task_id, trigger))?;
-        ok(snapshot)
-    }
-
-    #[tool(
         name = "list_ai_actions",
-        description = "List task AI action execution requests. Defaults to pending requests; filter by status (pending, running, succeeded, failed, cancelled, all), trigger (risk/due/enter/complete/fail/manual) or task id. Step runs include flowRunId and stepId. Includes task context and the prompt to execute.",
+        description = "List task AI execution requests. Defaults to pending requests; filter by status (pending, running, succeeded, failed, cancelled, all), trigger (flow, or legacy risk/due/step triggers) or task id. Includes task context and the prompt to execute.",
         annotations(read_only_hint = true)
     )]
     async fn list_ai_actions(&self, Parameters(args): Parameters<ListAiActionsArgs>) -> Result<CallToolResult, ErrorData> {
@@ -1164,20 +1093,16 @@ impl TodoMcpServer {
 
     #[tool(
         name = "get_task_flow",
-        description = "Read a task's step flow: progress mode, progress, step nodes, branch/decision nodes, edges and each step's AI action."
+        description = "Read a task's flow: progress mode, flow mode (description or advanced flowchart), description text, progress, step nodes, branch/decision nodes, edges and schedule trigger."
     )]
     async fn get_task_flow(&self, Parameters(args): Parameters<GetTaskFlowArgs>) -> Result<CallToolResult, ErrorData> {
         let snapshot = self.snapshot()?;
         if !snapshot.todos.iter().any(|todo| todo.id == args.task_id) {
             return fail(format!("task {} was not found", args.task_id));
         }
-        let record = snapshot
-            .flows
-            .iter()
-            .find(|record| record.todo_id == args.task_id)
-            .cloned()
+        let record = flow_record_for(&snapshot, args.task_id, args.flow_id)
             .unwrap_or_else(|| TaskFlowRecord::new(args.task_id, mcp_now_ms()));
-        ok(flow_view(&record, &snapshot.flow_runs))
+        ok(flow_view(&record))
     }
 
     #[tool(
@@ -1194,18 +1119,12 @@ impl TodoMcpServer {
         }
         let view = self.mutate(|db| {
             let mut record = load_flow_record(db, args.task_id)?;
-            let done = args.done.unwrap_or(false);
             if record.flow.nodes.is_empty() {
                 if args.decision_id.is_some() {
                     return Err("task has no flow yet; create a main step first".to_string());
                 }
                 let id = next_flow_id(&record.flow, "s");
                 record.flow = starter_flow(&description, &id);
-                if done {
-                    if let Some(node) = record.flow.node_mut(&id) {
-                        node.done = true;
-                    }
-                }
                 return save_flow_record(db, &record);
             }
             if let Some(decision_id) = &args.decision_id {
@@ -1222,9 +1141,7 @@ impl TodoMcpServer {
                     ));
                 }
                 let id = next_flow_id(&record.flow, "s");
-                let mut node = FlowNode::new(id, FlowNodeType::Step, description, 0.0, 0.0);
-                node.done = done;
-                node.ai = Some(StepAiAction::default());
+                let node = FlowNode::new(id, FlowNodeType::Step, description, 0.0, 0.0);
                 splice_step_after(&mut record.flow, decision_id, branch_id, node);
             } else {
                 let anchor_id = if let Some(start) = record
@@ -1254,8 +1171,6 @@ impl TodoMcpServer {
                 };
                 let id = next_flow_id(&record.flow, "s");
                 let mut node = FlowNode::new(id, FlowNodeType::Step, description, 0.0, 0.0);
-                node.done = done;
-                node.ai = Some(StepAiAction::default());
                 if let Some(anchor_id) = anchor_id {
                     splice_step_after(&mut record.flow, &anchor_id, "out", node);
                 } else {
@@ -1277,7 +1192,7 @@ impl TodoMcpServer {
 
     #[tool(
         name = "update_step",
-        description = "Modify a step: description, completion, or its AI action (enabled/prompt/auto-complete; AI runs when entering the step)."
+        description = "Modify a flowchart step description."
     )]
     async fn update_step(&self, Parameters(args): Parameters<UpdateStepArgs>) -> Result<CallToolResult, ErrorData> {
         let view = self.mutate(|db| {
@@ -1295,43 +1210,10 @@ impl TodoMcpServer {
                     if trimmed.is_empty() {
                         return Err("step description must not be empty".to_string());
                     }
-                    node.description = trimmed.to_string();
-                }
-                if let Some(done) = args.done {
-                    node.done = done;
-                }
-                if args.ai_enabled.is_some()
-                    || args.ai_trigger.is_some()
-                    || args.ai_prompt.is_some()
-                    || args.ai_auto_complete.is_some()
-                {
-                    let ai = node.ai.get_or_insert_with(StepAiAction::default);
-                    ai.trigger = StepAiTrigger::Enter;
-                    if let Some(prompt) = &args.ai_prompt {
-                        ai.prompt = prompt.clone();
-                    }
-                    if let Some(auto_complete) = args.ai_auto_complete {
-                        ai.auto_complete = auto_complete;
-                    }
-                    if args.ai_enabled == Some(true) && ai.prompt.trim().is_empty() {
-                        return Err(super_todo_core::t("error.ai.prompt_empty").to_string());
-                    }
-                    ai.enabled = !ai.prompt.trim().is_empty();
+                    node.name = trimmed.to_string();
                 }
             }
-            save_flow_record(db, &record)?;
-            if args.done == Some(true) {
-                let snapshot = db.snapshot()?;
-                if let Some(run) = snapshot.flow_runs.iter().rev().find(|run| {
-                    run.todo_id == args.task_id
-                        && run.is_active()
-                        && run.state.current.as_deref() == Some(args.node_id.as_str())
-                }) {
-                    db.complete_flow_step(run.id, &args.node_id)?;
-                }
-            }
-            let snapshot = db.snapshot()?;
-            flow_view_for(&snapshot, args.task_id)
+            save_flow_record(db, &record)
         })?;
         ok(view)
     }
@@ -1388,91 +1270,45 @@ impl TodoMcpServer {
 
     #[tool(
         name = "run_task_flow",
-        description = "Start a manual flow run instance for a task. Fails if another instance is still unfinished. Step AI actions configured for enter/complete/fail fire as the instance advances."
+        description = "Start a manual AI run from the task's flow description or flowchart. Fails when the prompt is empty."
     )]
     async fn run_task_flow(&self, Parameters(args): Parameters<GetTaskFlowArgs>) -> Result<CallToolResult, ErrorData> {
         let view = self.mutate(|db| {
-            let snapshot = db.run_task_flow(args.task_id)?;
+            let snapshot = db.run_task_flow(args.task_id, args.flow_id)?;
             flow_view_for(&snapshot, args.task_id)
         })?;
         ok(view)
     }
 
     #[tool(
-        name = "complete_flow_step",
-        description = "Mark the active step of a flow run instance complete, trigger its complete AI action and advance to the next node (or waiting decision/end)."
+        name = "update_task_flow",
+        description = "Update how a task's flow executes: manual task progress, AI flow mode (description or flow) and the plain description text."
     )]
-    async fn complete_flow_step(&self, Parameters(args): Parameters<CompleteStepArgs>) -> Result<CallToolResult, ErrorData> {
+    async fn update_task_flow(&self, Parameters(args): Parameters<UpdateTaskFlowArgs>) -> Result<CallToolResult, ErrorData> {
         let view = self.mutate(|db| {
-            let snapshot = db.complete_flow_step(args.flow_run_id, &args.step_id)?;
-            let todo_id = snapshot
-                .flow_runs
-                .iter()
-                .find(|run| run.id == args.flow_run_id)
-                .map(|run| run.todo_id)
-                .ok_or_else(|| super_todo_core::t("error.flow.run_missing").to_string())?;
-            flow_view_for(&snapshot, todo_id)
-        })?;
-        ok(view)
-    }
-
-    #[tool(
-        name = "fail_flow_step",
-        description = "Mark the active step of a flow run instance failed, trigger its fail AI action and terminate the instance."
-    )]
-    async fn fail_flow_step(&self, Parameters(args): Parameters<FailStepArgs>) -> Result<CallToolResult, ErrorData> {
-        let view = self.mutate(|db| {
-            let snapshot = db.fail_flow_step(args.flow_run_id, &args.step_id)?;
-            let todo_id = snapshot
-                .flow_runs
-                .iter()
-                .find(|run| run.id == args.flow_run_id)
-                .map(|run| run.todo_id)
-                .ok_or_else(|| super_todo_core::t("error.flow.run_missing").to_string())?;
-            flow_view_for(&snapshot, todo_id)
-        })?;
-        ok(view)
-    }
-
-    #[tool(
-        name = "choose_flow_branch",
-        description = "Choose a branch at the decision node currently waiting in a flow run instance and advance."
-    )]
-    async fn choose_flow_branch(&self, Parameters(args): Parameters<ChooseBranchArgs>) -> Result<CallToolResult, ErrorData> {
-        let view = self.mutate(|db| {
-            let snapshot = db.choose_flow_branch(args.flow_run_id, &args.decision_id, &args.branch_id)?;
-            let todo_id = snapshot
-                .flow_runs
-                .iter()
-                .find(|run| run.id == args.flow_run_id)
-                .map(|run| run.todo_id)
-                .ok_or_else(|| super_todo_core::t("error.flow.run_missing").to_string())?;
-            flow_view_for(&snapshot, todo_id)
-        })?;
-        ok(view)
-    }
-
-    #[tool(
-        name = "cancel_flow_run",
-        description = "Cancel an unfinished flow run instance and its pending step AI runs."
-    )]
-    async fn cancel_flow_run(&self, Parameters(args): Parameters<FlowRunIdArgs>) -> Result<CallToolResult, ErrorData> {
-        let view = self.mutate(|db| {
-            let snapshot = db.cancel_flow_run(args.flow_run_id)?;
-            let todo_id = snapshot
-                .flow_runs
-                .iter()
-                .find(|run| run.id == args.flow_run_id)
-                .map(|run| run.todo_id)
-                .ok_or_else(|| super_todo_core::t("error.flow.run_missing").to_string())?;
-            flow_view_for(&snapshot, todo_id)
+            if let Some(progress) = args.manual_progress {
+                db.set_task_progress(args.task_id, progress.min(100))?;
+            }
+            let mut record = load_flow_record_by_id(db, args.task_id, args.flow_id)?;
+            if let Some(flow_mode) = &args.flow_mode {
+                record.flow_mode = FlowMode::from_str(flow_mode)
+                    .ok_or_else(|| "flowMode must be description or flow".to_string())?;
+            }
+            if let Some(name) = args.name {
+                record.name = name;
+            }
+            if let Some(description) = args.description {
+                record.description = description;
+            }
+            record.updated_at = mcp_now_ms();
+            save_flow_record(db, &record)
         })?;
         ok(view)
     }
 
     #[tool(
         name = "set_flow_trigger",
-        description = "Configure the flow trigger of a task: reaching startAt starts one flow run instance; provide intervalMinutes (and optionally repeatEndAt) to repeat. When the previous instance is still unfinished, the slot is recorded as skipped."
+        description = "Configure the flow trigger of a task: reaching startAt starts one AI run from the flow description or flowchart; provide intervalMinutes (and optionally repeatEndAt) to repeat."
     )]
     async fn set_flow_trigger(&self, Parameters(args): Parameters<SetFlowTriggerArgs>) -> Result<CallToolResult, ErrorData> {
         let view = self.mutate(|db| {
@@ -1503,6 +1339,6 @@ impl TodoMcpServer {
 #[tool_handler(
     name = "super-todo-mcp",
     version = "0.1.0",
-    instructions = "Manage Super Todo projects, tasks, prerequisites, task steps/flows and task AI actions. Use get_task_flow/create_step/update_step/delete_step for task steps. All dates use YYYY-MM-DDTHH:MM local time. Use list_ai_actions to find triggered AI action requests, claim one, then complete_ai_action with the result. Read tools are safe to call freely; write tools immediately affect the desktop app's data."
+    instructions = "Manage Super Todo projects, tasks, prerequisites, task flows and AI runs. Use get_task_flow/update_task_flow for flow mode and description, set_flow_trigger for scheduled AI runs, and create_step/update_step/delete_step for flowchart steps. All dates use YYYY-MM-DDTHH:MM local time. Use list_ai_actions to find triggered AI action requests, claim one, then complete_ai_action with the result. Read tools are safe to call freely; write tools immediately affect the desktop app's data."
 )]
 impl ServerHandler for TodoMcpServer {}

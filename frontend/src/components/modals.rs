@@ -3,25 +3,23 @@ use std::collections::HashMap;
 
 use super_todo_core::{
     clean_color, clean_list_name, clean_list_notes, clean_todo_fields, direct_dependencies,
-    direct_dependents, is_at_risk, would_create_cycle, AiTrigger, AppSnapshot, CreateTodoInput,
-    GraphArrowDirection, Priority, RestoreTodoInput, SaveTaskAiActionsInput, TaskAiAction,
-    TaskAiRun, TaskFlowInput, TaskFlowRecord, TaskFlowRun, Todo, TodoCompletionState,
+    direct_dependents, is_at_risk, would_create_cycle, AppSnapshot, CreateTodoInput,
+    GraphArrowDirection, Priority, RestoreTodoInput, TaskAiRun, TaskFlowInput,
+    TaskFlowRecord, Todo, TodoCompletionState,
     TodoDependency, TodoList, UpdateTodoInput, LIST_NAME_MAX_CHARS, NOTES_MAX_CHARS,
     TITLE_MAX_CHARS,
 };
 
 use crate::api;
 use crate::components::ai_action_modal::{
-    find_ai_action, latest_ai_run, run_meta_label, status_class, status_label, trigger_icon,
-    trigger_kind_class, trigger_label, trigger_when_label, AiActionsDraft, AiActionsPanel,
-    MobileAiActionsPanel,
+    run_meta_label, status_class, status_label, trigger_label,
 };
 use crate::components::date_field::DateField;
-use crate::components::flow::{record_for, FlowEditorModal, FlowGroup, FlowProgressCard};
+use crate::components::flow::{records_for, FlowEditorModal, FlowGroup, FlowProgressCard};
 use crate::components::graph::DependencyChange;
 use crate::components::icons::Icon;
 use crate::components::project_menu::{ProjectField, ProjectFilter};
-use crate::i18n::{priority_label, t, t_args, tf, tr};
+use crate::i18n::{priority_label, t, tf, tr};
 use crate::{date, focus_selector, focus_selector_if_desktop, shorten};
 
 const PALETTE: [&str; 7] = [
@@ -137,7 +135,7 @@ pub fn ModalHost(
     on_close: EventHandler<()>,
     on_edit_todo: EventHandler<Todo>,
     on_open_todo: EventHandler<Todo>,
-    on_save_todo: EventHandler<(UpdateTodoInput, Option<SaveTaskAiActionsInput>)>,
+    on_save_todo: EventHandler<UpdateTodoInput>,
     on_delete_todo: EventHandler<i64>,
     on_save_list: EventHandler<ListFormValues>,
     on_confirm_delete_list: EventHandler<TodoList>,
@@ -145,20 +143,12 @@ pub fn ModalHost(
     on_confirm_clear: EventHandler<()>,
     on_snapshot: EventHandler<AppSnapshot>,
     on_created_todo: EventHandler<i64>,
-    ai_actions: Vec<TaskAiAction>,
     ai_runs: Vec<TaskAiRun>,
-    ai_busy: bool,
-    ai_error: Option<String>,
-    on_run_ai_action: EventHandler<(i64, AiTrigger)>,
     flows: Vec<TaskFlowRecord>,
-    flow_runs: Vec<TaskFlowRun>,
     on_save_flow: EventHandler<TaskFlowInput>,
-    on_run_step_ai: EventHandler<(i64, String)>,
-    on_run_flow: EventHandler<i64>,
-    on_complete_step: EventHandler<(i64, String)>,
-    on_fail_step: EventHandler<(i64, String)>,
-    on_choose_branch: EventHandler<(i64, String, String)>,
-    on_cancel_flow: EventHandler<i64>,
+    on_delete_flow: EventHandler<i64>,
+    on_run_flow: EventHandler<(i64, Option<i64>)>,
+    on_save_progress: EventHandler<(i64, i64)>,
 ) -> Element {
     match modal {
         ModalState::EditTodo { todo, ai_tab } => {
@@ -170,28 +160,20 @@ pub fn ModalHost(
                     lists: lists,
                     todos: todos,
                     dependencies: dependencies,
-                    ai_actions: ai_actions,
                     ai_runs: ai_runs,
                     today: today,
                     busy: busy,
-                    ai_busy: ai_busy,
-                    ai_error: ai_error,
                     initial_ai_tab: ai_tab,
                     server_error: server_error,
                     on_close: on_close,
                     on_save: on_save_todo,
                     on_delete: on_delete_todo,
                     on_snapshot: on_snapshot,
-                    on_run_ai_action: on_run_ai_action,
                     flows: flows,
-                    flow_runs: flow_runs,
                     on_save_flow: on_save_flow,
-                    on_run_step_ai: on_run_step_ai,
+                    on_delete_flow: on_delete_flow,
                     on_run_flow: on_run_flow,
-                    on_complete_step: on_complete_step,
-                    on_fail_step: on_fail_step,
-                    on_choose_branch: on_choose_branch,
-                    on_cancel_flow: on_cancel_flow,
+                    on_save_progress: on_save_progress,
                 }
             }
         }
@@ -235,7 +217,6 @@ pub fn ModalHost(
                     todos: todos.clone(),
                     dependencies: dependencies.clone(),
                     today: today.clone(),
-                    ai_actions: ai_actions.clone(),
                     ai_runs: ai_runs.clone(),
                     on_close: on_close,
                     on_edit: move |_| on_edit_todo.call(todo_for_edit.clone()),
@@ -728,7 +709,6 @@ fn TaskOverviewModal(
     todos: Vec<Todo>,
     dependencies: Vec<TodoDependency>,
     today: String,
-    ai_actions: Vec<TaskAiAction>,
     ai_runs: Vec<TaskAiRun>,
     on_close: EventHandler<()>,
     on_edit: EventHandler<()>,
@@ -738,6 +718,12 @@ fn TaskOverviewModal(
     let clean = crate::richtext::to_html(&todo.notes);
     let has_notes = !crate::richtext::plain_text(&todo.notes).trim().is_empty();
     let mut active_tab = use_signal(|| 0u8);
+    let mut task_runs: Vec<TaskAiRun> = ai_runs
+        .iter()
+        .filter(|run| run.todo_id == todo_id)
+        .cloned()
+        .collect();
+    task_runs.sort_by_key(|run| std::cmp::Reverse((run.created_at, run.id)));
 
     let prerequisites: Vec<Todo> = direct_dependencies(todo_id, &dependencies)
         .into_iter()
@@ -1028,57 +1014,36 @@ fn TaskOverviewModal(
                             }
                         }
                     }
-                    for trigger in AiTrigger::ALL {
+                    if task_runs.is_empty() {
+                        div { class: "task-detail-ai-off",
+                            span { {tr("暂无 AI 执行记录", "No AI runs yet")} }
+                        }
+                    }
+                    for run in task_runs {
                         {
-                            let action = find_ai_action(&ai_actions, todo_id, trigger);
-                            let enabled = action.is_some_and(|action| action.enabled);
-                            let latest = latest_ai_run(&ai_runs, todo_id, trigger).cloned();
-                            let when = trigger_when_label(&todo, action, trigger);
-                            let trigger_key = trigger.as_str();
-                            let kind_class = trigger_kind_class(trigger);
-                            let icon_name = trigger_icon(trigger);
+                            let run_id = run.id;
+                            let done = run.status == super_todo_core::AiRunStatus::Succeeded;
+                            let status_class_name = status_class(run.status);
+                            let status_text = status_label(run.status);
+                            let meta = run_meta_label(&run);
                             rsx! {
-                                div { key: "detail-ai-{trigger_key}", class: if latest.as_ref().is_some_and(|run| run.status == super_todo_core::AiRunStatus::Succeeded) { "task-detail-ai-card done" } else { "task-detail-ai-card" },
+                                div { key: "overview-run-{run_id}", class: if done { "task-detail-ai-card done" } else { "task-detail-ai-card" },
                                     div { class: "task-detail-ai-card-head",
-                                        div { class: "ai-kind-icon {kind_class}", Icon { name: icon_name, size: 14 } }
+                                        div { class: "ai-kind-icon step", Icon { name: "sparkle", size: 14 } }
                                         div { class: "task-detail-ai-card-copy",
-                                            div { class: "ai-action-name", {trigger_label(trigger)} }
-                                            div { class: "ai-action-when", "{when}" }
+                                            div { class: "ai-action-name", {trigger_label(run.trigger)} }
+                                            div { class: "ai-action-when", "{meta}" }
                                         }
-                                        if let Some(run) = latest.as_ref() {
-                                            span { class: "pill ai-pill {status_class(run.status)}",
-                                                {status_label(run.status)}
-                                            }
-                                        } else if enabled {
-                                            span { class: "pill ai-pill ai-pending",
-                                                {t("ai.result.enabled_waiting")}
-                                            }
-                                        } else {
-                                            span { class: "pill ai-pill ai-off",
-                                                {t("ai.result.disabled")}
-                                            }
-                                        }
+                                        span { class: "pill ai-pill {status_class_name}", "{status_text}" }
                                     }
-                                    if let Some(run) = latest.as_ref() {
+                                    if !run.result.trim().is_empty() || !run.error.trim().is_empty() {
                                         div { class: "task-detail-ai-result",
-                                            div { class: "task-detail-ai-meta",
-                                                span { {run_meta_label(run)} }
-                                            }
                                             if !run.result.trim().is_empty() {
                                                 pre { class: "task-detail-ai-text", "{run.result}" }
                                             }
                                             if !run.error.trim().is_empty() {
                                                 pre { class: "task-detail-ai-error", "{run.error}" }
                                             }
-                                        }
-                                    } else if enabled {
-                                        div { class: "task-detail-ai-pending",
-                                            Icon { name: "sparkle", size: 13 }
-                                            span { {t("ai.result.enabled_waiting")} }
-                                        }
-                                    } else {
-                                        div { class: "task-detail-ai-off",
-                                            span {{ t_args("ai.result.disabled_hint", &[trigger_label(trigger).to_string()]) }}
                                         }
                                     }
                                 }
@@ -1108,28 +1073,20 @@ fn EditTodoModal(
     lists: Vec<TodoList>,
     todos: Vec<Todo>,
     dependencies: Vec<TodoDependency>,
-    ai_actions: Vec<TaskAiAction>,
     ai_runs: Vec<TaskAiRun>,
     today: String,
     busy: bool,
-    ai_busy: bool,
-    ai_error: Option<String>,
     initial_ai_tab: bool,
     server_error: Option<String>,
     on_close: EventHandler<()>,
-    on_save: EventHandler<(UpdateTodoInput, Option<SaveTaskAiActionsInput>)>,
+    on_save: EventHandler<UpdateTodoInput>,
     on_delete: EventHandler<i64>,
     on_snapshot: EventHandler<AppSnapshot>,
-    on_run_ai_action: EventHandler<(i64, AiTrigger)>,
     flows: Vec<TaskFlowRecord>,
-    flow_runs: Vec<TaskFlowRun>,
     on_save_flow: EventHandler<TaskFlowInput>,
-    on_run_step_ai: EventHandler<(i64, String)>,
-    on_run_flow: EventHandler<i64>,
-    on_complete_step: EventHandler<(i64, String)>,
-    on_fail_step: EventHandler<(i64, String)>,
-    on_choose_branch: EventHandler<(i64, String, String)>,
-    on_cancel_flow: EventHandler<i64>,
+    on_delete_flow: EventHandler<i64>,
+    on_run_flow: EventHandler<(i64, Option<i64>)>,
+    on_save_progress: EventHandler<(i64, i64)>,
 ) -> Element {
     let todo_id = todo.id;
     let todo_completed = todo.completed;
@@ -1162,10 +1119,24 @@ fn EditTodoModal(
     let mut creating_task = use_signal(|| false);
     let mut form_error = use_signal(|| None::<String>);
     let mut confirming_delete = use_signal(|| false);
-    let mut edit_tab = use_signal(|| if initial_ai_tab { 1u8 } else { 0u8 });
-    let mut flow_record = use_signal(|| record_for(&flows, todo_id));
+    let mut edit_tab = use_signal(|| if initial_ai_tab { 2u8 } else { 0u8 });
+    let mut deps_expanded = use_signal(|| false);
+    let mut flow_records = use_signal(|| records_for(&flows, todo_id));
+    let mut flow_editor_record = use_signal(|| TaskFlowRecord::new(todo_id, 0));
     let mut flow_editor_open = use_signal(|| false);
     let mut flow_editor_node = use_signal(|| None::<String>);
+    let save_flow_local = move |input: TaskFlowInput| {
+        let mut records = flow_records();
+        if let Some(slot) = records.iter_mut().find(|record| record.id == input.id) {
+            slot.name = input.name.clone();
+            slot.flow_mode = input.flow_mode;
+            slot.description = input.description.clone();
+            slot.flow = input.flow.clone();
+            slot.trigger = input.trigger.clone();
+        }
+        flow_records.set(records);
+        on_save_flow.call(input);
+    };
 
     use_effect(move || focus_selector_if_desktop("#edit-title"));
 
@@ -1278,47 +1249,13 @@ fn EditTodoModal(
         "dep-candidate dep-create dep-create-prompt"
     };
     let lists_for_child = lists.clone();
-    let ai_saved = AiActionsDraft::from_actions(
-        find_ai_action(&ai_actions, todo_id, AiTrigger::Risk),
-        find_ai_action(&ai_actions, todo_id, AiTrigger::Due),
-    );
-    let ai_draft = use_signal({
-        let initial = ai_saved.clone();
-        move || initial
-    });
-    let ai_risk_date = {
-        let value = risk_date();
-        if value.trim().is_empty() {
-            None
-        } else {
-            Some(value)
-        }
-    };
-    let ai_due_date = {
-        let value = due_date();
-        if value.trim().is_empty() {
-            None
-        } else {
-            Some(value)
-        }
-    };
-    let mobile = api::is_mobile();
-    let mobile_ai_expanded = use_signal(|| {
-        if ai_saved.risk_enabled {
-            0u8
-        } else if ai_saved.due_enabled {
-            1u8
-        } else {
-            0u8
-        }
-    });
     rsx! {
         div {
             class: "modal-overlay",
             div { class: "modal-backdrop", onclick: move |_| { if !busy { on_close.call(()); } } }
 
             div {
-                class: if edit_tab() == 1 {
+                class: if edit_tab() == 2 {
                     "modal-card edit-modal ai-tab-active"
                 } else {
                     "modal-card edit-modal"
@@ -1339,7 +1276,7 @@ fn EditTodoModal(
                     }
                 }
 
-                div { class: "edit-tabs", role: "tablist", aria_label: tr("编辑任务分区", "Edit task sections"),
+                div { class: "edit-tabs", role: "tablist", aria_label: t("edit.tab.sections"),
                     button {
                         r#type: "button",
                         role: "tab",
@@ -1347,7 +1284,7 @@ fn EditTodoModal(
                         aria_selected: if edit_tab() == 0 { "true" } else { "false" },
                         onclick: move |_| edit_tab.set(0),
                         Icon { name: "edit", size: 14 }
-                        span { {tr("任务信息", "Details")} }
+                        span { {t("edit.tab.details")} }
                     }
                     button {
                         r#type: "button",
@@ -1355,6 +1292,18 @@ fn EditTodoModal(
                         class: if edit_tab() == 1 { "edit-tab active" } else { "edit-tab" },
                         aria_selected: if edit_tab() == 1 { "true" } else { "false" },
                         onclick: move |_| edit_tab.set(1),
+                        Icon { name: "graph", size: 14 }
+                        span { {t("edit.tab.dependencies")} }
+                        if selected_count > 0 {
+                            span { class: "edit-tab-count", "{selected_count}" }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        role: "tab",
+                        class: if edit_tab() == 2 { "edit-tab active" } else { "edit-tab" },
+                        aria_selected: if edit_tab() == 2 { "true" } else { "false" },
+                        onclick: move |_| edit_tab.set(2),
                         Icon { name: "sparkle", size: 14 }
                         span { {t("ai.title")} }
                     }
@@ -1371,26 +1320,17 @@ fn EditTodoModal(
                         match clean_todo_fields(&title(), &notes(), due_opt, risk_opt) {
                             Ok(clean) => {
                                 form_error.set(None);
-                                let current_ai = ai_draft();
-                                let ai_input = if current_ai != ai_saved {
-                                    Some(current_ai.to_input(todo_id))
-                                } else {
-                                    None
-                                };
-                                on_save.call((
-                                    UpdateTodoInput {
-                                        id: todo_id,
-                                        title: clean.title,
-                                        notes: clean.notes,
-                                        priority: priority(),
-                                        due_date: clean.due_date,
-                                        risk_date: clean.risk_date,
-                                        external: external(),
-                                        list_id: list_id(),
-                                        depends_on_ids: Some(depends_on()),
-                                    },
-                                    ai_input,
-                                ));
+                                on_save.call(UpdateTodoInput {
+                                    id: todo_id,
+                                    title: clean.title,
+                                    notes: clean.notes,
+                                    priority: priority(),
+                                    due_date: clean.due_date,
+                                    risk_date: clean.risk_date,
+                                    external: external(),
+                                    list_id: list_id(),
+                                    depends_on_ids: Some(depends_on()),
+                                });
                             }
                             Err(message) => form_error.set(Some(message)),
                         }
@@ -1399,10 +1339,12 @@ fn EditTodoModal(
                     if edit_tab() == 0 {
                     FlowProgressCard {
                         todo_id,
-                        record: flow_record,
-                        flow_runs: flow_runs.clone(),
-                        on_save: on_save_flow,
-                        on_open_ai: move |_| edit_tab.set(1),
+                        progress: todos
+                            .iter()
+                            .find(|item| item.id == todo_id)
+                            .map(|item| item.progress)
+                            .unwrap_or(todo.progress),
+                        on_save: on_save_progress,
                     }
 
                     div { class: "field",
@@ -1561,7 +1503,9 @@ fn EditTodoModal(
                             }
                         }
                     }
+                    }
 
+                    if edit_tab() == 1 {
                     div { class: "field deps-field",
                         div { class: "field-label-row",
                             span { class: "field-label",
@@ -1574,11 +1518,21 @@ fn EditTodoModal(
                                     tr("前置依赖", "Prerequisites").to_string()
                                 }}
                             }
-                            span { class: "field-hint", {tr("必须先完成这些任务，当前任务才能完成", "These must be finished before this task can be completed")} }
+                            div { class: "dep-label-side",
+                                span { class: "field-hint", {tr("必须先完成这些任务，当前任务才能完成", "These must be finished before this task can be completed")} }
+                                if selected_count > 3 {
+                                    button {
+                                        r#type: "button",
+                                        class: "dep-expand-toggle",
+                                        onclick: move |_| deps_expanded.toggle(),
+                                        {if deps_expanded() { t("edit.tab.deps_collapse") } else { t("edit.tab.deps_expand") }}
+                                    }
+                                }
+                            }
                         }
 
                         if !selected_todos.is_empty() {
-                            div { class: "dep-selected",
+                            div { class: if deps_expanded() { "dep-selected expanded" } else { "dep-selected" },
                                 for dep in selected_todos {
                                 {
                                     let dep_id = dep.id;
@@ -1730,79 +1684,30 @@ fn EditTodoModal(
                     }
                     }
                     div {
-                        class: if edit_tab() == 1 {
-                            if mobile { "ai-tab-panel mai-tab-panel ai-tab-groups" } else { "ai-tab-panel ai-tab-groups" }
+                        class: if edit_tab() == 2 {
+                            "ai-tab-panel ai-tab-groups"
                         } else {
                             "ai-tab-panel hidden-panel"
                         },
                         FlowGroup {
                             todo_id,
-                            record: flow_record,
-                            flow_runs: flow_runs.clone(),
-                            on_save: on_save_flow,
-                            on_open_editor: move |node| {
+                            records: flow_records,
+                            on_save: save_flow_local,
+                            on_delete: on_delete_flow,
+                            on_open_editor: move |(flow_id, node)| {
+                                if let Some(record) = flow_records()
+                                    .into_iter()
+                                    .find(|record| record.id == flow_id)
+                                {
+                                    flow_editor_record.set(record);
+                                }
                                 flow_editor_node.set(node);
                                 flow_editor_open.set(true);
                             },
-                            on_run_flow: move |_| on_run_flow.call(todo_id),
-                            on_cancel_flow: move |id| on_cancel_flow.call(id),
+                            on_run_flow: move |flow_id| on_run_flow.call((todo_id, Some(flow_id))),
                         }
 
-                        section { class: "edit-ai-group task-actions-group",
-                            div { class: "edit-ai-group-head",
-                                div { class: "edit-ai-group-heading",
-                                    span { class: "edit-ai-group-icon purple", Icon { name: "sparkle", size: 15 } }
-                                    div { class: "edit-ai-group-copy",
-                                        div { class: "edit-ai-group-title", {t("flow.group.task_title")} }
-                                        div { class: "edit-ai-group-summary",
-                                            {t_args(
-                                                "ai.group.summary",
-                                                &[(i32::from(ai_draft().risk_enabled) + i32::from(ai_draft().due_enabled)).to_string()],
-                                            )}
-                                        }
-                                    }
-                                }
-                                div { class: "edit-ai-group-meta",
-                                    if ai_draft().risk_enabled {
-                                        span { class: "flow-summary-tag risk", {t("ai.trigger.risk")} }
-                                    }
-                                    if ai_draft().due_enabled {
-                                        span { class: "flow-summary-tag due", {t("ai.trigger.due")} }
-                                    }
-                                }
-                            }
-                            div { class: "edit-ai-group-body",
-                                if mobile {
-                                    div { class: "mai-tab",
-                                        MobileAiActionsPanel {
-                                            todo_id,
-                                            risk_date: ai_risk_date.clone(),
-                                            due_date: ai_due_date.clone(),
-                                            draft: ai_draft,
-                                            runs: ai_runs.clone(),
-                                            busy: ai_busy,
-                                            error: ai_error.clone(),
-                                            expanded: mobile_ai_expanded,
-                                            on_run: move |trigger| on_run_ai_action.call((todo_id, trigger)),
-                                            on_return_to_info: move |_| edit_tab.set(0),
-                                        }
-                                    }
-                                } else {
-                                    AiActionsPanel {
-                                        todo_id,
-                                        risk_date: ai_risk_date.clone(),
-                                        due_date: ai_due_date.clone(),
-                                        draft: ai_draft,
-                                        runs: ai_runs.clone(),
-                                        busy: ai_busy,
-                                        error: ai_error.clone(),
-                                        on_save: move |_| {},
-                                        on_run: move |trigger| on_run_ai_action.call((todo_id, trigger)),
-                                        on_cancel: move |_| {},
-                                    }
-                                }
-                            }
-                        }
+
                     }
 
                     if let Some(message) = current_error {
@@ -1850,16 +1755,13 @@ fn EditTodoModal(
         if flow_editor_open() {
             FlowEditorModal {
                 todo_id,
-                record: flow_record,
-                flow_runs: flow_runs.clone(),
-                ai_runs: ai_runs.clone(),
+                record: flow_editor_record,
                 initial_selected: flow_editor_node(),
-                on_save: on_save_flow,
-                on_close: move |_| flow_editor_open.set(false),
-                on_run_step_ai: move |node_id| on_run_step_ai.call((todo_id, node_id)),
-                on_complete_step: move |value| on_complete_step.call(value),
-                on_fail_step: move |value| on_fail_step.call(value),
-                on_choose_branch: move |value| on_choose_branch.call(value),
+                on_save: save_flow_local,
+                on_close: move |_| {
+                    flow_editor_open.set(false);
+                    flow_editor_node.set(None);
+                },
             }
         }
 
