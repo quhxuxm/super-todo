@@ -9,7 +9,9 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super_todo_core::{
@@ -1315,6 +1317,69 @@ pub fn tick_state(state: &AppState) -> bool {
     changed
 }
 
+/// Handle used to terminate one in-flight AI agent process on user request.
+#[derive(Clone, Default)]
+struct RunControl {
+    cancel: Arc<AtomicBool>,
+    pid: Arc<AtomicU32>,
+}
+
+impl RunControl {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    fn set_pid(&self, pid: u32) {
+        self.pid.store(pid, Ordering::SeqCst);
+    }
+
+    fn terminate(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        {
+            let pid = self.pid.load(Ordering::SeqCst) as i32;
+            if pid > 0 {
+                // The agent leads its own process group, so kill tool subprocesses too.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+static ACTIVE_RUNS: OnceLock<Mutex<HashMap<i64, RunControl>>> = OnceLock::new();
+
+fn active_runs() -> &'static Mutex<HashMap<i64, RunControl>> {
+    ACTIVE_RUNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Stops one running AI action: marks its execution request cancelled and
+/// kills the agent process tree. Other concurrent runs are unaffected.
+pub fn stop_ai_run(state: &AppState, run_id: i64) -> Result<AppSnapshot, String> {
+    let control = {
+        let mut db = state
+            .db
+            .lock()
+            .map_err(|_| t("storage.error.unavailable").to_string())?;
+        db.stop_ai_run(run_id, &t("ai.error.cancelled_by_user"))?;
+        active_runs()
+            .lock()
+            .ok()
+            .and_then(|runs| runs.get(&run_id).cloned())
+    };
+    if let Some(control) = control {
+        control.terminate();
+    }
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| t("storage.error.unavailable").to_string())?;
+    let snapshot = db.snapshot()?;
+    stamp_changes(&state.data_dir);
+    Ok(snapshot)
+}
+
 fn spawn_worker(
     db: Arc<Mutex<Database>>,
     data_dir: PathBuf,
@@ -1325,16 +1390,46 @@ fn spawn_worker(
     prompt: String,
     model: String,
 ) {
+    let control = RunControl::default();
+    // A stop may arrive between claiming the run and starting this worker.
+    let still_running = db
+        .lock()
+        .ok()
+        .and_then(|db| db.snapshot().ok())
+        .is_some_and(|snapshot| {
+            snapshot
+                .ai_runs
+                .iter()
+                .any(|run| run.id == run_id && run.status == AiRunStatus::Running)
+        });
+    if !still_running {
+        control.cancel.store(true, Ordering::SeqCst);
+    }
+    if let Ok(mut runs) = active_runs().lock() {
+        if still_running {
+            runs.insert(run_id, control.clone());
+        }
+    }
     std::thread::Builder::new()
         .name(format!("super-todo-ai-run-{run_id}"))
         .spawn(move || {
-            let outcome = execute_agent(
+            let outcome = execute_agent_with_control(
                 &agent,
                 &prompt,
                 &model,
                 COMMAND_TIMEOUT,
                 &std::env::temp_dir(),
+                Some(&control),
             );
+            if let Ok(mut runs) = active_runs().lock() {
+                runs.remove(&run_id);
+            }
+            // A user stop already wrote the cancelled status; skip result write
+            // and completion notification for this run.
+            if control.is_cancelled() {
+                stamp_changes(&data_dir);
+                return;
+            }
             let succeeded = outcome.succeeded;
             let notification_body = if succeeded {
                 outcome.output.clone()
@@ -1343,6 +1438,7 @@ fn spawn_worker(
             } else {
                 outcome.error.clone()
             };
+            let mut finished = false;
             let task_title = if let Ok(mut db) = db.lock() {
                 let status = if succeeded {
                     AiRunStatus::Succeeded
@@ -1368,19 +1464,23 @@ fn spawn_worker(
                     Some(agent.id),
                 ) {
                     eprintln!("[super-todo] could not store AI run result: {error}");
+                } else {
+                    finished = true;
                 }
                 title
             } else {
                 String::new()
             };
-            if let Some(app) = app_handle {
-                let key = if succeeded {
-                    "notification.ai.done_title"
-                } else {
-                    "notification.ai.failed_title"
-                };
-                let title = t_args(key, &[task_title.as_str()]).to_string();
-                notifications::notify_flow_result(&app, title, notification_body);
+            if finished && !control.is_cancelled() {
+                if let Some(app) = app_handle {
+                    let key = if succeeded {
+                        "notification.ai.done_title"
+                    } else {
+                        "notification.ai.failed_title"
+                    };
+                    let title = t_args(key, &[task_title.as_str()]).to_string();
+                    notifications::notify_flow_result(&app, title, notification_body);
+                }
             }
             stamp_changes(&data_dir);
         })
@@ -1558,6 +1658,7 @@ fn stale_running_run_ids(snapshot: &AppSnapshot, cutoff_ms: i64) -> Vec<i64> {
         .collect()
 }
 
+#[cfg(test)]
 fn execute_agent(
     agent: &ResolvedAgent,
     prompt: &str,
@@ -1565,6 +1666,24 @@ fn execute_agent(
     timeout: Duration,
     cwd: &Path,
 ) -> CommandOutcome {
+    execute_agent_with_control(agent, prompt, model, timeout, cwd, None)
+}
+
+fn execute_agent_with_control(
+    agent: &ResolvedAgent,
+    prompt: &str,
+    model: &str,
+    timeout: Duration,
+    cwd: &Path,
+    control: Option<&RunControl>,
+) -> CommandOutcome {
+    if control.is_some_and(RunControl::is_cancelled) {
+        return CommandOutcome {
+            succeeded: false,
+            output: String::new(),
+            error: String::new(),
+        };
+    }
     #[cfg(windows)]
     let path = if agent.kind == AgentKind::WorkBuddy
         && agent
@@ -1661,6 +1780,9 @@ fn execute_agent(
             }
         }
     };
+    if let Some(control) = control {
+        control.set_pid(child.id());
+    }
     if uses_stdin {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(prompt.as_bytes());
@@ -1690,6 +1812,10 @@ fn execute_agent(
     let start = Instant::now();
     let mut timed_out = false;
     let status = loop {
+        if control.is_some_and(RunControl::is_cancelled) {
+            kill_child_tree(&mut child);
+            break None;
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
@@ -2583,6 +2709,107 @@ mod tests {
         assert!(!outcome.succeeded);
         assert!(outcome.error.contains("超时") || outcome.error.to_lowercase().contains("timed out"));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_executor_kills_child_tree_and_returns_promptly() {
+        let (dir, agent) = fake_agent(
+            AgentKind::Codex,
+            "#!/bin/sh\n(sleep 30) &\nsleep 30\n",
+        );
+        let control = RunControl::default();
+        let stopper_control = control.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            stopper_control.terminate();
+        });
+        let started = Instant::now();
+        let outcome = execute_agent_with_control(
+            &agent,
+            "hi",
+            "",
+            Duration::from_secs(30),
+            dir.path(),
+            Some(&control),
+        );
+        stopper.join().unwrap();
+        assert!(!outcome.succeeded);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn stop_ai_run_marks_running_request_cancelled() {
+        use super_todo_core::{CreateTodoInput, Priority};
+        use crate::github::GithubSyncStore;
+        use super_todo_store::Database;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Mutex::new(
+            Database::open(dir.path().join("super-todo.db")).unwrap(),
+        ));
+        let state = crate::AppState {
+            db: db.clone(),
+            sync: Mutex::new(GithubSyncStore::new(GithubSyncStore::config_path(dir.path()))),
+            sync_gate: tokio::sync::Mutex::new(()),
+            data_dir: dir.path().to_path_buf(),
+            default_data_dir: dir.path().to_path_buf(),
+            default_update_download_dir: dir.path().join("updates"),
+            settings: Mutex::new(crate::storage::AppSettings::load(
+                crate::storage::AppSettings::config_path(dir.path()),
+            )),
+            app_handle: None,
+            mcp: Mutex::new(crate::McpRuntime {
+                port: 0,
+                cancel: None,
+            }),
+        };
+        let (todo_id, run_id) = {
+            let mut db = state.db.lock().unwrap();
+            let list_id = db.snapshot().unwrap().lists[0].id;
+            db.create_todo(CreateTodoInput {
+                title: "停止测试".into(),
+                notes: String::new(),
+                priority: Priority::Medium,
+                due_date: None,
+                risk_date: None,
+                external: false,
+                list_id,
+            })
+            .unwrap();
+            let todo_id = db.snapshot().unwrap().todos[0].id;
+            let run = db
+                .create_ai_run(
+                    todo_id,
+                    AiTrigger::Flow,
+                    AiRunSource::Manual,
+                    None,
+                    "检查任务".into(),
+                )
+                .unwrap()
+                .unwrap();
+            db.claim_ai_run(run.id, "codex").unwrap();
+            (todo_id, run.id)
+        };
+        let control = RunControl::default();
+        active_runs()
+            .lock()
+            .unwrap()
+            .insert(run_id, control.clone());
+
+        let snapshot = stop_ai_run(&state, run_id).expect("stop should succeed");
+        let run = snapshot
+            .ai_runs
+            .iter()
+            .find(|run| run.id == run_id)
+            .unwrap();
+        assert_eq!(run.todo_id, todo_id);
+        assert_eq!(run.status, AiRunStatus::Cancelled);
+        assert_eq!(run.error, t("ai.error.cancelled_by_user"));
+        assert!(control.is_cancelled());
+        assert!(stop_ai_run(&state, run_id).is_ok());
+
+        active_runs().lock().unwrap().remove(&run_id);
     }
 
     #[test]

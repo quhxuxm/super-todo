@@ -40,6 +40,7 @@ pub fn Icon(name: &'static str, size: u32) -> Element {
                 },
                 "plus" => rsx! { path { d: "M12 5v14M5 12h14" } },
                 "minus" => rsx! { path { d: "M5 12h14" } },
+                "stop" => rsx! { rect { x: "6", y: "6", width: "12", height: "12", rx: "2", fill: "currentColor", stroke: "none" } },
                 "git-branch" => rsx! {
                     circle { cx: "6.5", cy: "6", r: "2.2" }
                     circle { cx: "6.5", cy: "18", r: "2.2" }

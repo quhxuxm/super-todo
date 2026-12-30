@@ -1094,6 +1094,42 @@ impl Database {
         self.load_ai_run(run_id)
     }
 
+    /// Stops an AI action that is queued or running. Already finished runs are
+    /// returned as-is so repeated stop requests are harmless.
+    pub fn stop_ai_run(&mut self, run_id: i64, error: &str) -> Result<TaskAiRun, String> {
+        let current: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM task_ai_runs WHERE id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some(current) = current else {
+            return Err(t("error.ai.run_missing").to_string());
+        };
+        if current != "pending" && current != "running" {
+            return self.load_ai_run(run_id);
+        }
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let updated = tx
+            .execute(
+                "UPDATE task_ai_runs
+                 SET status = 'cancelled', error = ?1, finished_at = ?2
+                 WHERE id = ?3 AND status IN ('pending', 'running')",
+                params![error.trim(), now, run_id],
+            )
+            .map_err(db_error)?;
+        if updated == 0 {
+            drop(tx);
+            return self.load_ai_run(run_id);
+        }
+        Self::commit_change(tx, true)?;
+        self.load_ai_run(run_id)
+    }
+
     /// Replaces the whole persisted graph canvas state. The JSON is validated
     /// so a corrupt payload cannot be written back on the next edit.
     pub fn set_graph_state(&mut self, json: String) -> Result<AppSnapshot, String> {
@@ -3946,6 +3982,28 @@ mod tests {
             .unwrap();
         assert!(manual1.is_some() && manual2.is_some());
         assert!(db.cancel_ai_run(manual1.unwrap().id).is_ok());
+
+        // Stopping a running or pending request marks it cancelled, and repeated
+        // stop calls do not fail.
+        let stopped_pending = db
+            .stop_ai_run(manual2.unwrap().id, "用户停止")
+            .unwrap();
+        assert_eq!(stopped_pending.status, AiRunStatus::Cancelled);
+        assert_eq!(stopped_pending.error, "用户停止");
+        assert_eq!(
+            db.stop_ai_run(stopped_pending.id, "用户停止").unwrap().status,
+            AiRunStatus::Cancelled
+        );
+        let running = db
+            .create_ai_run(task_id, AiTrigger::Flow, AiRunSource::Manual, None, "运行中的任务".into())
+            .unwrap()
+            .unwrap();
+        db.claim_ai_run(running.id, "codex").unwrap();
+        let stopped = db.stop_ai_run(running.id, "用户停止").unwrap();
+        assert_eq!(stopped.status, AiRunStatus::Cancelled);
+        assert_eq!(stopped.error, "用户停止");
+        assert!(stopped.finished_at.is_some());
+        assert!(db.finish_ai_run(running.id, AiRunStatus::Succeeded, "x".into(), String::new(), None).is_err());
 
         db.delete_todo(task_id).unwrap();
         let snapshot = db.snapshot().unwrap();

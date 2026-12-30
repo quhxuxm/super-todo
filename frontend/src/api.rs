@@ -405,6 +405,11 @@ pub async fn ai_save_agent_settings(input: AiAgentSettings) -> Result<AiAgentSet
     call("ai_save_agent_settings", json!({ "input": input })).await
 }
 
+/// Stops one running AI action and kills its agent process.
+pub async fn ai_stop_run(run_id: i64) -> Result<AppSnapshot, String> {
+    call("ai_stop_run", json!({ "runId": run_id })).await
+}
+
 /// Application-level HTTP / SOCKS5 proxy settings.
 #[derive(serde::Deserialize, serde::Serialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]

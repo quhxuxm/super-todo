@@ -12,7 +12,7 @@ use gloo_timers::future::TimeoutFuture;
 use super_todo_core::{
     clean_todo_fields, date_part, direct_dependencies, direct_dependents, external_project_links,
     filter_todos, graph_stats, list_open_count, project_graph_scope, view_anchor_date,
-    view_counts, would_create_cycle, AppSnapshot, CreateListInput, CreateTodoInput,
+    view_counts, would_create_cycle, AiRunStatus, AppSnapshot, CreateListInput, CreateTodoInput,
     GithubSyncConfigView, GithubSyncSettingsInput, Priority, RestoreCompletionInput,
     RestoreTodoInput, SyncDirection, TaskFlowInput, Todo, TodoCompletionState,
     TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, View, ViewCounts, INBOX_LIST_ID,
@@ -32,6 +32,7 @@ use components::modals::{
 };
 use components::project_menu::{ProjectDialogMode, ProjectListDialog, ProjectPicker};
 use components::proxy_modal::ProxyModal;
+use components::running_ai::RunningAiView;
 use components::sidebar::{
     load_pinned_projects, save_pinned_projects, save_sidebar_collapsed, sidebar_collapsed, Sidebar,
 };
@@ -198,6 +199,10 @@ fn App() -> Element {
     let mut external_stamp = use_signal(String::new);
 
     let mut active_view = use_signal(|| View::All);
+    let mut running_ai_open = use_signal(|| false);
+    let mut stopping_ai_runs = use_signal(Vec::<i64>::new);
+    let mut stopped_ai_run_ids = use_signal(Vec::<i64>::new);
+    let mut running_now_ms = use_signal(|| js_sys::Date::now() as i64);
     let mut graph_project = use_signal(|| INBOX_LIST_ID);
     let mut graph_history_version = use_signal(|| 0u64);
     let mut graph_create_position = use_signal(|| None::<(i64, f32, f32)>);
@@ -471,6 +476,7 @@ fn App() -> Element {
     use_future(move || async move {
         loop {
             TimeoutFuture::new(1000).await;
+            running_now_ms.set(js_sys::Date::now() as i64);
             let stamp = match api::external_change_stamp().await {
                 Ok(stamp) => stamp,
                 Err(_) => continue,
@@ -747,6 +753,7 @@ fn App() -> Element {
     };
 
     let mut select_view = move |view: View| {
+        running_ai_open.set(false);
         graph_projects_open.set(false);
         let today_now = date::today_iso();
         search.set(String::new());
@@ -785,6 +792,94 @@ fn App() -> Element {
         } else {
             focus_id_if_desktop("quick-add-input");
         }
+    };
+
+    let select_running_ai = move |_| {
+        graph_projects_open.set(false);
+        running_ai_open.set(true);
+        search.set(String::new());
+    };
+
+    let open_ai_task = move |todo: Todo| {
+        let todo_id = todo.id;
+        let list_id = todo.list_id;
+        running_ai_open.set(false);
+        graph_projects_open.set(false);
+        search.set(String::new());
+        composer_error.set(None);
+        quick_list.set(list_id);
+        quick_priority.set(Priority::Medium);
+        quick_due.set(String::new());
+        quick_risk.set(String::new());
+        graph_project.set(list_id);
+        let group_prefix = format!("list-{list_id}:");
+        collapsed_groups
+            .write()
+            .retain(|key| !key.starts_with(&group_prefix));
+        active_view.set(View::List(list_id));
+        spawn(async move {
+            TimeoutFuture::new(80).await;
+            let selector =
+                serde_json::to_string(&format!("#task-{todo_id}")).unwrap_or_else(|_| "\"\"".to_string());
+            let _ = document::eval(&format!(
+                "requestAnimationFrame(() => {{ const el = document.querySelector({selector}); if (el) {{ el.scrollIntoView({{ block: 'center', behavior: 'smooth' }}); el.classList.add('task-row-focus'); window.clearTimeout(el.__focusTimer); el.__focusTimer = window.setTimeout(() => el.classList.remove('task-row-focus'), 1800); }} }});"
+            ))
+            .await;
+        });
+    };
+
+    let stop_running_ai = move |run_id: i64| {
+        if stopping_ai_runs().contains(&run_id) {
+            return;
+        }
+        let mut ids = stopping_ai_runs();
+        ids.push(run_id);
+        stopping_ai_runs.set(ids);
+        spawn(async move {
+            let title = snapshot
+                .peek()
+                .as_ref()
+                .and_then(|data| {
+                    let todo_id = data.ai_runs.iter().find(|run| run.id == run_id)?.todo_id;
+                    data.todos
+                        .iter()
+                        .find(|todo| todo.id == todo_id)
+                        .map(|todo| todo.title.clone())
+                })
+                .unwrap_or_default();
+            let result = api::ai_stop_run(run_id).await;
+            let mut ids = stopping_ai_runs();
+            ids.retain(|id| *id != run_id);
+            stopping_ai_runs.set(ids);
+            match result {
+                Ok(data) => {
+                    let confirmed = data.ai_runs.iter().any(|run| {
+                        run.id == run_id && run.status == super_todo_core::AiRunStatus::Cancelled
+                    });
+                    if confirmed {
+                        let mut stopped = stopped_ai_run_ids();
+                        if !stopped.contains(&run_id) {
+                            stopped.push(run_id);
+                            stopped_ai_run_ids.set(stopped);
+                        }
+                        toast_now(
+                            toast,
+                            i18n::t_args("ai.running.toast_stopped", &[title]),
+                            ToastTone::Success,
+                        );
+                    }
+                    snapshot.set(Some(data));
+                    auto_sync();
+                }
+                Err(message) => {
+                    toast_now(
+                        toast,
+                        i18n::t_args("ai.running.toast_error", &[message]),
+                        ToastTone::Error,
+                    );
+                }
+            }
+        });
     };
 
     let mut select_graph_project = move |id: i64| {
@@ -1406,6 +1501,33 @@ fn App() -> Element {
         .as_ref()
         .map(|data| data.ai_runs.clone())
         .unwrap_or_default();
+    let show_running_ai = running_ai_open();
+    let running_ai_runs: Vec<_> = ai_runs
+        .iter()
+        .filter(|run| run.status == AiRunStatus::Running)
+        .cloned()
+        .collect();
+    let running_ai_count = running_ai_runs.len();
+    let stopped_ids = stopped_ai_run_ids();
+    let recently_stopped: Vec<_> = ai_runs
+        .iter()
+        .filter(|run| {
+            run.status == AiRunStatus::Cancelled && stopped_ids.contains(&run.id)
+        })
+        .cloned()
+        .collect();
+    let mut recent_finished: Vec<_> = ai_runs
+        .iter()
+        .filter(|run| {
+            matches!(
+                run.status,
+                AiRunStatus::Succeeded | AiRunStatus::Failed
+            )
+        })
+        .cloned()
+        .collect();
+    recent_finished.sort_by_key(|run| std::cmp::Reverse(run.finished_at.unwrap_or(run.created_at)));
+    recent_finished.truncate(12);
     let flows = snapshot_value
         .as_ref()
         .map(|data| data.flows.clone())
@@ -1611,6 +1733,9 @@ fn App() -> Element {
                     theme: theme(),
                     is_collapsed: sidebar_preference && !sidebar_temporarily_open,
                     pinned_ids: pinned_projects(),
+                    running_ai_open: show_running_ai,
+                    running_ai_count,
+                    on_open_running_ai: select_running_ai,
                     on_open_projects: move |_| projects_dialog_open.set(true),
                     on_toggle: move |_| {
                         if sidebar_temporarily_open {
@@ -1658,6 +1783,27 @@ fn App() -> Element {
                     on_open_update: open_update_modal,
                 }
 
+                if show_running_ai {
+                    main { class: "main",
+                        div { class: "main-scroll",
+                            div { class: "main-inner",
+                                RunningAiView {
+                                    runs: running_ai_runs.clone(),
+                                    todos: todos.clone(),
+                                    stopped: recently_stopped.clone(),
+                                    finished: recent_finished.clone(),
+                                    stopping_ids: stopping_ai_runs(),
+                                    now_ms: running_now_ms(),
+                                    on_stop: stop_running_ai,
+                                    on_open_task: open_ai_task,
+                                    on_view_result: move |detail| {
+                                        open_modal(ModalState::ViewAiResult(detail))
+                                    },
+                                }
+                            }
+                        }
+                    }
+                } else {
                 main { class: "main",
                     div {
                         class: if in_graph { "main-scroll graph-scroll-mode" } else { "main-scroll" },
@@ -1990,6 +2136,7 @@ fn App() -> Element {
                             }
                         }
                     }
+                }
                 }
 
                 }

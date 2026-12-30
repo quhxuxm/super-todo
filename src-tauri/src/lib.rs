@@ -818,6 +818,22 @@ fn ai_save_agent_settings(
     Ok(settings.ai_agent_settings())
 }
 
+#[cfg(desktop)]
+#[tauri::command]
+fn ai_stop_run(state: State<'_, AppState>, run_id: i64) -> Result<AppSnapshot, String> {
+    ai_actions::stop_ai_run(&state, run_id)
+}
+
+#[cfg(not(desktop))]
+#[tauri::command]
+fn ai_stop_run(state: State<'_, AppState>, _run_id: i64) -> Result<AppSnapshot, String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| super_todo_core::t("storage.error.unavailable").to_string())?;
+    db.snapshot().map_err(|error| error.to_string())
+}
+
 // ---------------------------------------------------------------- proxy
 
 #[tauri::command]
@@ -1105,6 +1121,7 @@ pub fn run() {
             ai_list_all_models,
             ai_get_agent_settings,
             ai_save_agent_settings,
+            ai_stop_run,
             proxy_get_settings,
             proxy_save_settings,
             proxy_test

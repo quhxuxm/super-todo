@@ -137,6 +137,7 @@ pub fn TaskRow(
 
     rsx! {
         article {
+            id: "task-{id}",
             class: "{row_class}",
             button {
                 class: if completed {

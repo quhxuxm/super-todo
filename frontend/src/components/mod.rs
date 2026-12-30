@@ -11,6 +11,7 @@ pub mod modals;
 pub mod project_menu;
 pub mod project_tree;
 pub mod proxy_modal;
+pub mod running_ai;
 pub mod sidebar;
 pub mod storage_modal;
 pub mod sync_modal;

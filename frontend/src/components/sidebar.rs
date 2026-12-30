@@ -155,6 +155,9 @@ pub fn Sidebar(
     theme: Theme,
     is_collapsed: bool,
     pinned_ids: Vec<i64>,
+    running_ai_open: bool,
+    running_ai_count: usize,
+    on_open_running_ai: EventHandler<()>,
     on_open_projects: EventHandler<()>,
     on_toggle: EventHandler<()>,
     on_select: EventHandler<View>,
@@ -329,6 +332,7 @@ pub fn Sidebar(
             counts.completed,
         ),
     ];
+    let running_label = t("ai.running.title");
 
     let menu_open = config_menu();
     let sidebar_class = match (is_collapsed, menu_open) {
@@ -389,7 +393,7 @@ pub fn Sidebar(
                     for item in nav {
                         {
                             let (view, icon, label, count) = item;
-                            let is_active = active_view == view;
+                            let is_active = !running_ai_open && active_view == view;
                             let target = view.clone();
                             rsx! {
                                 button {
@@ -406,6 +410,23 @@ pub fn Sidebar(
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    button {
+                        class: if running_ai_open { "nav-item running-entry active" } else { "nav-item running-entry" },
+                        r#type: "button",
+                        title: "{running_label}",
+                        aria_label: "{running_label}",
+                        aria_current: if running_ai_open { "page" } else { "false" },
+                        onclick: move |_| on_open_running_ai.call(()),
+                        span { class: "nav-icon", Icon { name: "sparkle", size: 18 } }
+                        if running_ai_count > 0 {
+                            span { class: "running-live-dot", aria_hidden: "true" }
+                        }
+                        span { class: "nav-label", "{running_label}" }
+                        if running_ai_count > 0 {
+                            span { class: "nav-count live", "{running_ai_count}" }
                         }
                     }
                 }

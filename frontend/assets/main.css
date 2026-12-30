@@ -557,6 +557,427 @@ button:focus-visible {
     color: #5c544a;
 }
 
+/* Running AI actions ---------------------------------------------------- */
+
+.nav-item.running-entry {
+    color: #fff9f0;
+}
+
+.nav-item.running-entry .nav-icon {
+    color: var(--coral);
+}
+
+.nav-item.running-entry.active {
+    background: #f4efe6;
+    color: #1f1d1a;
+    font-weight: 600;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.22);
+}
+
+.nav-item.running-entry.active .nav-icon {
+    color: var(--coral);
+}
+
+.running-live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--coral);
+    flex: none;
+    animation: running-pulse 1.8s infinite;
+}
+
+@keyframes running-pulse {
+    0% { box-shadow: 0 0 0 0 rgba(232, 102, 61, 0.65); }
+    70% { box-shadow: 0 0 0 7px rgba(232, 102, 61, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(232, 102, 61, 0); }
+}
+
+.nav-count.live,
+.nav-item.running-entry.active .nav-count.live {
+    background: var(--coral);
+    color: #fff;
+}
+
+.ai-runs-topbar {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+}
+
+.ai-run-live-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    background: var(--coral-soft);
+    color: var(--coral-deep);
+    font-size: 12px;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.ai-run-section-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 24px 0 12px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    color: var(--muted);
+}
+
+.ai-run-section-bar .ai-run-section-note {
+    font-size: 11px;
+    letter-spacing: 0;
+    font-weight: 400;
+}
+
+.ai-run-card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 15px;
+    padding: 16px 18px;
+    margin-bottom: 12px;
+    box-shadow: 0 4px 14px rgba(75, 55, 34, 0.04);
+    transition: opacity 0.2s ease, border-color 0.2s ease;
+}
+
+.ai-run-card.is-stopping {
+    border-color: color-mix(in srgb, var(--coral) 55%, transparent);
+    opacity: 0.8;
+}
+
+.ai-run-card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+}
+
+.ai-run-name {
+    font-family: var(--font-sans);
+    font-size: 14.5px;
+    font-weight: 550;
+    line-height: 1.5;
+    letter-spacing: -0.003em;
+    margin: 0;
+}
+
+.ai-run-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 2px 5px;
+    margin: -2px -5px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--coral);
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+
+.ai-run-link-text {
+    min-width: 0;
+    word-break: break-word;
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--coral) 52%, transparent);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 4px;
+}
+
+.ai-run-link .icon {
+    flex: none;
+    opacity: 0.85;
+    transition: transform 0.15s ease, opacity 0.15s ease;
+}
+
+.ai-run-link:hover {
+    color: var(--coral-deep);
+    background: color-mix(in srgb, var(--coral) 12%, transparent);
+}
+
+.ai-run-link:hover .ai-run-link-text {
+    text-decoration-color: currentColor;
+}
+
+.ai-run-link:hover .icon {
+    opacity: 1;
+    transform: translate(1px, -1px);
+}
+
+.ai-run-name.ai-run-link:focus-visible,
+.ai-run-stopped-title.ai-run-link:focus-visible {
+    outline: 2px solid var(--coral);
+    outline-offset: 3px;
+}
+
+.ai-run-chips {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+}
+
+.ai-run-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--ink-soft);
+    background: var(--paper);
+}
+
+.ai-run-chip.trigger {
+    background: var(--coral-soft);
+    color: var(--coral-deep);
+}
+
+.ai-run-chip.running {
+    background: color-mix(in srgb, var(--t-accent, var(--blue)) 15%, transparent);
+    color: var(--t-accent-hover, var(--blue));
+}
+
+.ai-run-stop-btn {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 13px;
+    border: 1px solid var(--coral);
+    border-radius: 9px;
+    background: var(--coral-soft);
+    color: var(--coral-deep);
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background 0.16s ease, color 0.16s ease, transform 0.16s ease;
+}
+
+.ai-run-stop-btn:hover:not(:disabled) {
+    background: var(--coral);
+    border-color: var(--coral);
+    color: #fff;
+}
+
+.ai-run-stop-btn:active:not(:disabled) {
+    transform: scale(0.97);
+}
+
+.ai-run-prompt {
+    margin-top: 11px;
+    padding: 9px 11px;
+    border-radius: 9px;
+    background: var(--paper);
+    border: 1px solid var(--line);
+    font-size: 11.5px;
+    line-height: 1.55;
+    color: var(--ink-soft);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ai-run-progress {
+    position: relative;
+    height: 4px;
+    margin-top: 12px;
+    border-radius: 99px;
+    background: var(--line);
+    overflow: hidden;
+}
+
+.ai-run-progress > span {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 32%;
+    border-radius: 99px;
+    background: linear-gradient(90deg, transparent, var(--coral), var(--coral-deep));
+    animation: ai-run-sweep 1.9s ease-in-out infinite;
+}
+
+@keyframes ai-run-sweep {
+    0% { left: -34%; }
+    100% { left: 102%; }
+}
+
+.ai-run-foot {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 9px;
+    font-size: 11px;
+    color: var(--muted);
+}
+
+.ai-run-spinner {
+    width: 10px;
+    height: 10px;
+    border: 1.8px solid color-mix(in srgb, var(--coral) 22%, transparent);
+    border-top-color: var(--coral);
+    border-radius: 50%;
+    animation: ai-run-spin 0.9s linear infinite;
+    flex: none;
+}
+
+@keyframes ai-run-spin {
+    to { transform: rotate(360deg); }
+}
+
+.ai-run-empty {
+    padding: 42px 20px;
+    border-radius: 15px;
+    border: 1px dashed var(--line-strong);
+    background: var(--card);
+    text-align: center;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.8;
+}
+
+.ai-run-empty-title {
+    display: block;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink-soft);
+}
+
+.ai-run-empty .icon {
+    margin: 0 auto 10px;
+    color: var(--green);
+}
+
+.ai-run-stopped-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 15px;
+    border-radius: 12px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    font-size: 12.5px;
+    color: var(--muted);
+    margin-bottom: 7px;
+}
+
+.ai-run-stopped-title {
+    font-family: var(--font-sans);
+    font-size: 14.5px;
+    font-weight: 550;
+    line-height: 1.5;
+    letter-spacing: -0.003em;
+    color: var(--ink-soft);
+    text-decoration: line-through;
+    text-decoration-color: var(--line-strong);
+}
+
+.ai-run-stopped-title.ai-run-link {
+    color: var(--coral);
+    text-decoration: none;
+}
+
+.ai-run-stopped-title.ai-run-link:hover {
+    color: var(--coral-deep);
+}
+
+.ai-run-stopped-time {
+    font-size: 11px;
+    white-space: nowrap;
+}
+
+.ai-run-finished-row {
+    margin-bottom: 8px;
+    padding: 14px 16px;
+    border-radius: 12px;
+    background: var(--card);
+    border: 1px solid var(--line);
+}
+
+.ai-run-finished-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+}
+
+.ai-run-finished-title-wrap {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    min-width: 0;
+}
+
+.ai-run-finished-title-wrap .task-ai-result-status {
+    margin-left: 0;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--line) 65%, transparent);
+    color: var(--muted);
+}
+
+.ai-run-finished-title-wrap .task-ai-result-status.ai-done {
+    color: var(--t-success, #2e8f6b);
+    background: var(--t-success-soft, #e6f3ed);
+}
+
+.ai-run-finished-title-wrap .task-ai-result-status.ai-failed {
+    color: var(--t-danger, #c04a35);
+    background: var(--t-danger-soft, #fbe7e1);
+}
+
+.ai-run-finished-meta {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+}
+
+.ai-run-finished-result {
+    margin-top: 10px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: color-mix(in srgb, var(--t-surface-2, var(--paper)) 55%, transparent);
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--ink-soft);
+    word-break: break-word;
+}
+
+.ai-run-finished-details {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    margin-top: 9px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--coral);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.ai-run-finished-details:hover {
+    color: var(--coral-deep);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}
+
 /* Lists ------------------------------------------------------------------ */
 
 .list-row {
@@ -2177,6 +2598,13 @@ button:focus-visible {
 .task-row.at-risk:hover {
     border-color: #e5a99a;
     background: #fffaf7;
+}
+
+.task-row.task-row-focus {
+    border-color: color-mix(in srgb, var(--coral) 62%, #e9e0d4);
+    background: #fff8f3;
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--coral) 20%, transparent),
+        0 10px 24px rgba(57, 45, 32, 0.1);
 }
 
 .task-check {
@@ -13071,4 +13499,21 @@ button.relation-chip:focus-visible {
    project-name row. */
 .graph-node .node-head {
     flex: none;
+}
+
+/* Running AI actions entry stays legible in GitHub / VS Code / Nord themes. */
+:root[data-theme]:not([data-theme="paper"]) .nav-item.running-entry {
+    color: var(--t-sidebar-text);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .nav-item.running-entry.active {
+    color: var(--t-sidebar-active-text);
+    background: var(--t-sidebar-active);
+    box-shadow: inset 0 0 0 1px var(--t-border);
+}
+
+:root[data-theme]:not([data-theme="paper"]) .nav-count.live,
+:root[data-theme]:not([data-theme="paper"]) .nav-item.running-entry.active .nav-count.live {
+    color: #fff;
+    background: var(--t-accent);
 }
