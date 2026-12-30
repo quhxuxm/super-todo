@@ -733,6 +733,10 @@ button:focus-visible {
     margin: 4px 0 10px;
 }
 
+.task-runs-panel > .ai-run-pagination {
+    margin-top: 10px;
+}
+
 .ai-runs-panel .ai-run-section-bar {
     margin: 18px 2px 10px;
 }

@@ -3,7 +3,7 @@ use dioxus::prelude::*;
 use crate::components::icons::Icon;
 use crate::i18n::tr;
 
-static ALIPAY_QR: Asset = asset!("/assets/alipay-qr.jpg");
+static ALIPAY_QR: Asset = asset!("/assets/alipay-qr.png");
 
 /// About panel with a short thank-you note and the developer's Alipay QR code.
 #[component]

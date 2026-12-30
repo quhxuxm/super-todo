@@ -2284,12 +2284,7 @@ fn App() -> Element {
                         on_delete_project: move |list| open_modal(ModalState::DeleteList(list)),
                         on_clear_completed: move |count| open_modal(ModalState::ClearCompleted(count)),
                         on_theme: move |next| android_apply_theme(next),
-                        on_open_language: move |_| open_settings.call(1),
-                        on_open_about: move |_| open_settings.call(8),
-                        on_open_sync: move |_| {
-                            sync_modal_error.set(None);
-                            open_settings.call(3);
-                        },
+                        on_open_settings: move |_| open_settings.call(0),
                         on_sync_now: move |_| {
                             if sync_config.peek().enabled {
                                 run_sync_worker(

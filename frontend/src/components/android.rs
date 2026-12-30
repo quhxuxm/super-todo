@@ -14,7 +14,7 @@ use crate::components::icons::Icon;
 use crate::components::project_menu::ProjectPicker;
 use crate::components::theme_modal::Theme;
 use crate::date;
-use crate::i18n::{current_lang, is_en, priority_label, t, tf, tr};
+use crate::i18n::{is_en, priority_label, t, tf, tr};
 use crate::richtext;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,9 +137,7 @@ pub fn AndroidShell(
     on_delete_project: EventHandler<TodoList>,
     on_clear_completed: EventHandler<usize>,
     on_theme: EventHandler<Theme>,
-    on_open_language: EventHandler<()>,
-    on_open_about: EventHandler<()>,
-    on_open_sync: EventHandler<()>,
+    on_open_settings: EventHandler<()>,
     on_sync_now: EventHandler<()>,
     on_manage_projects: EventHandler<()>,
 ) -> Element {
@@ -813,49 +811,13 @@ pub fn AndroidShell(
                             button {
                                 class: "a-row",
                                 r#type: "button",
-                                onclick: move |_| on_open_language.call(()),
-                                span { class: "a-row-ic", Icon { name: "language", size: 18 } }
+                                onclick: move |_| on_open_settings.call(()),
+                                span { class: "a-row-ic", Icon { name: "settings", size: 18 } }
                                 span { class: "a-row-body",
-                                    div { class: "a-row-title", {tr("界面语言", "Language")} }
-                                    div { class: "a-row-sub", {tr("简体中文 / English", "Simplified Chinese / English")} }
-                                }
-                                span { class: "a-row-end",
-                                    "{current_lang().label()}"
-                                    Icon { name: "chevron-right", size: 15 }
-                                }
-                            }
-                            button {
-                                class: "a-row a-about-row",
-                                r#type: "button",
-                                onclick: move |_| on_open_about.call(()),
-                                span { class: "a-row-ic", Icon { name: "heart", size: 18 } }
-                                span { class: "a-row-body",
-                                    div { class: "a-row-title", {tr("关于", "About")} }
-                                    div { class: "a-row-sub",
-                                        {tr("感谢使用，欢迎支持开发者", "Thank you for using it; support is welcome")}
-                                    }
+                                    div { class: "a-row-title", {t("settings.title")} }
+                                    div { class: "a-row-sub", {t("settings.entry_sub")} }
                                 }
                                 span { class: "a-row-end", Icon { name: "chevron-right", size: 15 } }
-                            }
-                            button {
-                                class: "a-row",
-                                r#type: "button",
-                                onclick: move |_| on_open_sync.call(()),
-                                span { class: "a-row-ic", Icon { name: "cloud", size: 18 } }
-                                span { class: "a-row-body",
-                                    div { class: "a-row-title", {tr("GitHub 仓库同步", "GitHub repository sync")} }
-                                    div { class: "a-row-sub",
-                                        {tr("把本地数据库备份到指定仓库", "Back up the local database to a repository")}
-                                    }
-                                }
-                                span { class: "a-row-end",
-                                    if sync_config.enabled {
-                                        {tr("已启用", "Enabled")}
-                                    } else {
-                                        {tr("未启用", "Off")}
-                                    }
-                                    Icon { name: "chevron-right", size: 15 }
-                                }
                             }
                             if sync_config.enabled {
                                 button {
