@@ -6,6 +6,7 @@ use crate::components::ai_action_modal::{
 };
 use crate::components::icons::Icon;
 use crate::components::modals::AiResultDetail;
+use crate::components::pagination::Pagination;
 use crate::i18n::{t, t_args};
 
 fn duration_label(seconds: i64) -> String {
@@ -24,7 +25,23 @@ pub fn RunningAiView(
     on_stop: EventHandler<i64>,
     on_open_task: EventHandler<Todo>,
     on_view_result: EventHandler<AiResultDetail>,
+    on_delete_result: EventHandler<i64>,
+    on_clear_results: EventHandler<()>,
+    page_size: usize,
 ) -> Element {
+    let mut page = use_signal(|| 0usize);
+    let page_size = page_size.max(1);
+    let finished_total = finished.len();
+    let total_pages = if finished_total == 0 {
+        1
+    } else {
+        finished_total.div_ceil(page_size)
+    };
+    let current_page = page().min(total_pages - 1);
+    let page_start = current_page * page_size;
+    let page_end = (page_start + page_size).min(finished_total);
+    let page_runs: Vec<TaskAiRun> = finished[page_start..page_end].to_vec();
+    let page_info = t_args("ai.running.page_info", &[finished_total.to_string()]);
     let active: Vec<TaskAiRun> = runs
         .into_iter()
         .filter(|run| run.status == AiRunStatus::Running)
@@ -40,6 +57,9 @@ pub fn RunningAiView(
     let stopped_note = t("ai.running.stopped_note");
     let finished_note = t("ai.running.finished_note");
     let open_task_label = t("ai.running.open_task");
+    let delete_label = t("ai.running.delete_result");
+    let clear_label = t("ai.running.clear_results");
+    let clear_tooltip = t("ai.running.clear_results_tooltip");
 
     rsx! {
         header { class: "topbar topbar-page ai-runs-topbar",
@@ -57,7 +77,9 @@ pub fn RunningAiView(
         }
 
         div { class: "ai-run-section-bar",
-            span { "{running_label} · {count}" }
+            span { class: "group-label", "{running_label}" }
+            span { class: "group-count", "{count}" }
+            span { class: "group-rule", aria_hidden: "true" }
             if count > 0 {
                 span { class: "ai-run-section-note", {t("ai.running.note")} }
             }
@@ -94,7 +116,7 @@ pub fn RunningAiView(
                             key: "ai-run-{run_id}",
                             class: if stopping { "ai-run-card is-stopping" } else { "ai-run-card" },
                             div { class: "ai-run-card-head",
-                                div { style: "min-width: 0;",
+                                div { style: "flex: 1; min-width: 0;",
                                     if let Some(todo) = task {
                                         button {
                                             r#type: "button",
@@ -147,10 +169,22 @@ pub fn RunningAiView(
 
         if !finished.is_empty() {
             div { class: "ai-run-section-bar",
-                span { "{finished_note} · {finished.len()}" }
+                span { class: "group-label", "{finished_note}" }
+                span { class: "group-count", "{finished.len()}" }
+                span { class: "group-rule", aria_hidden: "true" }
+                button {
+                    r#type: "button",
+                    class: "ai-run-clear-btn",
+                    title: "{clear_tooltip}",
+                    aria_label: "{clear_tooltip}",
+                    onclick: move |_| on_clear_results.call(()),
+                    Icon { name: "trash", size: 11 }
+                    "{clear_label}"
+                }
             }
-            for run in finished {
+            for run in page_runs {
                 {
+                    let run_id = run.id;
                     let task = todos.iter().find(|todo| todo.id == run.todo_id).cloned();
                     let title = task
                         .as_ref()
@@ -192,7 +226,17 @@ pub fn RunningAiView(
                                     }
                                     span { class: "task-ai-result-status {status_kind}", "{status}" }
                                 }
-                                span { class: "ai-run-finished-meta", "{meta}" }
+                                div { class: "ai-run-finished-side",
+                                    span { class: "ai-run-finished-meta", "{meta}" }
+                                    button {
+                                        r#type: "button",
+                                        class: "ai-run-delete-btn",
+                                        title: "{delete_label}",
+                                        aria_label: "{delete_label}",
+                                        onclick: move |_| on_delete_result.call(run_id),
+                                        Icon { name: "trash", size: 13 }
+                                    }
+                                }
                             }
                             if !summary.is_empty() {
                                 div { class: "ai-run-finished-result", title: "{summary}",
@@ -210,14 +254,26 @@ pub fn RunningAiView(
                     }
                 }
             }
+            if total_pages > 1 {
+                Pagination {
+                    class_name: "ai-run-pagination".to_string(),
+                    current_page,
+                    total_pages,
+                    info: page_info.clone(),
+                    on_change: move |next: usize| page.set(next),
+                }
+            }
         }
 
         if !stopped.is_empty() {
             div { class: "ai-run-section-bar",
-                span { "{stopped_note} · {stopped.len()}" }
+                span { class: "group-label", "{stopped_note}" }
+                span { class: "group-count", "{stopped.len()}" }
+                span { class: "group-rule", aria_hidden: "true" }
             }
             for run in stopped.iter().rev() {
                 {
+                    let run_id = run.id;
                     let task = todos.iter().find(|todo| todo.id == run.todo_id).cloned();
                     let title = task
                         .as_ref()
@@ -244,7 +300,17 @@ pub fn RunningAiView(
                             } else {
                                 span { class: "ai-run-stopped-title", "{title}" }
                             }
-                            span { class: "ai-run-stopped-time", "{stopped_title} · {when}" }
+                            div { class: "ai-run-stopped-side",
+                                span { class: "ai-run-stopped-time", "{stopped_title} · {when}" }
+                                button {
+                                    r#type: "button",
+                                    class: "ai-run-delete-btn",
+                                    title: "{delete_label}",
+                                    aria_label: "{delete_label}",
+                                    onclick: move |_| on_delete_result.call(run_id),
+                                    Icon { name: "trash", size: 13 }
+                                }
+                            }
                         }
                     }
                 }

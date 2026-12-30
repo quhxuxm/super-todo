@@ -105,7 +105,8 @@ CREATE TABLE IF NOT EXISTS task_ai_runs (
     agent            TEXT    NOT NULL DEFAULT '',
     created_at       INTEGER NOT NULL,
     started_at       INTEGER,
-    finished_at      INTEGER
+    finished_at      INTEGER,
+    dismissed        INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_task_ai_runs_todo ON task_ai_runs(todo_id);
@@ -238,6 +239,7 @@ impl Database {
                 .map_err(db_error)?;
         }
         self.ensure_column("task_ai_runs", "flow_id", "INTEGER")?;
+        self.ensure_column("task_ai_runs", "dismissed", "INTEGER NOT NULL DEFAULT 0")?;
         if previous_version > 0 && previous_version < 15 {
             self.migrate_to_v15()?;
         }
@@ -1128,6 +1130,59 @@ impl Database {
         }
         Self::commit_change(tx, true)?;
         self.load_ai_run(run_id)
+    }
+
+    /// Clears a finished AI result from the visible history. The row is kept
+    /// as a lightweight tombstone so trigger deduplication still works.
+    pub fn delete_ai_run(&mut self, run_id: i64) -> Result<AppSnapshot, String> {
+        let current: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM task_ai_runs WHERE id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some(current) = current else {
+            return Err(t("error.ai.run_missing").to_string());
+        };
+        if current == "pending" || current == "running" {
+            return Err(t("error.ai.run_not_finished").to_string());
+        }
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        let updated = tx
+            .execute(
+                "UPDATE task_ai_runs
+                 SET dismissed = 1, prompt = '', result = '', error = '',
+                     finished_at = COALESCE(finished_at, ?2)
+                 WHERE id = ?1 AND dismissed = 0",
+                params![run_id, now],
+            )
+            .map_err(db_error)?;
+        if updated == 0 {
+            drop(tx);
+            return self.snapshot();
+        }
+        Self::commit_change(tx, true)?;
+        self.snapshot()
+    }
+
+    /// Clears every finished AI result from the visible history.
+    pub fn clear_finished_ai_runs(&mut self) -> Result<AppSnapshot, String> {
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        tx.execute(
+            "UPDATE task_ai_runs
+             SET dismissed = 1, prompt = '', result = '', error = '',
+                 finished_at = COALESCE(finished_at, ?1)
+             WHERE dismissed = 0 AND status IN ('succeeded', 'failed', 'cancelled')",
+            params![now],
+        )
+        .map_err(db_error)?;
+        Self::commit_change(tx, true)?;
+        self.snapshot()
     }
 
     /// Replaces the whole persisted graph canvas state. The JSON is validated
@@ -2250,7 +2305,8 @@ impl Database {
             .prepare(
                 "SELECT id, todo_id, target_kind, flow_run_id, step_id, step_description,
                         trigger_kind, source, scheduled_for, status, prompt,
-                        result, error, agent, created_at, started_at, finished_at, flow_id
+                        result, error, agent, created_at, started_at, finished_at, flow_id,
+                        dismissed
                  FROM task_ai_runs ORDER BY id ASC",
             )
             .map_err(db_error)?;
@@ -2263,7 +2319,8 @@ impl Database {
             .query_row(
                 "SELECT id, todo_id, target_kind, flow_run_id, step_id, step_description,
                         trigger_kind, source, scheduled_for, status, prompt,
-                        result, error, agent, created_at, started_at, finished_at, flow_id
+                        result, error, agent, created_at, started_at, finished_at, flow_id,
+                        dismissed
                  FROM task_ai_runs WHERE id = ?1",
                 [run_id],
                 row_to_ai_run,
@@ -2442,6 +2499,7 @@ fn row_to_ai_run(row: &Row<'_>) -> rusqlite::Result<TaskAiRun> {
         started_at: row.get(15)?,
         finished_at: row.get(16)?,
         flow_id: row.get(17)?,
+        dismissed: row.get::<_, i64>(18).unwrap_or(0) != 0,
     })
 }
 
@@ -3958,6 +4016,7 @@ mod tests {
                 Some("codex"),
             )
             .is_err());
+        let finished_id = run.id;
         let finished = db
             .finish_ai_run(
                 run.id,
@@ -3999,11 +4058,22 @@ mod tests {
             .unwrap()
             .unwrap();
         db.claim_ai_run(running.id, "codex").unwrap();
+        assert!(db.delete_ai_run(running.id).is_err());
         let stopped = db.stop_ai_run(running.id, "用户停止").unwrap();
         assert_eq!(stopped.status, AiRunStatus::Cancelled);
         assert_eq!(stopped.error, "用户停止");
         assert!(stopped.finished_at.is_some());
         assert!(db.finish_ai_run(running.id, AiRunStatus::Succeeded, "x".into(), String::new(), None).is_err());
+
+        // Finished results can be cleared and keep a minimal tombstone.
+        let cleared = db.delete_ai_run(finished_id).unwrap();
+        let removed = cleared.ai_runs.iter().find(|item| item.id == finished_id).unwrap();
+        assert!(removed.dismissed);
+        assert!(removed.result.is_empty());
+        assert!(removed.error.is_empty());
+        assert!(removed.prompt.is_empty());
+        let cleared_all = db.clear_finished_ai_runs().unwrap();
+        assert!(cleared_all.ai_runs.iter().all(|item| item.status == AiRunStatus::Running || item.dismissed));
 
         db.delete_todo(task_id).unwrap();
         let snapshot = db.snapshot().unwrap();

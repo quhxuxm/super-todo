@@ -981,7 +981,7 @@ impl TodoMcpServer {
         let mut runs: Vec<&TaskAiRun> = snapshot
             .ai_runs
             .iter()
-            .filter(|run| run.todo_id == args.id)
+            .filter(|run| !run.dismissed && run.todo_id == args.id)
             .collect();
         runs.sort_by_key(|run| (run.created_at, run.id));
         ok(TaskAiActionsView {
@@ -1015,6 +1015,7 @@ impl TodoMcpServer {
         let mut requests: Vec<AiActionRequest> = snapshot
             .ai_runs
             .iter()
+            .filter(|run| !run.dismissed)
             .filter(|run| status_filter.is_none_or(|status| run.status == status))
             .filter(|run| trigger_filter.is_none_or(|trigger| run.trigger == trigger))
             .filter(|run| args.task_id.is_none_or(|task_id| run.todo_id == task_id))

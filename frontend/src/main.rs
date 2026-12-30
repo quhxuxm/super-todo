@@ -18,6 +18,7 @@ use super_todo_core::{
     TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, View, ViewCounts, INBOX_LIST_ID,
 };
 
+use components::about_modal::AboutModal;
 use components::ai_action_modal::latest_run_for_task;
 use components::android::AndroidShell;
 use components::composer::Composer;
@@ -31,17 +32,20 @@ use components::modals::{
     ListFormValues, ModalHost, ModalState, Toast, ToastTone, ToastView, UndoAction,
 };
 use components::project_menu::{ProjectDialogMode, ProjectListDialog, ProjectPicker};
-use components::proxy_modal::ProxyModal;
+use components::pagination::Pagination;
+use components::proxy_modal::{parse_proxy_settings, ProxyModal};
 use components::running_ai::RunningAiView;
+use components::settings_draft::{SettingsDrafts, SyncDraft};
 use components::sidebar::{
     load_pinned_projects, save_pinned_projects, save_sidebar_collapsed, sidebar_collapsed, Sidebar,
 };
 use components::storage_modal::StorageModal;
-use components::sync_modal::SyncSettingsModal;
+use components::sync_modal::{sync_form_input, SyncSettingsModal};
+use components::task_display_modal::TaskDisplayModal;
 use components::task_row::TaskRow;
 use components::theme_modal::{Theme, ThemeModal};
 use components::update_modal::UpdateModal;
-use i18n::{current_lang, t, tf, tr};
+use i18n::{current_lang, t, t_args, tf, tr};
 
 static MAIN_CSS: Asset = asset!("/assets/main.css");
 static ANDROID_CSS: Asset = asset!("/assets/android.css");
@@ -50,6 +54,64 @@ static FLOW_CSS: Asset = asset!("/assets/flow.css");
 /// Graph changes that were undone and can be redone. Kept globally so every
 /// entry point that records an undo can invalidate stale redo states.
 static GRAPH_REDO_STACK: GlobalSignal<Vec<UndoAction>> = Signal::global(|| Vec::new());
+
+const DEFAULT_TASK_PAGE_SIZE: usize = 20;
+const DEFAULT_RESULT_PAGE_SIZE: usize = 10;
+const MIN_PAGE_SIZE: usize = 5;
+const MAX_PAGE_SIZE: usize = 200;
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = __superTodoTaskPageSize)]
+    fn stored_task_page_size() -> i32;
+
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = __superTodoSetTaskPageSize)]
+    fn store_task_page_size(value: i32);
+
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = __superTodoResultPageSize)]
+    fn stored_result_page_size() -> i32;
+
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = __superTodoSetResultPageSize)]
+    fn store_result_page_size(value: i32);
+}
+
+fn load_task_page_size() -> usize {
+    let saved = stored_task_page_size();
+    let value = if saved > 0 {
+        saved as usize
+    } else {
+        DEFAULT_TASK_PAGE_SIZE
+    };
+    value.clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE)
+}
+
+fn save_task_page_size(value: usize) {
+    store_task_page_size(value.clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE) as i32);
+}
+
+fn load_result_page_size() -> usize {
+    let saved = stored_result_page_size();
+    let value = if saved > 0 {
+        saved as usize
+    } else {
+        DEFAULT_RESULT_PAGE_SIZE
+    };
+    value.clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE)
+}
+
+fn save_result_page_size(value: usize) {
+    store_result_page_size(value.clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE) as i32);
+}
+
+fn parse_page_size_input(value: &str) -> Result<usize, String> {
+    match value.trim().parse::<usize>() {
+        Ok(size) if (MIN_PAGE_SIZE..=MAX_PAGE_SIZE).contains(&size) => Ok(size),
+        _ => Err(t_args(
+            "task.display.invalid",
+            &[MIN_PAGE_SIZE.to_string(), MAX_PAGE_SIZE.to_string()],
+        )),
+    }
+}
 
 const HOTKEY_SCRIPT: &str = r#"
     if (!window.__superTodoHotkeys) {
@@ -237,11 +299,12 @@ fn App() -> Element {
     // Optional GitHub backup state. The token itself stays in the backend's
     // local config file and is never mirrored in this UI state.
     let mut sync_config = use_signal(GithubSyncConfigView::default);
-    let mut sync_modal_open = use_signal(|| false);
+    let mut settings_open = use_signal(|| false);
+    let mut settings_tab = use_signal(|| 0usize);
     let mut theme = use_signal(|| Theme::Paper);
-    let mut theme_modal_open = use_signal(|| false);
-    let mut language_modal_open = use_signal(|| false);
-    let mut mcp_modal_open = use_signal(|| false);
+    let mut task_page_size = use_signal(load_task_page_size);
+    let mut result_page_size = use_signal(load_result_page_size);
+    let mut task_page = use_signal(|| 0usize);
     let mut mcp_status = use_signal(|| api::McpStatus {
         enabled: false,
         port: 0,
@@ -258,9 +321,8 @@ fn App() -> Element {
     let mut agent_models =
         use_signal(std::collections::HashMap::<String, Vec<crate::api::AiModelOption>>::new);
     let mut agent_models_loading = use_signal(|| false);
-    // Desktop auto-update state. The modal is opened on a successful startup
-    // check when a newer release exists, and from the settings menu otherwise.
-    let mut update_modal_open = use_signal(|| false);
+    // Desktop auto-update state. The settings dialog opens on the update tab
+    // when a startup check finds a newer release.
     let mut update_info = use_signal(|| None::<api::UpdateInfo>);
     let mut update_busy = use_signal(|| false);
     let mut update_installed = use_signal(|| false);
@@ -273,12 +335,10 @@ fn App() -> Element {
     let mut update_saved_path = use_signal(|| None::<String>);
     let mut app_version = use_signal(String::new);
     // Desktop SQLite storage location settings.
-    let mut storage_modal_open = use_signal(|| false);
     let mut storage_location = use_signal(|| None::<api::SqliteLocation>);
     let mut storage_busy = use_signal(|| false);
     let mut storage_error = use_signal(|| None::<String>);
     // HTTP / SOCKS5 proxy for all outbound connections.
-    let mut proxy_modal_open = use_signal(|| false);
     let mut proxy_settings = use_signal(api::ProxySettings::default);
     let mut proxy_busy = use_signal(|| false);
     let mut proxy_testing = use_signal(|| false);
@@ -288,6 +348,58 @@ fn App() -> Element {
     let mut sync_saving = use_signal(|| false);
     let sync_running = use_signal(|| false);
     let mut sync_dirty = use_signal(|| false);
+    let mut settings_drafts = use_signal(|| {
+        SettingsDrafts::from_applied(
+            Theme::Paper,
+            current_lang(),
+            DEFAULT_TASK_PAGE_SIZE,
+            DEFAULT_RESULT_PAGE_SIZE,
+            &GithubSyncConfigView::default(),
+            &api::ProxySettings::default(),
+            &api::AiAgentSettings::default(),
+            None,
+            None,
+        )
+    });
+    let mut settings_notice = use_signal(|| false);
+    let mut task_page_size_error = use_signal(|| None::<String>);
+    let mut result_page_size_error = use_signal(|| None::<String>);
+    let mark_settings_edited = EventHandler::new(move |_: ()| {
+        settings_notice.set(false);
+        task_page_size_error.set(None);
+        result_page_size_error.set(None);
+        sync_modal_error.set(None);
+        proxy_error.set(None);
+        proxy_test_ok.set(false);
+        storage_error.set(None);
+        update_location_error.set(None);
+        ai_agent_error.set(None);
+    });
+    let open_settings = EventHandler::new(move |tab: usize| {
+        let drafts = SettingsDrafts::from_applied(
+            theme(),
+            current_lang(),
+            task_page_size(),
+            result_page_size(),
+            &sync_config(),
+            &proxy_settings(),
+            &ai_agent_settings(),
+            storage_location().as_ref(),
+            update_download_location().as_ref(),
+        );
+        settings_drafts.set(drafts);
+        settings_notice.set(false);
+        task_page_size_error.set(None);
+        result_page_size_error.set(None);
+        sync_modal_error.set(None);
+        proxy_error.set(None);
+        proxy_test_ok.set(false);
+        storage_error.set(None);
+        update_location_error.set(None);
+        ai_agent_error.set(None);
+        settings_tab.set(tab);
+        settings_open.set(true);
+    });
     // Graph layout edits are persisted on the canvas and share the automatic
     // GitHub sync with every other mutation.
     let mut applied_graph_save = use_signal(|| components::graph::GRAPH_STATE_SAVED());
@@ -363,7 +475,7 @@ fn App() -> Element {
                 Ok(Some(release)) => {
                     update_info.set(Some(release));
                     update_checked.set(true);
-                    update_modal_open.set(true);
+                    open_settings.call(7);
                 }
                 Ok(None) => update_checked.set(true),
                 Err(_) => {}
@@ -511,21 +623,6 @@ fn App() -> Element {
         }
     });
 
-    let open_update_modal = move |_| {
-        if !api::is_mobile() {
-            update_error.set(None);
-            update_installed.set(false);
-            update_saved_path.set(None);
-            update_location_error.set(None);
-            update_modal_open.set(true);
-            spawn(async move {
-                if let Ok(location) = api::update_get_download_location().await {
-                    update_download_location.set(Some(location));
-                }
-            });
-        }
-    };
-
     let run_update_check = move |_| {
         if update_busy() {
             return;
@@ -554,7 +651,7 @@ fn App() -> Element {
         });
     };
 
-    let save_update_location = move |dir: Option<String>| {
+    let mut save_update_location = move |dir: Option<String>| {
         if update_location_busy() || update_busy() {
             return;
         }
@@ -569,7 +666,10 @@ fn App() -> Element {
                     update_download_location.set(Some(location));
                     toast_now(toast, t("update.download_dir.saved"), ToastTone::Success);
                 }
-                Err(message) => update_location_error.set(Some(message)),
+                Err(message) => {
+                    update_location_error.set(Some(message));
+                    settings_notice.set(false);
+                }
             }
             update_location_busy.set(false);
         });
@@ -614,21 +714,7 @@ fn App() -> Element {
         });
     };
 
-    let open_storage_modal = move |_| {
-        if api::is_mobile() {
-            return;
-        }
-        storage_error.set(None);
-        storage_modal_open.set(true);
-        spawn(async move {
-            match api::sqlite_get_location().await {
-                Ok(location) => storage_location.set(Some(location)),
-                Err(message) => storage_error.set(Some(message)),
-            }
-        });
-    };
-
-    let save_storage_location = move |dir: String| {
+    let mut save_storage_location = move |dir: String| {
         if storage_busy() {
             return;
         }
@@ -642,32 +728,19 @@ fn App() -> Element {
                     let needs_restart = location.restart_required;
                     storage_location.set(Some(location));
                     if !needs_restart {
-                        storage_modal_open.set(false);
                         toast_now(toast, t("storage.saved_no_restart"), ToastTone::Success);
                     }
                 }
-                Err(message) => storage_error.set(Some(message)),
+                Err(message) => {
+                    storage_error.set(Some(message));
+                    settings_notice.set(false);
+                }
             }
             storage_busy.set(false);
         });
     };
 
-    let open_proxy_modal = move |_| {
-        if api::is_mobile() {
-            return;
-        }
-        proxy_error.set(None);
-        proxy_test_ok.set(false);
-        proxy_modal_open.set(true);
-        spawn(async move {
-            match api::proxy_get_settings().await {
-                Ok(settings) => proxy_settings.set(settings),
-                Err(message) => proxy_error.set(Some(message)),
-            }
-        });
-    };
-
-    let save_proxy_settings = move |input: api::ProxySettings| {
+    let mut save_proxy_settings = move |input: api::ProxySettings| {
         if proxy_busy() || proxy_testing() {
             return;
         }
@@ -678,10 +751,12 @@ fn App() -> Element {
             match api::proxy_save_settings(input).await {
                 Ok(saved) => {
                     proxy_settings.set(saved);
-                    proxy_modal_open.set(false);
                     toast_now(toast, t("proxy.saved"), ToastTone::Success);
                 }
-                Err(message) => proxy_error.set(Some(message)),
+                Err(message) => {
+                    proxy_error.set(Some(message));
+                    settings_notice.set(false);
+                }
             }
             proxy_busy.set(false);
         });
@@ -715,8 +790,10 @@ fn App() -> Element {
                 )
                 .to_string(),
             ));
+            settings_notice.set(false);
             return;
         }
+        let submitted_token = input.token.trim().to_string();
         sync_saving.set(true);
         sync_modal_error.set(None);
         spawn(async move {
@@ -724,9 +801,15 @@ fn App() -> Element {
                 Ok(view) => {
                     sync_saving.set(false);
                     sync_config.set(view);
-                    sync_modal_open.set(false);
                     sync_modal_error.set(None);
                     sync_dirty.set(false);
+                    if !submitted_token.is_empty() {
+                        let mut next = settings_drafts();
+                        if next.sync.token.trim() == submitted_token {
+                            next.sync.token.clear();
+                            settings_drafts.set(next);
+                        }
+                    }
                     toast_now(
                         toast,
                         tr("GitHub 配置已保存", "GitHub settings saved"),
@@ -736,6 +819,7 @@ fn App() -> Element {
                 Err(message) => {
                     sync_saving.set(false);
                     sync_modal_error.set(Some(message));
+                    settings_notice.set(false);
                 }
             }
         });
@@ -755,6 +839,7 @@ fn App() -> Element {
     let mut select_view = move |view: View| {
         running_ai_open.set(false);
         graph_projects_open.set(false);
+        task_page.set(0);
         let today_now = date::today_iso();
         search.set(String::new());
         composer_error.set(None);
@@ -877,6 +962,38 @@ fn App() -> Element {
                         i18n::t_args("ai.running.toast_error", &[message]),
                         ToastTone::Error,
                     );
+                }
+            }
+        });
+    };
+
+    let delete_ai_result = move |run_id: i64| {
+        spawn(async move {
+            match api::ai_delete_run(run_id).await {
+                Ok(data) => {
+                    let mut ids = stopped_ai_run_ids();
+                    ids.retain(|id| *id != run_id);
+                    stopped_ai_run_ids.set(ids);
+                    snapshot.set(Some(data));
+                    auto_sync();
+                }
+                Err(message) => {
+                    toast_now(toast, message, ToastTone::Error);
+                }
+            }
+        });
+    };
+
+    let clear_ai_results = move |_| {
+        spawn(async move {
+            match api::ai_clear_finished_runs().await {
+                Ok(data) => {
+                    stopped_ai_run_ids.set(Vec::new());
+                    snapshot.set(Some(data));
+                    auto_sync();
+                }
+                Err(message) => {
+                    toast_now(toast, message, ToastTone::Error);
                 }
             }
         });
@@ -1208,7 +1325,7 @@ fn App() -> Element {
         });
     };
 
-    let save_ai_agent_settings = move |input: api::AiAgentSettings| {
+    let mut save_ai_agent_settings = move |input: api::AiAgentSettings| {
         if ai_agent_saving() {
             return;
         }
@@ -1220,13 +1337,145 @@ fn App() -> Element {
                     ai_agent_settings.set(saved);
                     toast_now(toast, t("mcp.agent.saved"), ToastTone::Success);
                 }
-                Err(message) => ai_agent_error.set(Some(message)),
+                Err(message) => {
+                    ai_agent_error.set(Some(message));
+                    settings_notice.set(false);
+                }
             }
             ai_agent_saving.set(false);
         });
     };
 
-    let mut load_agent_models = move |_| {
+    let mut apply_settings = move |_: ()| {
+        let drafts = settings_drafts();
+        let mut first_invalid: Option<usize> = None;
+
+        let task_size = match parse_page_size_input(&drafts.task_page_size) {
+            Ok(size) => {
+                task_page_size_error.set(None);
+                Some(size)
+            }
+            Err(message) => {
+                task_page_size_error.set(Some(message));
+                first_invalid = Some(2);
+                None
+            }
+        };
+        let result_size = match parse_page_size_input(&drafts.result_page_size) {
+            Ok(size) => {
+                result_page_size_error.set(None);
+                Some(size)
+            }
+            Err(message) => {
+                result_page_size_error.set(Some(message));
+                first_invalid = Some(first_invalid.map_or(2, |tab| tab.min(2)));
+                None
+            }
+        };
+
+        let sync_config_value = sync_config();
+        let sync_input = match sync_form_input(&drafts.sync, sync_config_value.token_configured) {
+            Ok(input) => {
+                sync_modal_error.set(None);
+                Some(input)
+            }
+            Err(message) => {
+                sync_modal_error.set(Some(message));
+                first_invalid = Some(first_invalid.map_or(3, |tab| tab.min(3)));
+                None
+            }
+        };
+        let proxy_input = match parse_proxy_settings(&drafts.proxy) {
+            Ok(input) => {
+                proxy_error.set(None);
+                Some(input)
+            }
+            Err(message) => {
+                proxy_error.set(Some(message));
+                first_invalid = Some(first_invalid.map_or(4, |tab| tab.min(4)));
+                None
+            }
+        };
+
+        if let Some(tab) = first_invalid {
+            settings_tab.set(tab);
+            settings_notice.set(false);
+            return;
+        }
+
+        if drafts.theme != theme() {
+            apply_theme(drafts.theme);
+        }
+        if drafts.lang != current_lang() {
+            i18n::apply_lang(drafts.lang);
+        }
+        if let Some(size) = task_size {
+            if size != task_page_size() {
+                save_task_page_size(size);
+                task_page_size.set(size);
+                task_page.set(0);
+            }
+        }
+        if let Some(size) = result_size {
+            if size != result_page_size() {
+                save_result_page_size(size);
+                result_page_size.set(size);
+            }
+        }
+
+        if let Some(input) = sync_input {
+            let base = SyncDraft::from_config(&sync_config_value);
+            let draft = &drafts.sync;
+            let changed = !draft.token.trim().is_empty()
+                || draft.enabled != base.enabled
+                || draft.repository.trim() != base.repository.trim()
+                || draft.branch.trim() != base.branch.trim()
+                || draft.path.trim().trim_matches('/') != base.path.trim().trim_matches('/');
+            if changed {
+                save_sync_settings(input);
+            }
+        }
+
+        if let Some(input) = proxy_input {
+            if input != proxy_settings() {
+                save_proxy_settings(input);
+            }
+        }
+
+        let current_agent = ai_agent_settings();
+        if drafts.agent != current_agent {
+            let mut next_agent = drafts.agent.clone();
+            if next_agent.agent.trim().is_empty() {
+                if let Some(first) = ai_agents().into_iter().find(|agent| agent.available) {
+                    next_agent.agent = first.id;
+                }
+            }
+            if next_agent != current_agent {
+                save_ai_agent_settings(next_agent);
+            }
+        }
+
+        if let Some(location) = storage_location() {
+            if drafts.storage_dir.trim() != location.dir.trim() {
+                save_storage_location(drafts.storage_dir.clone());
+            }
+        }
+        if let Some(location) = update_download_location() {
+            if drafts.update_dir.trim() != location.dir.trim() {
+                let dir = drafts.update_dir.trim();
+                let dir = if dir.is_empty() {
+                    None
+                } else {
+                    Some(dir.to_string())
+                };
+                save_update_location(dir);
+            }
+        }
+
+        settings_notice.set(true);
+    };
+
+    let mut load_agent_models = move |_: ()| {
         if agent_models_loading() || !agent_models().is_empty() {
             return;
         }
@@ -1237,6 +1486,13 @@ fn App() -> Element {
             agent_models_loading.set(false);
         });
     };
+
+    use_effect(move || {
+        if settings_open() && settings_tab() == 5 && !api::is_mobile() {
+            refresh_ai_agents(ai_agents, ai_agents_detecting);
+            load_agent_models(());
+        }
+    });
 
     let mut save_list = move |values: ListFormValues| {
         if modal_busy() {
@@ -1477,13 +1733,33 @@ fn App() -> Element {
     let load_error_value = load_error();
     let modal_value = modal();
     let toast_value = toast();
-    let sync_modal_open_value = sync_modal_open();
-    let theme_modal_open_value = theme_modal_open();
-    let language_modal_open_value = language_modal_open();
-    let mcp_modal_open_value = !api::is_mobile() && mcp_modal_open();
-    let update_modal_open_value = !api::is_mobile() && update_modal_open();
-    let storage_modal_open_value = !api::is_mobile() && storage_modal_open();
-    let proxy_modal_open_value = !api::is_mobile() && proxy_modal_open();
+    let settings_open_value = settings_open();
+    let raw_settings_tab = settings_tab();
+    let settings_tab_value = if api::is_mobile() {
+        if raw_settings_tab == 8 {
+            8
+        } else {
+            raw_settings_tab.min(4)
+        }
+    } else {
+        raw_settings_tab.min(8)
+    };
+    let settings_tabs: Vec<(usize, &'static str, String)> = {
+        let mut tabs = vec![
+            (0usize, "palette", t("settings.tab.appearance").to_string()),
+            (1, "language", t("settings.tab.language").to_string()),
+            (2, "list", t("settings.tab.tasks").to_string()),
+            (3, "cloud", t("settings.tab.sync").to_string()),
+            (4, "globe", t("settings.tab.proxy").to_string()),
+        ];
+        if !api::is_mobile() {
+            tabs.push((5, "settings", t("settings.tab.mcp").to_string()));
+            tabs.push((6, "folder", t("settings.tab.storage").to_string()));
+            tabs.push((7, "download", t("settings.tab.update").to_string()));
+        }
+        tabs.push((8, "heart", t("settings.tab.about").to_string()));
+        tabs
+    };
 
     let lists = snapshot_value
         .as_ref()
@@ -1497,9 +1773,15 @@ fn App() -> Element {
         .as_ref()
         .map(|data| data.dependencies.clone())
         .unwrap_or_default();
-    let ai_runs = snapshot_value
+    let ai_runs: Vec<_> = snapshot_value
         .as_ref()
-        .map(|data| data.ai_runs.clone())
+        .map(|data| {
+            data.ai_runs
+                .iter()
+                .filter(|run| !run.dismissed)
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default();
     let show_running_ai = running_ai_open();
     let running_ai_runs: Vec<_> = ai_runs
@@ -1527,7 +1809,6 @@ fn App() -> Element {
         .cloned()
         .collect();
     recent_finished.sort_by_key(|run| std::cmp::Reverse(run.finished_at.unwrap_or(run.created_at)));
-    recent_finished.truncate(12);
     let flows = snapshot_value
         .as_ref()
         .map(|data| data.flows.clone())
@@ -1578,11 +1859,52 @@ fn App() -> Element {
     } else {
         group_scope
     };
-    let groups = if in_graph {
+    let all_groups = if in_graph {
         Vec::new()
     } else {
         build_groups(&normalized_view, &visible, &today, search_active)
     };
+    let total_tasks: usize = all_groups.iter().map(|group| group.todos.len()).sum();
+    let page_size_value = task_page_size();
+    let total_task_pages = if total_tasks == 0 {
+        1
+    } else {
+        total_tasks.div_ceil(page_size_value.max(1))
+    };
+    let current_task_page = if search_active {
+        0
+    } else {
+        task_page().min(total_task_pages - 1)
+    };
+    let groups: Vec<TaskGroup> = if search_active || total_task_pages <= 1 {
+        all_groups
+    } else {
+        let page_start = current_task_page * page_size_value;
+        let page_end = (page_start + page_size_value).min(total_tasks);
+        let mut skip = page_start;
+        let mut take = page_end - page_start;
+        let mut paged = Vec::new();
+        for mut group in all_groups {
+            if take == 0 {
+                break;
+            }
+            if skip >= group.todos.len() {
+                skip -= group.todos.len();
+                continue;
+            }
+            let start = skip;
+            skip = 0;
+            let slice_len = take.min(group.todos.len() - start);
+            group.todos = group.todos[start..start + slice_len].to_vec();
+            take -= slice_len;
+            if !group.todos.is_empty() {
+                paged.push(group);
+            }
+        }
+        paged
+    };
+    let task_page_info = t_args("task.page_info", &[total_tasks.to_string()]);
+    let show_task_pagination = !in_graph && !search_active && total_task_pages > 1;
     let (eyebrow, page_title, page_subtitle) = view_header(
         &normalized_view,
         &lists,
@@ -1597,14 +1919,7 @@ fn App() -> Element {
         &modal_value,
         Some(ModalState::EditTodo { .. } | ModalState::CreateTodo { .. })
     );
-    let hide_toast = edit_modal_open
-        || sync_modal_open_value
-        || theme_modal_open_value
-        || language_modal_open_value
-        || mcp_modal_open_value
-        || update_modal_open_value
-        || storage_modal_open_value
-        || proxy_modal_open_value;
+    let hide_toast = edit_modal_open || settings_open_value;
     let show_list_in_rows = !matches!(normalized_view, View::List(_));
     let placeholder = match &normalized_view {
         View::Today => tr("为今天添加一件小事…", "Add something for today…"),
@@ -1696,10 +2011,11 @@ fn App() -> Element {
                         on_delete_project: move |list| open_modal(ModalState::DeleteList(list)),
                         on_clear_completed: move |count| open_modal(ModalState::ClearCompleted(count)),
                         on_theme: move |next| android_apply_theme(next),
-                        on_open_language: move |_| language_modal_open.set(true),
+                        on_open_language: move |_| open_settings.call(1),
+                        on_open_about: move |_| open_settings.call(8),
                         on_open_sync: move |_| {
                             sync_modal_error.set(None);
-                            sync_modal_open.set(true);
+                            open_settings.call(3);
                         },
                         on_sync_now: move |_| {
                             if sync_config.peek().enabled {
@@ -1713,7 +2029,7 @@ fn App() -> Element {
                                 );
                             } else {
                                 sync_modal_error.set(None);
-                                sync_modal_open.set(true);
+                                open_settings.call(3);
                             }
                         },
                         on_manage_projects: move |_| projects_dialog_open.set(true),
@@ -1728,9 +2044,6 @@ fn App() -> Element {
                     today_label: today_text.clone(),
                     sync_config: sync_config(),
                     sync_running: sync_running(),
-                    proxy_enabled: proxy_settings().enabled,
-                    mcp_status: mcp_status(),
-                    theme: theme(),
                     is_collapsed: sidebar_preference && !sidebar_temporarily_open,
                     pinned_ids: pinned_projects(),
                     running_ai_open: show_running_ai,
@@ -1754,7 +2067,7 @@ fn App() -> Element {
                     on_reorder_lists: move |ids| reorder_lists(ids),
                     on_open_sync: move |_| {
                         sync_modal_error.set(None);
-                        sync_modal_open.set(true);
+                        open_settings.call(3);
                     },
                     on_sync_now: move |_| {
                         if sync_config.peek().enabled {
@@ -1768,19 +2081,10 @@ fn App() -> Element {
                             );
                         } else {
                             sync_modal_error.set(None);
-                            sync_modal_open.set(true);
+                            open_settings.call(3);
                         }
                     },
-                    on_open_theme: move |_| theme_modal_open.set(true),
-                    on_open_language: move |_| language_modal_open.set(true),
-                    on_open_mcp: move |_| {
-                        mcp_modal_open.set(true);
-                        refresh_ai_agents(ai_agents, ai_agents_detecting);
-                        load_agent_models(());
-                    },
-                    on_open_storage: open_storage_modal,
-                    on_open_proxy: open_proxy_modal,
-                    on_open_update: open_update_modal,
+                    on_open_settings: move |_| open_settings.call(0),
                 }
 
                 if show_running_ai {
@@ -1799,6 +2103,9 @@ fn App() -> Element {
                                     on_view_result: move |detail| {
                                         open_modal(ModalState::ViewAiResult(detail))
                                     },
+                                    on_delete_result: delete_ai_result,
+                                    on_clear_results: clear_ai_results,
+                                    page_size: result_page_size(),
                                 }
                             }
                         }
@@ -1860,7 +2167,10 @@ fn App() -> Element {
                                             placeholder: tr("搜索任务…", "Search tasks…"),
                                             autocomplete: "off",
                                             value: "{search_value}",
-                                            oninput: move |event| search.set(event.value()),
+                                            oninput: move |event| {
+                                                task_page.set(0);
+                                                search.set(event.value());
+                                            },
                                         }
                                         if search_active {
                                             button {
@@ -2029,6 +2339,15 @@ fn App() -> Element {
                                     on_add: move |_| focus_id("quick-add-input"),
                                 }
                             } else {
+                                if show_task_pagination {
+                                    Pagination {
+                                        class_name: "task-pagination task-pagination-top".to_string(),
+                                        current_page: current_task_page,
+                                        total_pages: total_task_pages,
+                                        info: task_page_info.clone(),
+                                        on_change: move |next: usize| task_page.set(next),
+                                    }
+                                }
                                 for group in groups {
                                     {
                                         let TaskGroup {
@@ -2131,6 +2450,15 @@ fn App() -> Element {
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                                if show_task_pagination {
+                                    Pagination {
+                                        class_name: "task-pagination".to_string(),
+                                        current_page: current_task_page,
+                                        total_pages: total_task_pages,
+                                        info: task_page_info.clone(),
+                                        on_change: move |next: usize| task_page.set(next),
                                     }
                                 }
                             }
@@ -2263,108 +2591,192 @@ fn App() -> Element {
                     }
                 }
 
-                if sync_modal_open_value {
-                    SyncSettingsModal {
-                        config: sync_config(),
-                        busy: sync_saving(),
-                        running: sync_running(),
-                        error: sync_modal_error(),
-                        on_close: move |_| {
-                            if !sync_saving() {
-                                sync_modal_open.set(false);
-                                sync_modal_error.set(None);
+                if settings_open_value {
+                    div { class: "modal-overlay settings-overlay", role: "presentation",
+                        div { class: "modal-backdrop", onclick: move |_| settings_open.set(false) }
+                        div { class: "modal-card settings-card", role: "dialog", aria_modal: "true", aria_label: {t("settings.title")},
+                            div { class: "settings-head",
+                                div { class: "settings-head-copy",
+                                    div { class: "modal-eyebrow", "SETTINGS" }
+                                    h2 { class: "modal-title", {t("settings.title")} }
+                                }
+                                button {
+                                    class: "icon-btn modal-close",
+                                    title: {t("settings.close")},
+                                    aria_label: {t("settings.close")},
+                                    onclick: move |_| settings_open.set(false),
+                                    Icon { name: "close", size: 18 }
+                                }
                             }
-                        },
-                        on_save: move |input| save_sync_settings(input),
-                    }
-                }
-
-                if theme_modal_open_value {
-                    ThemeModal {
-                        theme: theme(),
-                        on_select: move |next| apply_theme(next),
-                        on_close: move |_| theme_modal_open.set(false),
-                    }
-                }
-
-                if language_modal_open_value {
-                    LanguageModal {
-                        lang: current_lang(),
-                        on_close: move |_| language_modal_open.set(false),
-                    }
-                }
-
-                if mcp_modal_open_value {
-                    McpModal {
-                        status: mcp_status(),
-                        results: mcp_results(),
-                        busy: mcp_busy(),
-                        agents: ai_agents(),
-                        agent_detecting: ai_agents_detecting(),
-                        agent_settings: ai_agent_settings(),
-                        agent_saving: ai_agent_saving(),
-                        agent_error: ai_agent_error(),
-                        models: agent_models(),
-                        models_loading: agent_models_loading(),
-                        on_start: move |_| start_mcp(()),
-                        on_stop: move |_| stop_mcp(()),
-                        on_detect_agents: move |_| refresh_ai_agents(ai_agents, ai_agents_detecting),
-                        on_save_agent: save_ai_agent_settings,
-                        on_close: move |_| mcp_modal_open.set(false),
-                    }
-                }
-
-                if update_modal_open_value {
-                    UpdateModal {
-                        current_version: app_version(),
-                        info: update_info(),
-                        busy: update_busy(),
-                        installed: update_installed(),
-                        checked: update_checked(),
-                        progress: update_progress(),
-                        error: update_error(),
-                        download_location: update_download_location(),
-                        location_busy: update_location_busy(),
-                        location_error: update_location_error(),
-                        saved_path: update_saved_path(),
-                        on_check: run_update_check,
-                        on_install: run_update_install,
-                        on_save_location: save_update_location,
-                        on_relaunch: relaunch_app,
-                        on_close: move |_| update_modal_open.set(false),
-                    }
-                }
-
-                if storage_modal_open_value {
-                    if let Some(location) = storage_location() {
-                        StorageModal {
-                            location,
-                            busy: storage_busy(),
-                            error: storage_error(),
-                            on_save: save_storage_location,
-                            on_relaunch: relaunch_app,
-                            on_close: move |_| {
-                                storage_modal_open.set(false);
-                                storage_error.set(None);
-                            },
+                            div { class: "settings-body",
+                                nav { class: "settings-nav", aria_label: {t("settings.title")},
+                                    for (tab_id, icon_name, label) in settings_tabs.iter() {
+                                        {
+                                            let tab_id = *tab_id;
+                                            let icon_name = *icon_name;
+                                            let active = settings_tab_value == tab_id;
+                                            let class = if active { "settings-nav-item active" } else { "settings-nav-item" };
+                                            rsx! {
+                                                button {
+                                                    key: "settings-tab-{tab_id}",
+                                                    r#type: "button",
+                                                    class: "{class}",
+                                                    aria_current: if active { "page" } else { "false" },
+                                                    onclick: move |_| settings_tab.set(tab_id),
+                                                    Icon { name: icon_name, size: 15 }
+                                                    span { "{label}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                div { class: "settings-panel",
+                                    {match settings_tab_value {
+                                        0 => rsx! {
+                                            ThemeModal {
+                                                theme: settings_drafts().theme,
+                                                on_select: move |next_theme| {
+                                                    let mut next = settings_drafts();
+                                                    next.theme = next_theme;
+                                                    settings_drafts.set(next);
+                                                    mark_settings_edited.call(());
+                                                },
+                                            }
+                                        },
+                                        1 => rsx! {
+                                            LanguageModal {
+                                                lang: settings_drafts().lang,
+                                                on_select: move |next_lang| {
+                                                    let mut next = settings_drafts();
+                                                    next.lang = next_lang;
+                                                    settings_drafts.set(next);
+                                                    mark_settings_edited.call(());
+                                                },
+                                            }
+                                        },
+                                        2 => rsx! {
+                                            TaskDisplayModal {
+                                                task_page_size: settings_drafts().task_page_size,
+                                                result_page_size: settings_drafts().result_page_size,
+                                                task_error: task_page_size_error(),
+                                                result_error: result_page_size_error(),
+                                                on_task_change: move |value| {
+                                                    let mut next = settings_drafts();
+                                                    next.task_page_size = value;
+                                                    settings_drafts.set(next);
+                                                    task_page_size_error.set(None);
+                                                    mark_settings_edited.call(());
+                                                },
+                                                on_result_change: move |value| {
+                                                    let mut next = settings_drafts();
+                                                    next.result_page_size = value;
+                                                    settings_drafts.set(next);
+                                                    result_page_size_error.set(None);
+                                                    mark_settings_edited.call(());
+                                                },
+                                            }
+                                        },
+                                        3 => rsx! {
+                                            SyncSettingsModal {
+                                                config: sync_config(),
+                                                busy: sync_saving(),
+                                                running: sync_running(),
+                                                error: sync_modal_error(),
+                                                drafts: settings_drafts,
+                                                on_edit: mark_settings_edited,
+                                            }
+                                        },
+                                        4 => rsx! {
+                                            ProxyModal {
+                                                settings: proxy_settings(),
+                                                busy: proxy_busy(),
+                                                testing: proxy_testing(),
+                                                error: proxy_error(),
+                                                test_ok: proxy_test_ok(),
+                                                drafts: settings_drafts,
+                                                on_test: test_proxy_settings,
+                                                on_edit: mark_settings_edited,
+                                            }
+                                        },
+                                        5 => rsx! {
+                                            McpModal {
+                                                status: mcp_status(),
+                                                results: mcp_results(),
+                                                busy: mcp_busy(),
+                                                agents: ai_agents(),
+                                                agent_detecting: ai_agents_detecting(),
+                                                agent_saving: ai_agent_saving(),
+                                                agent_error: ai_agent_error(),
+                                                models: agent_models(),
+                                                models_loading: agent_models_loading(),
+                                                drafts: settings_drafts,
+                                                on_start: move |_| start_mcp(()),
+                                                on_stop: move |_| stop_mcp(()),
+                                                on_detect_agents: move |_| refresh_ai_agents(ai_agents, ai_agents_detecting),
+                                                on_edit: mark_settings_edited,
+                                            }
+                                        },
+                                        6 => rsx! {
+                                            if let Some(location) = storage_location() {
+                                                StorageModal {
+                                                    location,
+                                                    busy: storage_busy(),
+                                                    error: storage_error(),
+                                                    drafts: settings_drafts,
+                                                    on_relaunch: relaunch_app,
+                                                    on_edit: mark_settings_edited,
+                                                }
+                                            }
+                                        },
+                                        8 => rsx! { AboutModal {} },
+                                        _ => rsx! {
+                                            UpdateModal {
+                                                current_version: app_version(),
+                                                info: update_info(),
+                                                busy: update_busy(),
+                                                installed: update_installed(),
+                                                checked: update_checked(),
+                                                progress: update_progress(),
+                                                error: update_error(),
+                                                download_location: update_download_location(),
+                                                location_busy: update_location_busy(),
+                                                location_error: update_location_error(),
+                                                saved_path: update_saved_path(),
+                                                drafts: settings_drafts,
+                                                on_check: run_update_check,
+                                                on_install: run_update_install,
+                                                on_relaunch: relaunch_app,
+                                                on_edit: mark_settings_edited,
+                                            }
+                                        },
+                                    }}
+                                }
+                            }
+                            div { class: "settings-foot",
+                                div { class: "settings-foot-status",
+                                    if settings_notice() {
+                                        span { class: "settings-applied", role: "status",
+                                            Icon { name: "check", size: 13 }
+                                            {t("settings.applied")}
+                                        }
+                                    }
+                                }
+                                div { class: "settings-foot-actions",
+                                    button {
+                                        r#type: "button",
+                                        class: "btn-secondary",
+                                        onclick: move |_| settings_open.set(false),
+                                        {t("settings.close_button")}
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "btn-primary",
+                                        onclick: move |_| apply_settings(()),
+                                        {t("settings.apply")}
+                                    }
+                                }
+                            }
                         }
-                    }
-                }
-
-                if proxy_modal_open_value {
-                    ProxyModal {
-                        settings: proxy_settings(),
-                        busy: proxy_busy(),
-                        testing: proxy_testing(),
-                        error: proxy_error(),
-                        test_ok: proxy_test_ok(),
-                        on_save: save_proxy_settings,
-                        on_test: test_proxy_settings,
-                        on_close: move |_| {
-                            proxy_modal_open.set(false);
-                            proxy_error.set(None);
-                            proxy_test_ok.set(false);
-                        },
                     }
                 }
 

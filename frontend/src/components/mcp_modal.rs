@@ -1,8 +1,9 @@
 use dioxus::prelude::*;
 use std::collections::HashMap;
 
-use crate::api::{AiAgentInfo, AiAgentSettings, AiModelOption, McpConfigResult, McpStatus};
+use crate::api::{AiAgentInfo, AiModelOption, McpConfigResult, McpStatus};
 use crate::components::icons::Icon;
+use crate::components::settings_draft::SettingsDrafts;
 use crate::i18n::{t, t_args, tr};
 
 /// Show a search box once the agent list grows past this many entries.
@@ -15,32 +16,29 @@ pub fn McpModal(
     busy: bool,
     agents: Vec<AiAgentInfo>,
     agent_detecting: bool,
-    agent_settings: AiAgentSettings,
     agent_saving: bool,
     agent_error: Option<String>,
     models: HashMap<String, Vec<AiModelOption>>,
     models_loading: bool,
+    mut drafts: Signal<SettingsDrafts>,
     on_start: EventHandler<()>,
     on_stop: EventHandler<()>,
     on_detect_agents: EventHandler<()>,
-    on_save_agent: EventHandler<AiAgentSettings>,
-    on_close: EventHandler<()>,
+    on_edit: EventHandler<()>,
 ) -> Element {
-    let mut agent_enabled = use_signal(|| agent_settings.enabled);
-    let mut selected_agent = use_signal(|| agent_settings.agent.clone());
-    let mut selected_model = use_signal(|| agent_settings.model.clone());
     let mut active_tab = use_signal(|| 0usize);
     let mut model_open = use_signal(|| false);
     let mut model_menu_style = use_signal(String::new);
     let mut agent_search = use_signal(String::new);
 
+    let agent_settings = drafts().agent;
     let available_count = agents.iter().filter(|agent| agent.available).count();
     let default_agent = agents
         .iter()
         .find(|agent| agent.available)
         .map(|agent| agent.id.clone())
         .unwrap_or_else(|| "codex".to_string());
-    let selected_value = selected_agent();
+    let selected_value = agent_settings.agent.clone();
     // A saved id may no longer exist (e.g. an agent removed in a later build),
     // which would leave no row selected. Fall back to the default in that case.
     let effective_selected = if selected_value.trim().is_empty()
@@ -50,7 +48,7 @@ pub fn McpModal(
     } else {
         selected_value
     };
-    let agent_checked = agent_enabled();
+    let agent_checked = agent_settings.enabled;
     let show_agent_search = agents.len() > AGENT_SEARCH_THRESHOLD;
     let search_query = agent_search();
     let search_needle = if show_agent_search {
@@ -83,10 +81,11 @@ pub fn McpModal(
         format!("{state} · {}", status.url)
     };
 
+    let selected_model = agent_settings.model.clone();
     let current_models = models.get(&effective_selected).cloned().unwrap_or_default();
     let current_models_for_menu = current_models.clone();
     let selected_model_label = {
-        let id = selected_model();
+        let id = selected_model.clone();
         if id.is_empty() {
             t("mcp.agent.model_default").to_string()
         } else {
@@ -97,9 +96,6 @@ pub fn McpModal(
                 .unwrap_or(id)
         }
     };
-    let agent_dirty = agent_checked != agent_settings.enabled
-        || selected_agent() != agent_settings.agent
-        || selected_model() != agent_settings.model;
 
     let toggle_model_menu = move |_| {
         if model_open() {
@@ -116,12 +112,14 @@ pub fn McpModal(
             const above = rect.top;
             const openUp = below < 280 && above > below;
             const room = openUp ? above : below;
-            const maxH = Math.max(120, Math.min(260, room - 12));
+            const maxH = Math.max(80, Math.min(260, room - 12));
+            const width = Math.min(rect.width, window.innerWidth - 16);
+            const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
             return {
                 top: openUp ? null : rect.bottom + 4,
                 bottom: openUp ? (window.innerHeight - rect.top + 4) : null,
-                left: rect.left,
-                width: rect.width,
+                left: left,
+                width: width,
                 maxH: maxH
             };
             "#,
@@ -134,9 +132,9 @@ pub fn McpModal(
                 let max_h = pos.get("maxH").and_then(|v| v.as_f64()).unwrap_or(260.0);
                 style = format!("left:{left:.0}px;width:{width:.0}px;max-height:{max_h:.0}px;");
                 if let Some(top) = pos.get("top").and_then(|v| v.as_f64()) {
-                    style.push_str(&format!("top:{top:.0}px;"));
+                    style.push_str(&format!("top:{top:.0}px;bottom:auto;"));
                 } else if let Some(bottom) = pos.get("bottom").and_then(|v| v.as_f64()) {
-                    style.push_str(&format!("bottom:{bottom:.0}px;"));
+                    style.push_str(&format!("bottom:{bottom:.0}px;top:auto;"));
                 }
             }
             model_menu_style.set(style);
@@ -144,24 +142,7 @@ pub fn McpModal(
     };
 
     rsx! {
-        div { class: "modal-overlay theme-modal-overlay", role: "presentation",
-            div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
-            div {
-                class: "modal-card theme-modal mcp-modal",
-                role: "dialog",
-                aria_modal: "true",
-                aria_label: tr("AI Agent 接入设置", "AI Agent integration"),
-                div { class: "modal-head",
-                    h2 { class: "modal-title", {tr("AI Agent 接入", "AI Agent integration")} }
-                    button {
-                        class: "icon-btn modal-close",
-                        title: tr("关闭", "Close"),
-                        aria_label: tr("关闭 AI Agent 接入设置", "Close AI Agent integration"),
-                        onclick: move |_| on_close.call(()),
-                        Icon { name: "close", size: 17 }
-                    }
-                }
-
+        div { class: "settings-tab-content mcp-modal",
                 div { class: "edit-tabs", role: "tablist", aria_label: t("mcp.tabs.aria"),
                     button {
                         r#type: "button",
@@ -285,7 +266,12 @@ pub fn McpModal(
                                 aria_checked: if agent_checked { "true" } else { "false" },
                                 aria_label: t("mcp.agent.enable"),
                                 disabled: agent_saving,
-                                onclick: move |_| agent_enabled.toggle(),
+                                onclick: move |_| {
+                                    let mut next = drafts();
+                                    next.agent.enabled = !next.agent.enabled;
+                                    drafts.set(next);
+                                    on_edit.call(());
+                                },
                             }
                         }
 
@@ -346,8 +332,11 @@ pub fn McpModal(
                                             disabled: !available || agent_saving,
                                             onclick: move |_| {
                                                 if available {
-                                                    selected_agent.set(select_id.clone());
-                                                    selected_model.set(String::new());
+                                                    let mut next = drafts();
+                                                    next.agent.agent = select_id.clone();
+                                                    next.agent.model = String::new();
+                                                    drafts.set(next);
+                                                    on_edit.call(());
                                                     model_open.set(false);
                                                     let _ = document::eval(&format!(
                                                         "document.querySelector('[data-agent-id=\"{scroll_id}\"]')?.scrollIntoView({{block:'nearest'}});"
@@ -431,49 +420,24 @@ pub fn McpModal(
                             p { class: "field-note", {t("mcp.agent.auth_hint")} }
                         }
 
-                        div { class: "mcp-agent-actions",
-                            {
-                                let save_agent = effective_selected.clone();
-                                rsx! {
-                            button {
-                                r#type: "button",
-                                class: if !agent_dirty && !agent_saving { "btn-primary mcp-agent-saved" } else { "btn-primary" },
-                                disabled: agent_saving || !agent_dirty,
-                                onclick: move |_| {
-                                    if agent_saving || !agent_dirty {
-                                        return;
-                                    }
-                                    selected_agent.set(save_agent.clone());
-                                    on_save_agent.call(AiAgentSettings {
-                                        enabled: agent_enabled(),
-                                        agent: save_agent.clone(),
-                                        model: selected_model(),
-                                    });
-                                },
-                                if agent_saving {
-                                    {t("mcp.agent.saving")}
-                                } else if !agent_dirty {
-                                    Icon { name: "check", size: 13 }
-                                    {t("mcp.agent.saved_button")}
-                                } else {
-                                    {t("mcp.agent.save")}
-                                }
-                            }
-                                }
-                            }
-                        }
                     }
                 }
-            }
             if model_open() {
                 div { class: "mcp-model-backdrop", onclick: move |_| model_open.set(false) }
                 div { class: "mcp-model-menu", style: model_menu_style(),
                     button {
                         r#type: "button",
-                        class: if selected_model().is_empty() { "mcp-model-option active" } else { "mcp-model-option" },
-                        onclick: move |_| {
-                            selected_model.set(String::new());
-                            model_open.set(false);
+                        class: if selected_model.is_empty() { "mcp-model-option active" } else { "mcp-model-option" },
+                        onclick: {
+                            let effective_selected = effective_selected.clone();
+                            move |_| {
+                                let mut next = drafts();
+                                next.agent.agent = effective_selected.clone();
+                                next.agent.model = String::new();
+                                drafts.set(next);
+                                on_edit.call(());
+                                model_open.set(false);
+                            }
                         },
                         span { class: "mcp-model-check-space" }
                         span { {t("mcp.agent.model_default")} }
@@ -481,16 +445,23 @@ pub fn McpModal(
                     for model in current_models_for_menu.iter() {
                         {
                             let model_id = model.id.clone();
-                            let active = selected_model() == model.id;
+                            let active = selected_model == model.id;
                             let credits = model.credits.clone();
                             rsx! {
                                 button {
                                     key: "{effective_selected}-{model_id}",
                                     r#type: "button",
                                     class: if active { "mcp-model-option active" } else { "mcp-model-option" },
-                                    onclick: move |_| {
-                                        selected_model.set(model_id.clone());
-                                        model_open.set(false);
+                                    onclick: {
+                                        let effective_selected = effective_selected.clone();
+                                        move |_| {
+                                            let mut next = drafts();
+                                            next.agent.agent = effective_selected.clone();
+                                            next.agent.model = model_id.clone();
+                                            drafts.set(next);
+                                            on_edit.call(());
+                                            model_open.set(false);
+                                        }
                                     },
                                     if active {
                                         Icon { name: "check", size: 12 }

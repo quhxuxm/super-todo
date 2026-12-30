@@ -102,6 +102,36 @@
     } catch (_) {}
   };
 
+  window.__superTodoTaskPageSize = function () {
+    try {
+      const size = Number(localStorage.getItem("__super_todo_task_page_size_v1"));
+      return Number.isInteger(size) && size > 0 && size <= 0x7fffffff ? size : 0;
+    } catch (_) {
+      return 0;
+    }
+  };
+
+  window.__superTodoSetTaskPageSize = function (size) {
+    try {
+      localStorage.setItem("__super_todo_task_page_size_v1", String(size));
+    } catch (_) {}
+  };
+
+  window.__superTodoResultPageSize = function () {
+    try {
+      const size = Number(localStorage.getItem("__super_todo_result_page_size_v1"));
+      return Number.isInteger(size) && size > 0 && size <= 0x7fffffff ? size : 0;
+    } catch (_) {
+      return 0;
+    }
+  };
+
+  window.__superTodoSetResultPageSize = function (size) {
+    try {
+      localStorage.setItem("__super_todo_result_page_size_v1", String(size));
+    } catch (_) {}
+  };
+
   // Project ids pinned to the sidebar project list. An empty string means the
   // user has never picked any, so the UI falls back to the default project.
   window.__superTodoPinnedProjects = function () {
@@ -1158,6 +1188,31 @@
           const direction = args.direction;
           if (direction !== "forward" && direction !== "reverse") throw "无效的箭头方向";
           db.arrowDirection = direction;
+          break;
+        }
+        case "ai_delete_run": {
+          const run = db.aiRuns.find((item) => item.id === args.runId);
+          if (!run) throw "智能流程请求不存在";
+          if (run.status === "pending" || run.status === "running") {
+            throw "正在执行的 AI 动作不能删除";
+          }
+          run.dismissed = true;
+          run.prompt = "";
+          run.result = "";
+          run.error = "";
+          if (!run.finishedAt) run.finishedAt = ts;
+          break;
+        }
+        case "ai_clear_finished_runs": {
+          db.aiRuns.forEach((run) => {
+            if (run.dismissed) return;
+            if (run.status === "pending" || run.status === "running") return;
+            run.dismissed = true;
+            run.prompt = "";
+            run.result = "";
+            run.error = "";
+            if (!run.finishedAt) run.finishedAt = ts;
+          });
           break;
         }
         default:

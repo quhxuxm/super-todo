@@ -2833,6 +2833,7 @@ mod tests {
             created_at: 100,
             started_at: Some(200),
             finished_at: None,
+            dismissed: false,
         };
         let snapshot = AppSnapshot {
             ai_runs: vec![run],

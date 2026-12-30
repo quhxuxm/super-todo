@@ -6,7 +6,7 @@ use crate::i18n::{t, t_args};
 /// Most recent run across all trigger moments and steps, for compact previews.
 pub fn latest_run_for_task<'a>(runs: &'a [TaskAiRun], todo_id: i64) -> Option<&'a TaskAiRun> {
     runs.iter()
-        .filter(|run| run.todo_id == todo_id)
+        .filter(|run| !run.dismissed && run.todo_id == todo_id)
         .max_by_key(|run| (run.created_at, run.id))
 }
 

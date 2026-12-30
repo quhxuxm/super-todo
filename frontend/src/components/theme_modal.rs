@@ -95,81 +95,51 @@ impl Theme {
 }
 
 #[component]
-pub fn ThemeModal(
-    theme: Theme,
-    on_select: EventHandler<Theme>,
-    on_close: EventHandler<()>,
-) -> Element {
+pub fn ThemeModal(theme: Theme, on_select: EventHandler<Theme>) -> Element {
     rsx! {
-        div { class: "modal-overlay theme-modal-overlay", role: "presentation",
-            div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
-            div {
-                class: "modal-card theme-modal",
-                role: "dialog",
-                aria_modal: "true",
-                aria_label: tr("界面风格设置", "Appearance settings"),
-                div { class: "modal-head",
-                    h2 { class: "modal-title", {tr("界面风格", "Appearance")} }
-                    button {
-                        class: "icon-btn modal-close",
-                        title: tr("关闭", "Close"),
-                        aria_label: tr("关闭界面风格设置", "Close appearance settings"),
-                        onclick: move |_| on_close.call(()),
-                        Icon { name: "close", size: 17 }
-                    }
-                }
+        div { class: "settings-tab-content",
+            p { class: "theme-intro",
+                {tr(
+                    "选择一套界面配色。点击「应用」后生效，并自动记住到下次打开。",
+                    "Pick a colour scheme. Click Apply to use it and remember it on this device."
+                )}
+            }
 
-                p { class: "theme-intro",
-                    {tr(
-                        "选择一套界面配色。切换会立即应用，并自动记住到下次打开。",
-                        "Pick a colour scheme. Changes apply immediately and are remembered on this device."
-                    )}
-                }
-
-                div { class: "theme-grid", role: "listbox", aria_label: tr("界面风格", "Appearance"),
-                    for option in Theme::ALL {
-                        {
-                            let selected = option == theme;
-                            let class = if selected { "theme-option active" } else { "theme-option" };
-                            let preview = format!("theme-preview preview-{}", option.id());
-                            rsx! {
-                                button {
-                                    key: "{option.id()}",
-                                    class: "{class}",
-                                    role: "option",
-                                    aria_selected: if selected { "true" } else { "false" },
-                                    onclick: move |_| on_select.call(option),
-                                    div { class: "{preview}", aria_hidden: "true",
-                                        span { class: "theme-preview-sidebar" }
-                                        span { class: "theme-preview-main",
-                                            span { class: "theme-preview-title" }
-                                            span { class: "theme-preview-card" }
-                                            span { class: "theme-preview-card short" }
-                                            span { class: "theme-preview-accent" }
-                                        }
+            div { class: "theme-grid", role: "listbox", aria_label: tr("界面风格", "Appearance"),
+                for option in Theme::ALL {
+                    {
+                        let selected = option == theme;
+                        let class = if selected { "theme-option active" } else { "theme-option" };
+                        let preview = format!("theme-preview preview-{}", option.id());
+                        rsx! {
+                            button {
+                                key: "{option.id()}",
+                                r#type: "button",
+                                class: "{class}",
+                                role: "option",
+                                aria_selected: if selected { "true" } else { "false" },
+                                onclick: move |_| on_select.call(option),
+                                div { class: "{preview}", aria_hidden: "true",
+                                    span { class: "theme-preview-sidebar" }
+                                    span { class: "theme-preview-main",
+                                        span { class: "theme-preview-title" }
+                                        span { class: "theme-preview-card" }
+                                        span { class: "theme-preview-card short" }
+                                        span { class: "theme-preview-accent" }
                                     }
-                                    div { class: "theme-option-copy",
-                                        div { class: "theme-option-name",
-                                            span { "{option.label()}" }
-                                            span { class: "theme-option-kind", "{option.kind()}" }
-                                        }
-                                        p { "{option.description()}" }
+                                }
+                                div { class: "theme-option-copy",
+                                    div { class: "theme-option-name",
+                                        span { "{option.label()}" }
+                                        span { class: "theme-option-kind", "{option.kind()}" }
                                     }
-                                    if selected {
-                                        span { class: "theme-option-check", Icon { name: "check", size: 13 } }
-                                    }
+                                    p { "{option.description()}" }
+                                }
+                                if selected {
+                                    span { class: "theme-option-check", Icon { name: "check", size: 13 } }
                                 }
                             }
                         }
-                    }
-                }
-
-                div { class: "theme-actions",
-                    button {
-                        r#type: "button",
-                        class: "btn-secondary",
-                        onclick: move |_| on_close.call(()),
-                        {tr("完成", "Done")}
                     }
                 }
             }

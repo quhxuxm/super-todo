@@ -138,6 +138,7 @@ pub fn AndroidShell(
     on_clear_completed: EventHandler<usize>,
     on_theme: EventHandler<Theme>,
     on_open_language: EventHandler<()>,
+    on_open_about: EventHandler<()>,
     on_open_sync: EventHandler<()>,
     on_sync_now: EventHandler<()>,
     on_manage_projects: EventHandler<()>,
@@ -822,6 +823,19 @@ pub fn AndroidShell(
                                     "{current_lang().label()}"
                                     Icon { name: "chevron-right", size: 15 }
                                 }
+                            }
+                            button {
+                                class: "a-row a-about-row",
+                                r#type: "button",
+                                onclick: move |_| on_open_about.call(()),
+                                span { class: "a-row-ic", Icon { name: "heart", size: 18 } }
+                                span { class: "a-row-body",
+                                    div { class: "a-row-title", {tr("关于", "About")} }
+                                    div { class: "a-row-sub",
+                                        {tr("感谢使用，欢迎支持开发者", "Thank you for using it; support is welcome")}
+                                    }
+                                }
+                                span { class: "a-row-end", Icon { name: "chevron-right", size: 15 } }
                             }
                             button {
                                 class: "a-row",

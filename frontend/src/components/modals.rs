@@ -790,7 +790,7 @@ fn TaskOverviewModal(
     let mut active_tab = use_signal(|| 0u8);
     let mut task_runs: Vec<TaskAiRun> = ai_runs
         .iter()
-        .filter(|run| run.todo_id == todo_id)
+        .filter(|run| !run.dismissed && run.todo_id == todo_id)
         .cloned()
         .collect();
     task_runs.sort_by_key(|run| std::cmp::Reverse((run.created_at, run.id)));
@@ -1189,7 +1189,8 @@ fn EditTodoModal(
     let mut creating_task = use_signal(|| false);
     let mut form_error = use_signal(|| None::<String>);
     let mut confirming_delete = use_signal(|| false);
-    let mut edit_tab = use_signal(|| if initial_ai_tab { 2u8 } else { 0u8 });
+    let ai_enabled = !crate::api::is_mobile();
+    let mut edit_tab = use_signal(|| if initial_ai_tab && ai_enabled { 2u8 } else { 0u8 });
     let mut deps_expanded = use_signal(|| false);
     let mut flow_records = use_signal(|| records_for(&flows, todo_id));
     let mut flow_editor_record = use_signal(|| TaskFlowRecord::new(todo_id, 0));
@@ -1213,6 +1214,7 @@ fn EditTodoModal(
     let today_chip = date::day_with_default_time(&today);
     let tomorrow_chip = date::day_with_default_time(&date::add_days(&today, 1));
 
+    let visible_edit_tab = if ai_enabled { edit_tab() } else { edit_tab().min(1) };
     let current_title = title();
     let current_notes = notes();
     let current_priority = priority();
@@ -1325,7 +1327,7 @@ fn EditTodoModal(
             div { class: "modal-backdrop", onclick: move |_| { if !busy { on_close.call(()); } } }
 
             div {
-                class: if edit_tab() == 2 {
+                class: if visible_edit_tab == 2 {
                     "modal-card edit-modal ai-tab-active"
                 } else {
                     "modal-card edit-modal"
@@ -1350,8 +1352,8 @@ fn EditTodoModal(
                     button {
                         r#type: "button",
                         role: "tab",
-                        class: if edit_tab() == 0 { "edit-tab active" } else { "edit-tab" },
-                        aria_selected: if edit_tab() == 0 { "true" } else { "false" },
+                        class: if visible_edit_tab == 0 { "edit-tab active" } else { "edit-tab" },
+                        aria_selected: if visible_edit_tab == 0 { "true" } else { "false" },
                         onclick: move |_| edit_tab.set(0),
                         Icon { name: "edit", size: 14 }
                         span { {t("edit.tab.details")} }
@@ -1359,8 +1361,8 @@ fn EditTodoModal(
                     button {
                         r#type: "button",
                         role: "tab",
-                        class: if edit_tab() == 1 { "edit-tab active" } else { "edit-tab" },
-                        aria_selected: if edit_tab() == 1 { "true" } else { "false" },
+                        class: if visible_edit_tab == 1 { "edit-tab active" } else { "edit-tab" },
+                        aria_selected: if visible_edit_tab == 1 { "true" } else { "false" },
                         onclick: move |_| edit_tab.set(1),
                         Icon { name: "graph", size: 14 }
                         span { {t("edit.tab.dependencies")} }
@@ -1368,14 +1370,16 @@ fn EditTodoModal(
                             span { class: "edit-tab-count", "{selected_count}" }
                         }
                     }
-                    button {
-                        r#type: "button",
-                        role: "tab",
-                        class: if edit_tab() == 2 { "edit-tab active" } else { "edit-tab" },
-                        aria_selected: if edit_tab() == 2 { "true" } else { "false" },
-                        onclick: move |_| edit_tab.set(2),
-                        Icon { name: "sparkle", size: 14 }
-                        span { {t("ai.title")} }
+                    if ai_enabled {
+                        button {
+                            r#type: "button",
+                            role: "tab",
+                            class: if visible_edit_tab == 2 { "edit-tab active" } else { "edit-tab" },
+                            aria_selected: if visible_edit_tab == 2 { "true" } else { "false" },
+                            onclick: move |_| edit_tab.set(2),
+                            Icon { name: "sparkle", size: 14 }
+                            span { {t("ai.title")} }
+                        }
                     }
                 }
 
@@ -1406,7 +1410,7 @@ fn EditTodoModal(
                         }
                     },
 
-                    if edit_tab() == 0 {
+                    if visible_edit_tab == 0 {
                     FlowProgressCard {
                         todo_id,
                         progress: todos
@@ -1575,7 +1579,7 @@ fn EditTodoModal(
                     }
                     }
 
-                    if edit_tab() == 1 {
+                    if visible_edit_tab == 1 {
                     div { class: "field deps-field",
                         div { class: "field-label-row",
                             span { class: "field-label",
@@ -1753,31 +1757,31 @@ fn EditTodoModal(
                         }
                     }
                     }
-                    div {
-                        class: if edit_tab() == 2 {
-                            "ai-tab-panel ai-tab-groups"
-                        } else {
-                            "ai-tab-panel hidden-panel"
-                        },
-                        FlowGroup {
-                            todo_id,
-                            records: flow_records,
-                            on_save: save_flow_local,
-                            on_delete: on_delete_flow,
-                            on_open_editor: move |(flow_id, node)| {
-                                if let Some(record) = flow_records()
-                                    .into_iter()
-                                    .find(|record| record.id == flow_id)
-                                {
-                                    flow_editor_record.set(record);
-                                }
-                                flow_editor_node.set(node);
-                                flow_editor_open.set(true);
+                    if ai_enabled {
+                        div {
+                            class: if visible_edit_tab == 2 {
+                                "ai-tab-panel ai-tab-groups"
+                            } else {
+                                "ai-tab-panel hidden-panel"
                             },
-                            on_run_flow: move |flow_id| on_run_flow.call((todo_id, Some(flow_id))),
+                            FlowGroup {
+                                todo_id,
+                                records: flow_records,
+                                on_save: save_flow_local,
+                                on_delete: on_delete_flow,
+                                on_open_editor: move |(flow_id, node)| {
+                                    if let Some(record) = flow_records()
+                                        .into_iter()
+                                        .find(|record| record.id == flow_id)
+                                    {
+                                        flow_editor_record.set(record);
+                                    }
+                                    flow_editor_node.set(node);
+                                    flow_editor_open.set(true);
+                                },
+                                on_run_flow: move |flow_id| on_run_flow.call((todo_id, Some(flow_id))),
+                            }
                         }
-
-
                     }
 
                     if let Some(message) = current_error {
@@ -2390,6 +2394,12 @@ fn ListFormModal(
                                 name.set(event.value());
                                 form_error.set(None);
                             },
+                        }
+                        div { class: "field-note list-name-note",
+                            Icon { name: "folder", size: 13 }
+                            span {
+                                {tr("提示：名称中第一个「/」会在左侧面板折叠分组显示，例如「工作/官网」显示为「工作」下的「官网」。", "Tip: the first \"/\" makes the project appear under a collapsible group in the sidebar, e.g. \"Work/Website\" appears under \"Work\".")}
+                            }
                         }
                     }
 

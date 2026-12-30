@@ -7,11 +7,9 @@ use super_todo_core::{
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::JsCast;
 
-use crate::api::McpStatus;
 use crate::components::icons::Icon;
 use crate::components::project_tree::ProjectList;
-use crate::components::theme_modal::Theme;
-use crate::i18n::{current_lang, t, tf, tr};
+use crate::i18n::{t, tf, tr};
 
 #[wasm_bindgen]
 extern "C" {
@@ -150,9 +148,6 @@ pub fn Sidebar(
     today_label: String,
     sync_config: GithubSyncConfigView,
     sync_running: bool,
-    proxy_enabled: bool,
-    mcp_status: McpStatus,
-    theme: Theme,
     is_collapsed: bool,
     pinned_ids: Vec<i64>,
     running_ai_open: bool,
@@ -167,18 +162,12 @@ pub fn Sidebar(
     on_reorder_lists: EventHandler<Vec<i64>>,
     on_open_sync: EventHandler<()>,
     on_sync_now: EventHandler<()>,
-    on_open_proxy: EventHandler<()>,
-    on_open_theme: EventHandler<()>,
-    on_open_language: EventHandler<()>,
-    on_open_mcp: EventHandler<()>,
-    on_open_storage: EventHandler<()>,
-    on_open_update: EventHandler<()>,
+    on_open_settings: EventHandler<()>,
 ) -> Element {
     let width = use_signal(|| match sidebar_width() {
         0 => DEFAULT_WIDTH,
         saved => saved.clamp(MIN_WIDTH, MAX_WIDTH),
     });
-    let mut config_menu = use_signal(|| false);
     let toggle_label = if is_collapsed {
         tr("展开侧栏", "Expand sidebar")
     } else {
@@ -294,22 +283,6 @@ pub fn Sidebar(
             tr("已启用，点击立即同步", "Enabled · click to sync now").to_string(),
         )
     };
-    let sync_config_value = if !sync_config.enabled {
-        tr("未启用", "Not enabled").to_string()
-    } else if let Some(repository) = sync_config
-        .repository
-        .as_deref()
-        .filter(|repository| !repository.is_empty())
-    {
-        repository.to_string()
-    } else {
-        tr("已启用", "Enabled").to_string()
-    };
-    let mcp_value = if mcp_status.enabled {
-        tr("运行中", "Running")
-    } else {
-        tr("未启动", "Not running")
-    };
     let nav = [
         (View::All, "all", tr("全部任务", "All tasks"), counts.all),
         (View::Today, "today", tr("今天", "Today"), counts.today),
@@ -334,13 +307,7 @@ pub fn Sidebar(
     ];
     let running_label = t("ai.running.title");
 
-    let menu_open = config_menu();
-    let sidebar_class = match (is_collapsed, menu_open) {
-        (true, true) => "sidebar is-collapsed menu-open",
-        (true, false) => "sidebar is-collapsed",
-        (false, true) => "sidebar menu-open",
-        (false, false) => "sidebar",
-    };
+    let sidebar_class = if is_collapsed { "sidebar is-collapsed" } else { "sidebar" };
     let scroll_class = if projects_menu_open() && projects_overflow() {
         "sidebar-scroll projects-menu-open"
     } else {
@@ -380,7 +347,6 @@ pub fn Sidebar(
                     aria_label: "{toggle_label}",
                     aria_expanded: !is_collapsed,
                     onclick: move |_| {
-                        config_menu.set(false);
                         on_toggle.call(());
                     },
                     Icon { name: toggle_icon, size: 18 }
@@ -566,7 +532,6 @@ pub fn Sidebar(
                     aria_label: "{sync_button_label}",
                     disabled: sync_config.enabled && sync_running,
                     onclick: move |_| {
-                        config_menu.set(false);
                         on_sync_now.call(());
                     },
                     span { class: "config-foot-icon", aria_hidden: "true", Icon { name: "cloud", size: 15 } }
@@ -576,163 +541,16 @@ pub fn Sidebar(
             }
 
             div { class: "config-foot-wrap",
-                    if menu_open {
-                        div { class: "config-backdrop", onclick: move |_| config_menu.set(false) }
-                    }
-                    button {
-                        class: if menu_open { "config-foot open" } else { "config-foot" },
-                        r#type: "button",
-                        title: tr("打开设置", "Open settings"),
-                        aria_label: tr("打开设置", "Open settings"),
-                        aria_haspopup: "menu",
-                        aria_expanded: if menu_open { "true" } else { "false" },
-                        aria_controls: "config-menu",
-                        onclick: move |_| config_menu.set(!menu_open),
-                        span { class: "config-foot-icon", aria_hidden: "true", Icon { name: "settings", size: 15 } }
-                        span { class: "config-foot-label", {tr("设置", "Settings")} }
-                        span { class: "config-foot-chevron", aria_hidden: "true",
-                            Icon { name: "chevron-up", size: 13 }
-                        }
-                    }
-                    if menu_open {
-                        div { class: "config-menu", id: "config-menu", role: "menu", aria_label: tr("设置", "Settings"),
-                            button {
-                                class: "config-item",
-                                r#type: "button",
-                                role: "menuitem",
-                                title: tr("选择 GitHub 或 VS Code 风格", "Choose a GitHub or VS Code theme"),
-                                onclick: move |_| {
-                                    config_menu.set(false);
-                                    on_open_theme.call(());
-                                },
-                                span { class: "status-dot theme-dot" }
-                                span { class: "config-item-copy",
-                                    span { class: "config-item-title", {tr("界面风格", "Appearance")} }
-                                    span { class: "config-item-value", "{theme.label()}" }
-                                }
-                                span { class: "config-item-icon", aria_hidden: "true",
-                                    Icon { name: "palette", size: 15 }
-                                }
-                            }
-                            button {
-                                class: "config-item",
-                                r#type: "button",
-                                role: "menuitem",
-                                title: tr("选择界面语言", "Choose interface language"),
-                                onclick: move |_| {
-                                    config_menu.set(false);
-                                    on_open_language.call(());
-                                },
-                                span { class: "status-dot lang-dot" }
-                                span { class: "config-item-copy",
-                                    span { class: "config-item-title", {tr("界面语言", "Language")} }
-                                    span { class: "config-item-value", "{current_lang().label()}" }
-                                }
-                                span { class: "config-item-icon", aria_hidden: "true",
-                                    Icon { name: "language", size: 15 }
-                                }
-                            }
-                            button {
-                                class: "config-item sync-item {sync_class}",
-                                r#type: "button",
-                                role: "menuitem",
-                                title: tr("打开 GitHub 同步配置", "Open GitHub sync settings"),
-                                onclick: move |_| {
-                                    config_menu.set(false);
-                                    on_open_sync.call(());
-                                },
-                                span { class: "status-dot" }
-                                span { class: "config-item-copy",
-                                    span { class: "config-item-title", {tr("GitHub 配置", "GitHub configuration")} }
-                                    span { class: "config-item-value", "{sync_config_value}" }
-                                }
-                                span { class: "config-item-icon", aria_hidden: "true",
-                                    Icon { name: "cloud", size: 15 }
-                                }
-                            }
-                            button {
-                                class: "config-item",
-                                r#type: "button",
-                                role: "menuitem",
-                                title: t("proxy.sidebar.tooltip"),
-                                onclick: move |_| {
-                                    config_menu.set(false);
-                                    on_open_proxy.call(());
-                                },
-                                span { class: "status-dot" }
-                                span { class: "config-item-copy",
-                                    span { class: "config-item-title", {t("proxy.sidebar.title")} }
-                                    span { class: "config-item-value",
-                                        if proxy_enabled {
-                                            {t("proxy.sidebar.on")}
-                                        } else {
-                                            {t("proxy.sidebar.off")}
-                                        }
-                                    }
-                                }
-                                span { class: "config-item-icon", aria_hidden: "true",
-                                    Icon { name: "globe", size: 15 }
-                                }
-                            }
-                            if !crate::api::is_mobile() {
-                                button {
-                                    class: "config-item",
-                                    r#type: "button",
-                                    role: "menuitem",
-                                    title: tr("配置 AI Agent 的 MCP 接入", "Configure MCP for AI agents"),
-                                    onclick: move |_| {
-                                        config_menu.set(false);
-                                        on_open_mcp.call(());
-                                    },
-                                    span { class: "status-dot" }
-                                    span { class: "config-item-copy",
-                                        span { class: "config-item-title", {tr("AI Agent 接入", "AI Agent integration")} }
-                                        span { class: "config-item-value", "{mcp_value}" }
-                                    }
-                                    span { class: "config-item-icon", aria_hidden: "true",
-                                        Icon { name: "settings", size: 15 }
-                                    }
-                                }
-                                button {
-                                    class: "config-item",
-                                    r#type: "button",
-                                    role: "menuitem",
-                                    title: t("storage.sidebar.tooltip"),
-                                    onclick: move |_| {
-                                        config_menu.set(false);
-                                        on_open_storage.call(());
-                                    },
-                                    span { class: "status-dot" }
-                                    span { class: "config-item-copy",
-                                        span { class: "config-item-title", {t("storage.sidebar.title")} }
-                                        span { class: "config-item-value", {t("storage.sidebar.value")} }
-                                    }
-                                    span { class: "config-item-icon", aria_hidden: "true",
-                                        Icon { name: "folder", size: 15 }
-                                    }
-                                }
-                                button {
-                                    class: "config-item",
-                                    r#type: "button",
-                                    role: "menuitem",
-                                    title: t("update.sidebar.tooltip"),
-                                    onclick: move |_| {
-                                        config_menu.set(false);
-                                        on_open_update.call(());
-                                    },
-                                    span { class: "status-dot" }
-                                    span { class: "config-item-copy",
-                                        span { class: "config-item-title", {t("update.sidebar.title")} }
-                                        span { class: "config-item-value", {t("update.sidebar.value")} }
-                                    }
-                                    span { class: "config-item-icon", aria_hidden: "true",
-                                        Icon { name: "download", size: 15 }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                button {
+                    class: "config-foot",
+                    r#type: "button",
+                    title: tr("打开设置", "Open settings"),
+                    aria_label: tr("打开设置", "Open settings"),
+                    onclick: move |_| on_open_settings.call(()),
+                    span { class: "config-foot-icon", aria_hidden: "true", Icon { name: "settings", size: 15 } }
+                    span { class: "config-foot-label", {tr("设置", "Settings")} }
                 }
+            }
         }
     }
 }

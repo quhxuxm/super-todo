@@ -230,6 +230,10 @@ pub struct TaskAiRun {
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+    /// True when the user cleared this finished result. The row stays as a
+    /// minimal tombstone so scheduled triggers are not re-run for the same slot.
+    #[serde(default)]
+    pub dismissed: bool,
 }
 
 fn parse_local_minute(value: &str) -> Option<i64> {

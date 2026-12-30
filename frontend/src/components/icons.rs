@@ -88,6 +88,9 @@ pub fn Icon(name: &'static str, size: u32) -> Element {
                     path { d: "M11 3l1.8 5.2L18 10l-5.2 1.8L11 17l-1.8-5.2L4 10l5.2-1.8L11 3z" }
                     path { d: "M18.5 15l.9 2.6 2.6.9-2.6.9-.9 2.6-.9-2.6-2.6-.9 2.6-.9.9-2.6z" }
                 },
+                "heart" => rsx! {
+                    path { d: "M12 20.4l-1.4-1.3C5.6 14.5 3 12.1 3 8.9A4.9 4.9 0 0 1 7.9 4c1.6 0 3.1.7 4.1 2 1-1.3 2.5-2 4.1-2A4.9 4.9 0 0 1 21 8.9c0 3.2-2.6 5.6-7.6 10.2L12 20.4z" }
+                },
                 "alert" => rsx! {
                     circle { cx: "12", cy: "12", r: "9" }
                     path { d: "M12 7.5v5.2" }
@@ -151,6 +154,8 @@ pub fn Icon(name: &'static str, size: u32) -> Element {
                 "chevron-down" => rsx! { path { d: "M6 9l6 6 6-6" } },
                 "chevron-left" => rsx! { path { d: "M15 6l-6 6 6 6" } },
                 "chevron-right" => rsx! { path { d: "M9 6l6 6-6 6" } },
+                "chevrons-left" => rsx! { path { d: "M11.5 6l-6 6 6 6M18.5 6l-6 6 6 6" } },
+                "chevrons-right" => rsx! { path { d: "M12.5 6l6 6-6 6M5.5 6l6 6 6 6" } },
                 "palette" => rsx! {
                     path { d: "M12 3.2a8.8 8.8 0 1 0 0 17.6c1.4 0 2.2-.9 2.2-2 0-.7-.4-1.2-.8-1.7-.3-.4-.6-.8-.6-1.3 0-.9.8-1.6 1.8-1.6h1.6a4.6 4.6 0 0 0 4.6-4.6c0-3.6-3.9-6.4-8.8-6.4z" }
                     circle { cx: "7.6", cy: "11", r: "1" }

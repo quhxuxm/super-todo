@@ -834,6 +834,16 @@ fn ai_stop_run(state: State<'_, AppState>, _run_id: i64) -> Result<AppSnapshot, 
     db.snapshot().map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+fn ai_delete_run(state: State<'_, AppState>, run_id: i64) -> Result<AppSnapshot, String> {
+    with_db(&state, |db| db.delete_ai_run(run_id))
+}
+
+#[tauri::command]
+fn ai_clear_finished_runs(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    with_db(&state, |db| db.clear_finished_ai_runs())
+}
+
 // ---------------------------------------------------------------- proxy
 
 #[tauri::command]
@@ -1122,6 +1132,8 @@ pub fn run() {
             ai_get_agent_settings,
             ai_save_agent_settings,
             ai_stop_run,
+            ai_delete_run,
+            ai_clear_finished_runs,
             proxy_get_settings,
             proxy_save_settings,
             proxy_test

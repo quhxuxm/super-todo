@@ -410,6 +410,16 @@ pub async fn ai_stop_run(run_id: i64) -> Result<AppSnapshot, String> {
     call("ai_stop_run", json!({ "runId": run_id })).await
 }
 
+/// Clears one finished AI action result from the visible history.
+pub async fn ai_delete_run(run_id: i64) -> Result<AppSnapshot, String> {
+    call("ai_delete_run", json!({ "runId": run_id })).await
+}
+
+/// Clears all finished AI action results from the visible history.
+pub async fn ai_clear_finished_runs() -> Result<AppSnapshot, String> {
+    call("ai_clear_finished_runs", json!({})).await
+}
+
 /// Application-level HTTP / SOCKS5 proxy settings.
 #[derive(serde::Deserialize, serde::Serialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]

@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 
 use crate::api::{self, DownloadProgress, UpdateDownloadLocation, UpdateInfo};
 use crate::components::icons::Icon;
+use crate::components::settings_draft::SettingsDrafts;
 use crate::i18n::{t, t_args};
 
 #[component]
@@ -17,31 +18,18 @@ pub fn UpdateModal(
     location_busy: bool,
     location_error: Option<String>,
     saved_path: Option<String>,
+    mut drafts: Signal<SettingsDrafts>,
     on_check: EventHandler<()>,
     on_install: EventHandler<Option<String>>,
-    on_save_location: EventHandler<Option<String>>,
     on_relaunch: EventHandler<()>,
-    on_close: EventHandler<()>,
+    on_edit: EventHandler<()>,
 ) -> Element {
-    let mut dir = use_signal(|| {
-        download_location
-            .as_ref()
-            .map(|location| location.dir.clone())
-            .unwrap_or_default()
-    });
     let mut picking = use_signal(|| false);
     let mut local_error = use_signal(|| None::<String>);
-    let location_dir = download_location
-        .as_ref()
-        .map(|location| location.dir.clone())
-        .unwrap_or_default();
     let default_dir = download_location
         .as_ref()
         .map(|location| location.default_dir.clone())
         .unwrap_or_default();
-    use_effect(use_reactive!(|location_dir| {
-        dir.set(location_dir);
-    }));
 
     let percent = match progress.total {
         Some(total) if total > 0 => {
@@ -58,29 +46,12 @@ pub fn UpdateModal(
     } else {
         human_bytes(progress.downloaded)
     };
-    let draft = dir();
+    let draft = drafts().update_dir;
     let controls_busy = busy || location_busy || picking();
     let location_message = local_error().or(location_error);
 
     rsx! {
-        div { class: "modal-overlay update-modal-overlay", role: "presentation",
-            div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
-            div {
-                class: "modal-card update-modal",
-                role: "dialog",
-                aria_modal: "true",
-                aria_label: t("update.title"),
-                div { class: "modal-head",
-                    h2 { class: "modal-title", {t("update.title")} }
-                    button {
-                        class: "icon-btn modal-close",
-                        title: t("update.close"),
-                        aria_label: t("update.close_aria"),
-                        onclick: move |_| on_close.call(()),
-                        Icon { name: "close", size: 17 }
-                    }
-                }
-
+        div { class: "settings-tab-content update-modal",
                 p { class: "update-intro",
                     {t("update.intro")}
                 }
@@ -89,16 +60,8 @@ pub fn UpdateModal(
                 }
 
                 if download_location.is_some() {
-                    form {
+                    div {
                         class: "update-location",
-                        onsubmit: move |event| {
-                            event.prevent_default();
-                            if controls_busy {
-                                return;
-                            }
-                            local_error.set(None);
-                            on_save_location.call(dir_choice(dir()));
-                        },
                         div { class: "update-location-head",
                             label { class: "field-label", r#for: "update-download-dir", {t("update.download_dir.label")} }
                             span { class: "update-location-hint",
@@ -116,8 +79,11 @@ pub fn UpdateModal(
                                 value: "{draft}",
                                 disabled: controls_busy,
                                 oninput: move |event| {
-                                    dir.set(event.value());
+                                    let mut next = drafts();
+                                    next.update_dir = event.value();
+                                    drafts.set(next);
                                     local_error.set(None);
+                                    on_edit.call(());
                                 },
                             }
                             button {
@@ -132,7 +98,12 @@ pub fn UpdateModal(
                                     local_error.set(None);
                                     spawn(async move {
                                         match api::update_choose_download_directory().await {
-                                            Ok(Some(selected)) => dir.set(selected),
+                                            Ok(Some(selected)) => {
+                                                let mut next = drafts();
+                                                next.update_dir = selected;
+                                                drafts.set(next);
+                                                on_edit.call(());
+                                            }
                                             Ok(None) => {}
                                             Err(message) => local_error.set(Some(message)),
                                         }
@@ -150,21 +121,14 @@ pub fn UpdateModal(
                                 onclick: {
                                     let default_dir = default_dir.clone();
                                     move |_| {
-                                        dir.set(default_dir.clone());
+                                        let mut next = drafts();
+                                        next.update_dir = default_dir.clone();
+                                        drafts.set(next);
                                         local_error.set(None);
+                                        on_edit.call(());
                                     }
                                 },
                                 {t("update.download_dir.use_default")}
-                            }
-                            button {
-                                r#type: "submit",
-                                class: "btn-primary btn-small",
-                                disabled: controls_busy,
-                                if location_busy {
-                                    {t("update.download_dir.saving")}
-                                } else {
-                                    {t("update.download_dir.save")}
-                                }
                             }
                         }
                     }
@@ -255,7 +219,7 @@ pub fn UpdateModal(
                             r#type: "button",
                             class: "btn-primary",
                             disabled: controls_busy,
-                            onclick: move |_| on_install.call(dir_choice(dir())),
+                            onclick: move |_| on_install.call(dir_choice(drafts().update_dir)),
                             if busy {
                                 {t("update.installing")}
                             } else {
@@ -275,15 +239,7 @@ pub fn UpdateModal(
                             }
                         }
                     }
-                    button {
-                        r#type: "button",
-                        class: "btn-secondary",
-                        disabled: busy,
-                        onclick: move |_| on_close.call(()),
-                        {t("update.close")}
-                    }
                 }
-            }
         }
     }
 }
