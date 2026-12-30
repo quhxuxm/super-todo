@@ -32,7 +32,7 @@ pub fn TaskRow(
 ) -> Element {
     let id = todo.id;
     let title = todo.title.clone();
-    let notes_html = crate::richtext::sanitize(&todo.notes);
+    let notes_html = crate::richtext::to_html(&todo.notes);
     let completed = todo.completed;
     let priority = todo.priority;
     let has_notes = !crate::richtext::plain_text(&todo.notes).trim().is_empty();

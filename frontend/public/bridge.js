@@ -2461,6 +2461,158 @@
       rememberRange(el);
     }
 
+    function mdEscapeText(text) {
+      return String(text || "").replace(/([\\`*_{}\[\]<>])/g, "\\$1");
+    }
+
+    function mdInline(node) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        return mdEscapeText((node.textContent || "").replace(/\s+/g, " "));
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return "";
+      const tag = node.tagName;
+      if (tag === "BR") return "  \n";
+      if (tag === "IMG") {
+        const alt = mdEscapeText(node.getAttribute("alt") || "");
+        return "![" + alt + "](" + (node.getAttribute("src") || "") + ")";
+      }
+      const inner = () =>
+        Array.from(node.childNodes)
+          .map(mdInline)
+          .join("");
+      if (tag === "STRONG" || tag === "B") return "**" + inner() + "**";
+      if (tag === "EM" || tag === "I") return "*" + inner() + "*";
+      if (tag === "S" || tag === "STRIKE" || tag === "DEL") return "~~" + inner() + "~~";
+      if (tag === "U") return "<u>" + inner() + "</u>";
+      if (tag === "CODE") {
+        const text = node.textContent || "";
+        if (text.indexOf("`") >= 0) return "`` " + text + " ``";
+        return "`" + text + "`";
+      }
+      if (tag === "A") {
+        const href = node.getAttribute("href") || "";
+        const label = inner().trim() || mdEscapeText(href);
+        return "[" + label + "](" + href + ")";
+      }
+      return inner();
+    }
+
+    function mdInlineChildren(node) {
+      return Array.from(node.childNodes)
+        .map(mdInline)
+        .join("");
+    }
+
+    function hasBlockChild(node) {
+      return Array.from(node.children || []).some((child) =>
+        /^(P|DIV|H[1-6]|UL|OL|BLOCKQUOTE|PRE|HR|TABLE)$/.test(child.tagName)
+      );
+    }
+
+    function mdList(node, ordered, depth) {
+      const lines = [];
+      let index = ordered ? parseInt(node.getAttribute("start") || "1", 10) || 1 : 1;
+      for (const child of Array.from(node.children || [])) {
+        if (child.tagName !== "LI") continue;
+        let inline = "";
+        const nested = [];
+        for (const part of Array.from(child.childNodes)) {
+          if (part.nodeType === 1 && (part.tagName === "UL" || part.tagName === "OL")) {
+            nested.push(part);
+          } else {
+            inline += mdInline(part);
+          }
+        }
+        inline = inline.trim().replace(/\n+/g, " ");
+        const indent = "  ".repeat(depth);
+        lines.push(indent + (ordered ? index + ". " : "- ") + inline);
+        for (const sub of nested) {
+          lines.push(...mdList(sub, sub.tagName === "OL", depth + 1).split("\n").filter(Boolean));
+        }
+        index += 1;
+      }
+      return lines.join("\n");
+    }
+
+    function mdTable(node) {
+      const rows = Array.from(node.querySelectorAll("tr"));
+      if (!rows.length) return "";
+      const cells = rows.map((row) =>
+        Array.from(row.cells).map((cell) =>
+          mdInlineChildren(cell)
+            .trim()
+            .replace(/\|/g, "\\|")
+            .replace(/\n+/g, " ")
+        )
+      );
+      const cols = Math.max(1, ...cells.map((row) => row.length));
+      const normalize = (row) => {
+        const next = row.slice(0, cols);
+        while (next.length < cols) next.push("");
+        return next;
+      };
+      const lines = [
+        "| " + normalize(cells[0]).join(" | ") + " |",
+        "| " + Array(cols).fill("---").join(" | ") + " |",
+      ];
+      for (let i = 1; i < cells.length; i += 1) {
+        lines.push("| " + normalize(cells[i]).join(" | ") + " |");
+      }
+      return lines.join("\n");
+    }
+
+    function mdBlock(node, depth) {
+      const tag = node.tagName;
+      if (/^H[1-6]$/.test(tag)) {
+        return "#".repeat(Number(tag[1])) + " " + mdInlineChildren(node).trim() + "\n\n";
+      }
+      if (tag === "UL" || tag === "OL") {
+        return mdList(node, tag === "OL", depth) + "\n\n";
+      }
+      if (tag === "BLOCKQUOTE") {
+        const inner = mdBlocks(node, depth).trim();
+        return inner
+          .split("\n")
+          .map((line) => (line ? "> " + line : ">"))
+          .join("\n") + "\n\n";
+      }
+      if (tag === "PRE") {
+        const text = (node.textContent || "").replace(/\n$/, "");
+        const fence = text.indexOf("```") >= 0 ? "~~~" : "```";
+        return fence + "\n" + text + "\n" + fence + "\n\n";
+      }
+      if (tag === "HR") return "---\n\n";
+      if (tag === "TABLE") return mdTable(node) + "\n\n";
+      if (tag === "P" || tag === "DIV") {
+        if (hasBlockChild(node)) return mdBlocks(node, depth);
+        const text = mdInlineChildren(node).trim();
+        return text ? text + "\n\n" : "";
+      }
+      return mdInline(node);
+    }
+
+    function mdBlocks(container, depth) {
+      let out = "";
+      for (const child of Array.from(container.childNodes)) {
+        if (child.nodeType === Node.TEXT_NODE) {
+          const text = mdEscapeText((child.textContent || "").replace(/\s+/g, " "));
+          out += text;
+        } else if (child.nodeType === Node.ELEMENT_NODE) {
+          if (/^(P|DIV|H[1-6]|UL|OL|BLOCKQUOTE|PRE|HR|TABLE)$/.test(child.tagName)) {
+            if (out && !out.endsWith("\n\n")) out += "\n";
+            out += mdBlock(child, depth);
+          } else {
+            out += mdInline(child);
+          }
+        }
+      }
+      return out;
+    }
+
+    function editorToMarkdown(el) {
+      return mdBlocks(el, 0).replace(/\n{3,}/g, "\n\n").trim();
+    }
+
     function handlePaste(event) {
       const items = event.clipboardData && event.clipboardData.items;
       if (!items) return;
@@ -2580,6 +2732,7 @@
       }
 
       if (action === "read") return el.innerHTML;
+      if (action === "to-markdown") return editorToMarkdown(el);
       if (action === "count") return String(richTextLength(el.innerHTML));
 
       if (action === "destroy") {

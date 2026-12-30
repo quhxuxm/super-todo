@@ -349,6 +349,9 @@ fn App() -> Element {
     let mut stopped_page_size = use_signal(load_stopped_page_size);
     let mut result_page_size = use_signal(load_result_page_size);
     let mut task_page = use_signal(|| 0usize);
+    let mut completed_task_page = use_signal(|| 0usize);
+    let mut overdue_task_page = use_signal(|| 0usize);
+    let mut task_list_tab = use_signal(|| TaskListTab::Open);
     let mut mcp_status = use_signal(|| api::McpStatus {
         enabled: false,
         port: 0,
@@ -894,6 +897,9 @@ fn App() -> Element {
         running_ai_open.set(false);
         graph_projects_open.set(false);
         task_page.set(0);
+        completed_task_page.set(0);
+        overdue_task_page.set(0);
+        task_list_tab.set(TaskListTab::Open);
         let today_now = date::today_iso();
         search.set(String::new());
         composer_error.set(None);
@@ -1504,6 +1510,8 @@ fn App() -> Element {
                 save_task_page_size(size);
                 task_page_size.set(size);
                 task_page.set(0);
+                completed_task_page.set(0);
+                overdue_task_page.set(0);
             }
         }
         if let Some(size) = running_size {
@@ -1947,8 +1955,81 @@ fn App() -> Element {
         &normalized_view
     };
     let counts = view_counts(&todos, &today);
-    let visible = filter_todos(&todos, task_view, &search_value, &today);
+    let all_visible = filter_todos(&todos, &View::Graph, &search_value, &today);
+    let visible: Vec<Todo> = match &normalized_view {
+        View::All => all_visible,
+        View::Today => all_visible
+            .into_iter()
+            .filter(|todo| {
+                view_anchor_date(todo)
+                    .is_some_and(|anchor| date_part(anchor) <= date_part(&today))
+            })
+            .collect(),
+        View::Upcoming => all_visible
+            .into_iter()
+            .filter(|todo| {
+                view_anchor_date(todo)
+                    .is_some_and(|anchor| date_part(anchor) > date_part(&today))
+            })
+            .collect(),
+        _ => filter_todos(&todos, task_view, &search_value, &today),
+    };
     let search_active = !search_value.trim().is_empty();
+    let use_task_tabs = !in_graph
+        && matches!(
+            normalized_view,
+            View::All | View::List(_) | View::Today | View::Upcoming
+        );
+    let use_overdue_tab = use_task_tabs && !matches!(normalized_view, View::Upcoming);
+    let active_task_tab = if use_task_tabs {
+        let tab = task_list_tab();
+        if tab == TaskListTab::Overdue && !use_overdue_tab {
+            TaskListTab::Open
+        } else {
+            tab
+        }
+    } else {
+        TaskListTab::Open
+    };
+    let tab_open_tasks: Vec<Todo> = if use_task_tabs {
+        visible
+            .iter()
+            .filter(|todo| !todo.completed)
+            .filter(|todo| {
+                !use_overdue_tab
+                    || !view_anchor_date(todo)
+                        .is_some_and(|anchor| date_part(anchor) < date_part(&today))
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let tab_overdue_tasks: Vec<Todo> = if use_overdue_tab {
+        visible
+            .iter()
+            .filter(|todo| {
+                !todo.completed
+                    && view_anchor_date(todo)
+                        .is_some_and(|anchor| date_part(anchor) < date_part(&today))
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let tab_done_tasks: Vec<Todo> = if use_task_tabs {
+        visible
+            .iter()
+            .filter(|todo| todo.completed)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let tab_open_total = tab_open_tasks.len();
+    let tab_overdue_total = tab_overdue_tasks.len();
+    let tab_done_total = tab_done_tasks.len();
     let group_scope = match &normalized_view {
         View::All => "all".to_string(),
         View::Today => "today".to_string(),
@@ -1962,24 +2043,85 @@ fn App() -> Element {
     } else {
         group_scope
     };
-    let all_groups = if in_graph {
+    let all_groups = if in_graph || use_task_tabs {
         Vec::new()
     } else {
         build_groups(&normalized_view, &visible, &today, search_active)
     };
-    let total_tasks: usize = all_groups.iter().map(|group| group.todos.len()).sum();
     let page_size_value = task_page_size();
-    let total_task_pages = if total_tasks == 0 {
-        1
-    } else {
-        total_tasks.div_ceil(page_size_value.max(1))
+    let tab_tasks_for = |tab: TaskListTab| match tab {
+        TaskListTab::Open => &tab_open_tasks,
+        TaskListTab::Overdue => &tab_overdue_tasks,
+        TaskListTab::Completed => &tab_done_tasks,
     };
-    let current_task_page = if search_active {
-        0
+    let (total_tasks, total_task_pages, current_task_page) = if use_task_tabs {
+        let active_tasks = tab_tasks_for(active_task_tab);
+        let total = active_tasks.len();
+        let pages = if total == 0 {
+            1
+        } else {
+            total.div_ceil(page_size_value.max(1))
+        };
+        let raw_page = match active_task_tab {
+            TaskListTab::Open => task_page(),
+            TaskListTab::Overdue => overdue_task_page(),
+            TaskListTab::Completed => completed_task_page(),
+        };
+        let current = if search_active {
+            0
+        } else {
+            raw_page.min(pages - 1)
+        };
+        (total, pages, current)
     } else {
-        task_page().min(total_task_pages - 1)
+        let total: usize = all_groups.iter().map(|group| group.todos.len()).sum();
+        let pages = if total == 0 {
+            1
+        } else {
+            total.div_ceil(page_size_value.max(1))
+        };
+        let current = if search_active {
+            0
+        } else {
+            task_page().min(pages - 1)
+        };
+        (total, pages, current)
     };
-    let groups: Vec<TaskGroup> = if search_active || total_task_pages <= 1 {
+    let groups: Vec<TaskGroup> = if use_task_tabs {
+        let active_tasks = tab_tasks_for(active_task_tab);
+        let paged_tasks: Vec<Todo> = if search_active || total_task_pages <= 1 {
+            active_tasks.clone()
+        } else {
+            let page_start = current_task_page * page_size_value;
+            let page_end = (page_start + page_size_value).min(active_tasks.len());
+            active_tasks[page_start..page_end].to_vec()
+        };
+        if paged_tasks.is_empty() {
+            Vec::new()
+        } else {
+            vec![TaskGroup {
+                key: match active_task_tab {
+                    TaskListTab::Open => "open",
+                    TaskListTab::Overdue => "overdue",
+                    TaskListTab::Completed => "done",
+                }
+                .to_string(),
+                label: match active_task_tab {
+                    TaskListTab::Open => tr("待完成", "Open"),
+                    TaskListTab::Overdue => tr("已逾期", "Overdue"),
+                    TaskListTab::Completed => tr("已完成", "Completed"),
+                }
+                .to_string(),
+                tone: match active_task_tab {
+                    TaskListTab::Open => "default",
+                    TaskListTab::Overdue => "overdue",
+                    TaskListTab::Completed => "done",
+                },
+                todos: paged_tasks,
+                show_clear: false,
+            }]
+        }
+    } else if search_active || total_task_pages <= 1 {
         all_groups
     } else {
         let page_start = current_task_page * page_size_value;
@@ -2008,6 +2150,34 @@ fn App() -> Element {
     };
     let task_page_info = t_args("task.page_info", &[total_tasks.to_string()]);
     let show_task_pagination = !in_graph && !search_active && total_task_pages > 1;
+    let show_clear_completed = use_task_tabs
+        && active_task_tab == TaskListTab::Completed
+        && matches!(normalized_view, View::All)
+        && !search_active
+        && counts.completed > 0;
+    let empty_tab_title = match active_task_tab {
+        TaskListTab::Completed => {
+            if search_active {
+                t("task.tab.empty.completed_search")
+            } else {
+                t("task.tab.empty.completed")
+            }
+        }
+        TaskListTab::Overdue => {
+            if search_active {
+                t("task.tab.empty.overdue_search")
+            } else {
+                t("task.tab.empty.overdue")
+            }
+        }
+        TaskListTab::Open => {
+            if search_active {
+                t("task.tab.empty.open_search")
+            } else {
+                t("task.tab.empty.open")
+            }
+        }
+    };
     let (eyebrow, page_title, page_subtitle) = view_header(
         &normalized_view,
         &lists,
@@ -2275,6 +2445,8 @@ fn App() -> Element {
                                             value: "{search_value}",
                                             oninput: move |event| {
                                                 task_page.set(0);
+                                                completed_task_page.set(0);
+                                                overdue_task_page.set(0);
                                                 search.set(event.value());
                                             },
                                         }
@@ -2433,7 +2605,7 @@ fn App() -> Element {
                                         },
                                     }
                                 }
-                            } else if groups.is_empty() {
+                            } else if groups.is_empty() && (!use_task_tabs || visible.is_empty()) {
                                 EmptyState {
                                     view: normalized_view.clone(),
                                     query: search_value.clone(),
@@ -2445,109 +2617,188 @@ fn App() -> Element {
                                     on_add: move |_| focus_id("quick-add-input"),
                                 }
                             } else {
-                                if show_task_pagination {
-                                    Pagination {
-                                        class_name: "task-pagination task-pagination-top".to_string(),
-                                        current_page: current_task_page,
-                                        total_pages: total_task_pages,
-                                        info: task_page_info.clone(),
-                                        on_change: move |next: usize| task_page.set(next),
+                                if use_task_tabs {
+                                    div { class: "ai-runs-toolbar task-runs-toolbar",
+                                        div {
+                                            class: "ai-runs-tabs",
+                                            role: "tablist",
+                                            aria_label: t("task.tab.aria"),
+                                            button {
+                                                id: "task-tab-open",
+                                                r#type: "button",
+                                                class: if active_task_tab == TaskListTab::Open { "ai-runs-tab active" } else { "ai-runs-tab" },
+                                                role: "tab",
+                                                aria_selected: if active_task_tab == TaskListTab::Open { "true" } else { "false" },
+                                                aria_controls: "task-list-panel",
+                                                onclick: move |_| task_list_tab.set(TaskListTab::Open),
+                                                span { {tr("待完成", "Open")} }
+                                                span { class: "ai-runs-tab-count", "{tab_open_total}" }
+                                            }
+                                            if use_overdue_tab {
+                                                button {
+                                                    id: "task-tab-overdue",
+                                                    r#type: "button",
+                                                    class: if active_task_tab == TaskListTab::Overdue { "ai-runs-tab active" } else { "ai-runs-tab" },
+                                                    role: "tab",
+                                                    aria_selected: if active_task_tab == TaskListTab::Overdue { "true" } else { "false" },
+                                                    aria_controls: "task-list-panel",
+                                                    onclick: move |_| task_list_tab.set(TaskListTab::Overdue),
+                                                    span { {tr("已逾期", "Overdue")} }
+                                                    span { class: "ai-runs-tab-count", "{tab_overdue_total}" }
+                                                }
+                                            }
+                                            button {
+                                                id: "task-tab-completed",
+                                                r#type: "button",
+                                                class: if active_task_tab == TaskListTab::Completed { "ai-runs-tab active" } else { "ai-runs-tab" },
+                                                role: "tab",
+                                                aria_selected: if active_task_tab == TaskListTab::Completed { "true" } else { "false" },
+                                                aria_controls: "task-list-panel",
+                                                onclick: move |_| task_list_tab.set(TaskListTab::Completed),
+                                                span { {tr("已完成", "Completed")} }
+                                                span { class: "ai-runs-tab-count", "{tab_done_total}" }
+                                            }
+                                        }
+                                        if show_clear_completed {
+                                            div { class: "ai-runs-toolbar-actions",
+                                                button {
+                                                    r#type: "button",
+                                                    class: "ai-run-clear-btn",
+                                                    title: tr("清除已完成", "Clear completed"),
+                                                    aria_label: tr("清除已完成", "Clear completed"),
+                                                    onclick: move |_| open_modal(ModalState::ClearCompleted(counts.completed)),
+                                                    Icon { name: "trash", size: 11 }
+                                                    {tr("清除已完成", "Clear completed")}
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                                for group in groups {
-                                    {
-                                        let TaskGroup {
-                                            key: group_key,
-                                            label: group_label,
-                                            tone: group_tone,
-                                            todos: group_todos,
-                                            show_clear: group_show_clear,
-                                        } = group;
-                                        let collapse_key = format!("{collapse_scope}:{group_key}");
-                                        let is_collapsed = collapsed_groups.read().contains(&collapse_key);
-                                        let toggle_key = collapse_key.clone();
-                                        let toggle_title = if is_collapsed {
-                                            tr("展开任务", "Expand tasks")
-                                        } else {
-                                            tr("折叠任务", "Collapse tasks")
-                                        };
-                                        rsx! {
-                                            section {
-                                                key: "{group_key}",
-                                                id: "task-group-{group_key}",
-                                                class: if is_collapsed { "task-group is-collapsed" } else { "task-group" },
-                                                div { class: "group-header {group_tone}",
-                                                    button {
-                                                        class: "group-toggle",
-                                                        r#type: "button",
-                                                        title: "{toggle_title}",
-                                                        aria_expanded: if is_collapsed { "false" } else { "true" },
-                                                        aria_controls: "task-group-{group_key}",
-                                                        onclick: move |_| {
-                                                            let mut set = collapsed_groups.write();
-                                                            if !set.remove(&toggle_key) {
-                                                                set.insert(toggle_key.clone());
-                                                            }
-                                                        },
-                                                        span { class: "group-chevron", aria_hidden: "true", Icon { name: "chevron-down", size: 14 } }
-                                                        span { class: "group-label", "{group_label}" }
-                                                        span { class: "group-count", "{group_todos.len()}" }
-                                                        span { class: "group-rule", aria_hidden: "true" }
-                                                    }
-                                                    if group_show_clear {
-                                                        button {
-                                                            class: "group-action",
-                                                            onclick: move |_| open_modal(ModalState::ClearCompleted(counts.completed)),
-                                                            Icon { name: "trash", size: 13 }
-                                                            {tr("清除已完成", "Clear completed")}
-                                                        }
-                                                    }
-                                                }
-                                                if !is_collapsed {
-                                                    div { class: "task-list",
-                                                        for todo in group_todos {
-                                                            {
-                                                                let row_list = lists
-                                                                    .iter()
-                                                                    .find(|item| item.id == todo.list_id)
-                                                                    .cloned();
-                                                                let row_key = format!("task-{}", todo.id);
-                                                                let prerequisite_ids =
-                                                                    direct_dependencies(todo.id, &dependencies);
-                                                                let blocked_names: Vec<String> = prerequisite_ids
-                                                                    .iter()
-                                                                    .filter_map(|dep_id| {
-                                                                        let dep = todos.iter().find(|item| item.id == *dep_id)?;
-                                                                        if dep.completed {
-                                                                            None
-                                                                        } else {
-                                                                            Some(dep.title.clone())
+                                section {
+                                    id: "task-list-panel",
+                                    class: "ai-runs-panel task-runs-panel",
+                                    role: if use_task_tabs { "tabpanel" } else { "region" },
+                                    aria_labelledby: "task-list-panel",
+                                    if show_task_pagination {
+                                        Pagination {
+                                            class_name: "ai-run-pagination ai-run-pagination-top".to_string(),
+                                            current_page: current_task_page,
+                                            total_pages: total_task_pages,
+                                            info: task_page_info.clone(),
+                                            on_change: move |next: usize| match active_task_tab {
+                                                TaskListTab::Open => task_page.set(next),
+                                                TaskListTab::Overdue => overdue_task_page.set(next),
+                                                TaskListTab::Completed => completed_task_page.set(next),
+                                            },
+                                        }
+                                    }
+                                    if groups.is_empty() {
+                                        div { class: "ai-run-empty",
+                                            Icon { name: "check", size: 26 }
+                                            span { class: "ai-run-empty-title", {empty_tab_title} }
+                                        }
+                                    } else {
+                                        for group in groups {
+                                            {
+                                                let TaskGroup {
+                                                    key: group_key,
+                                                    label: group_label,
+                                                    tone: group_tone,
+                                                    todos: group_todos,
+                                                    show_clear: group_show_clear,
+                                                } = group;
+                                                let collapse_key = format!("{collapse_scope}:{group_key}");
+                                                let is_collapsed = if use_task_tabs {
+                                                    false
+                                                } else {
+                                                    collapsed_groups.read().contains(&collapse_key)
+                                                };
+                                                let toggle_key = collapse_key.clone();
+                                                let toggle_title = if is_collapsed {
+                                                    tr("展开任务", "Expand tasks")
+                                                } else {
+                                                    tr("折叠任务", "Collapse tasks")
+                                                };
+                                                rsx! {
+                                                    section {
+                                                        key: "{group_key}",
+                                                        id: "task-group-{group_key}",
+                                                        class: if is_collapsed { "task-group is-collapsed" } else { "task-group" },
+                                                        if !use_task_tabs {
+                                                            div { class: "group-header {group_tone}",
+                                                                button {
+                                                                    class: "group-toggle",
+                                                                    r#type: "button",
+                                                                    title: "{toggle_title}",
+                                                                    aria_expanded: if is_collapsed { "false" } else { "true" },
+                                                                    aria_controls: "task-group-{group_key}",
+                                                                    onclick: move |_| {
+                                                                        let mut set = collapsed_groups.write();
+                                                                        if !set.remove(&toggle_key) {
+                                                                            set.insert(toggle_key.clone());
                                                                         }
-                                                                    })
-                                                                    .collect();
-                                                                let prerequisite_count = prerequisite_ids.len();
-                                                                let dependent_count =
-                                                                    direct_dependents(todo.id, &dependencies).len();
-                                                                rsx! {
-                                                                    TaskRow {
-                                                                        key: "{row_key}",
-                                                                        todo: todo.clone(),
-                                                                        list: row_list,
-                                                                        today: today.clone(),
-                                                                        show_list: show_list_in_rows,
-                                                                        blocked_names: blocked_names,
-                                                                        prerequisite_count: prerequisite_count,
-                                                                        dependent_count: dependent_count,
-                                                                        ai_latest: latest_run_for_task(&ai_runs, todo.id).cloned(),
-                                                                        ai_configured: flows.iter().any(|record| {
-                                                                            record.todo_id == todo.id
-                                                                                && !record.ai_prompt().trim().is_empty()
-                                                                        }),
-                                                                        on_toggle: move |id| toggle_todo(id),
-                                                                        on_edit: move |todo| open_modal(ModalState::EditTodo { todo, ai_tab: false }),
-                                                                        on_view_notes: move |todo| open_modal(ModalState::ViewNotes(todo)),
-                                                                        on_view_ai_result: move |detail| open_modal(ModalState::ViewAiResult(detail)),
-                                                                        on_delete: move |id| delete_todo(id),
+                                                                    },
+                                                                    span { class: "group-chevron", aria_hidden: "true", Icon { name: "chevron-down", size: 14 } }
+                                                                    span { class: "group-label", "{group_label}" }
+                                                                    span { class: "group-count", "{group_todos.len()}" }
+                                                                }
+                                                                if group_show_clear {
+                                                                    button {
+                                                                        class: "group-action",
+                                                                        onclick: move |_| open_modal(ModalState::ClearCompleted(counts.completed)),
+                                                                        Icon { name: "trash", size: 13 }
+                                                                        {tr("清除已完成", "Clear completed")}
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        if !is_collapsed {
+                                                            div { class: "task-list",
+                                                                for todo in group_todos {
+                                                                    {
+                                                                        let row_list = lists
+                                                                            .iter()
+                                                                            .find(|item| item.id == todo.list_id)
+                                                                            .cloned();
+                                                                        let row_key = format!("task-{}", todo.id);
+                                                                        let prerequisite_ids =
+                                                                            direct_dependencies(todo.id, &dependencies);
+                                                                        let blocked_names: Vec<String> = prerequisite_ids
+                                                                            .iter()
+                                                                            .filter_map(|dep_id| {
+                                                                                let dep = todos.iter().find(|item| item.id == *dep_id)?;
+                                                                                if dep.completed {
+                                                                                    None
+                                                                                } else {
+                                                                                    Some(dep.title.clone())
+                                                                                }
+                                                                            })
+                                                                            .collect();
+                                                                        let prerequisite_count = prerequisite_ids.len();
+                                                                        let dependent_count =
+                                                                            direct_dependents(todo.id, &dependencies).len();
+                                                                        rsx! {
+                                                                            TaskRow {
+                                                                                key: "{row_key}",
+                                                                                todo: todo.clone(),
+                                                                                list: row_list,
+                                                                                today: today.clone(),
+                                                                                show_list: show_list_in_rows,
+                                                                                blocked_names: blocked_names,
+                                                                                prerequisite_count: prerequisite_count,
+                                                                                dependent_count: dependent_count,
+                                                                                ai_latest: latest_run_for_task(&ai_runs, todo.id).cloned(),
+                                                                                ai_configured: flows.iter().any(|record| {
+                                                                                    record.todo_id == todo.id
+                                                                                        && !record.ai_prompt().trim().is_empty()
+                                                                                }),
+                                                                                on_toggle: move |id| toggle_todo(id),
+                                                                                on_edit: move |todo| open_modal(ModalState::EditTodo { todo, ai_tab: false }),
+                                                                                on_view_notes: move |todo| open_modal(ModalState::ViewNotes(todo)),
+                                                                                on_view_ai_result: move |detail| open_modal(ModalState::ViewAiResult(detail)),
+                                                                                on_delete: move |id| delete_todo(id),
+                                                                            }
+                                                                        }
                                                                     }
                                                                 }
                                                             }
@@ -2557,14 +2808,18 @@ fn App() -> Element {
                                             }
                                         }
                                     }
-                                }
-                                if show_task_pagination {
-                                    Pagination {
-                                        class_name: "task-pagination".to_string(),
-                                        current_page: current_task_page,
-                                        total_pages: total_task_pages,
-                                        info: task_page_info.clone(),
-                                        on_change: move |next: usize| task_page.set(next),
+                                    if show_task_pagination {
+                                        Pagination {
+                                            class_name: "ai-run-pagination".to_string(),
+                                            current_page: current_task_page,
+                                            total_pages: total_task_pages,
+                                            info: task_page_info.clone(),
+                                            on_change: move |next: usize| match active_task_tab {
+                                                TaskListTab::Open => task_page.set(next),
+                                                TaskListTab::Overdue => overdue_task_page.set(next),
+                                                TaskListTab::Completed => completed_task_page.set(next),
+                                            },
+                                        }
                                     }
                                 }
                             }
@@ -4187,6 +4442,13 @@ fn view_header(
             ("PROJECT", name, subtitle)
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskListTab {
+    Open,
+    Overdue,
+    Completed,
 }
 
 struct TaskGroup {

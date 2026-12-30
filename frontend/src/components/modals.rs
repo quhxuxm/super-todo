@@ -333,6 +333,7 @@ fn rich_call(action: &str, command: &str, extra: &str) {
 
 /// Full-screen notes editor. The task dialog keeps a short preview; writing
 /// rich notes happens here so headings, lists and links have room to breathe.
+/// Notes can be edited as rich text or as Markdown source.
 #[component]
 fn RichTextEditorModal(
     initial: String,
@@ -344,11 +345,14 @@ fn RichTextEditorModal(
     let mut image_open = use_signal(|| false);
     let mut image_url = use_signal(String::new);
     let mut table_open = use_signal(|| false);
+    let mut markdown_mode = use_signal(|| false);
+    let mut markdown_source = use_signal(String::new);
 
     let placeholder = tr(
         "在这里写备注，可加粗、列表、插入表格、链接和图片…",
         "Write notes here — bold, lists, tables, links and images…",
     );
+    let markdown_placeholder = t("notes.markdown.placeholder");
     use_effect(move || {
         let html = crate::richtext::to_html(&initial);
         let script = format!(
@@ -362,8 +366,48 @@ fn RichTextEditorModal(
         });
     });
 
+    let open_markdown = move |_| {
+        let eval = document::eval(&format!(
+            "const el = document.getElementById({id}); if (!el) return \"\"; const md = window.__superTodoRichText(\"to-markdown\", {id}); window.__superTodoRichText(\"destroy\", {id}); return md;",
+            id = js_string(RICH_EDITOR_ID)
+        ));
+        spawn(async move {
+            if let Ok(markdown) = eval.join::<String>().await {
+                table_open.set(false);
+                link_open.set(false);
+                image_open.set(false);
+                markdown_source.set(markdown);
+                markdown_mode.set(true);
+                let _ = document::eval(
+                    "setTimeout(() => { const field = document.getElementById('notes-rich-markdown'); if (field) field.focus(); }, 0);",
+                )
+                .await;
+            }
+        });
+    };
+
+    let close_markdown = move |_| {
+        let html = crate::markdown::to_html(&markdown_source());
+        markdown_mode.set(false);
+        spawn(async move {
+            let script = format!(
+                "setTimeout(() => {{ window.__superTodoRichText(\"mount\", {}, {}, {}); }}, 0);",
+                js_string(RICH_EDITOR_ID),
+                js_string(&html),
+                js_string(&placeholder)
+            );
+            let _ = document::eval(&script).await;
+        });
+    };
+
     let cancel = move |_| on_cancel.call(());
     let done = move |_| {
+        if markdown_mode() {
+            let clean = crate::markdown::to_html(&markdown_source());
+            rich_call("destroy", "", "");
+            on_done.call(clean);
+            return;
+        }
         let eval = document::eval(&format!(
             "return window.__superTodoRichText(\"read\", {});",
             js_string(RICH_EDITOR_ID)
@@ -396,195 +440,232 @@ fn RichTextEditorModal(
                     }
                 }
 
-                div { class: "rich-toolbar", onmousedown: move |event| event.prevent_default(),
-                    button { class: "rich-tool rich-bold", r#type: "button",
-                        title: tr("加粗", "Bold"), aria_label: tr("加粗", "Bold"),
-                        onclick: move |_| rich_call("exec", "bold", ""), "B" }
-                    button { class: "rich-tool rich-italic", r#type: "button",
-                        title: tr("斜体", "Italic"), aria_label: tr("斜体", "Italic"),
-                        onclick: move |_| rich_call("exec", "italic", ""), "I" }
-                    button { class: "rich-tool rich-underline", r#type: "button",
-                        title: tr("下划线", "Underline"), aria_label: tr("下划线", "Underline"),
-                        onclick: move |_| rich_call("exec", "underline", ""), "U" }
-                    button { class: "rich-tool rich-strike", r#type: "button",
-                        title: tr("删除线", "Strikethrough"), aria_label: tr("删除线", "Strikethrough"),
-                        onclick: move |_| rich_call("exec", "strikeThrough", ""), "S" }
-                    span { class: "rich-sep" }
-                    button { class: "rich-tool", r#type: "button",
-                        title: tr("二级标题", "Heading"), aria_label: tr("二级标题", "Heading"),
-                        onclick: move |_| rich_call("exec", "formatBlock", "h2"), "H2" }
-                    button { class: "rich-tool", r#type: "button",
-                        title: tr("正文", "Paragraph"), aria_label: tr("正文", "Paragraph"),
-                        onclick: move |_| rich_call("exec", "formatBlock", "p"), "¶" }
-                    span { class: "rich-sep" }
-                    button { class: "rich-tool", r#type: "button",
-                        title: tr("无序列表", "Bulleted list"), aria_label: tr("无序列表", "Bulleted list"),
-                        onclick: move |_| rich_call("exec", "insertUnorderedList", ""), "• —" }
-                    button { class: "rich-tool", r#type: "button",
-                        title: tr("有序列表", "Numbered list"), aria_label: tr("有序列表", "Numbered list"),
-                        onclick: move |_| rich_call("exec", "insertOrderedList", ""), "1." }
-                    button { class: "rich-tool", r#type: "button",
-                        title: tr("减少缩进", "Decrease indent"), aria_label: tr("减少缩进", "Decrease indent"),
-                        onclick: move |_| rich_call("exec", "outdent", ""),
-                        Icon { name: "indent-decrease", size: 16 } }
-                    button { class: "rich-tool", r#type: "button",
-                        title: tr("增加缩进", "Increase indent"), aria_label: tr("增加缩进", "Increase indent"),
-                        onclick: move |_| rich_call("exec", "indent", ""),
-                        Icon { name: "indent-increase", size: 16 } }
-                    button { class: "rich-tool", r#type: "button",
-                        title: tr("引用", "Quote"), aria_label: tr("引用", "Quote"),
-                        onclick: move |_| rich_call("exec", "formatBlock", "blockquote"), "❝" }
-                    button { class: "rich-tool", r#type: "button",
-                        title: tr("代码", "Code"), aria_label: tr("代码", "Code"),
-                        onclick: move |_| rich_call("exec", "formatBlock", "pre"), "</>" }
-                    button { class: "rich-tool", r#type: "button",
-                        title: tr("表格", "Table"), aria_label: tr("表格", "Table"),
-                        onclick: move |_| {
-                            rich_call("save-range", "", "");
-                            table_open.set(!table_open());
-                        },
-                        Icon { name: "grid", size: 15 } }
-                    span { class: "rich-sep" }
-                    button { class: "rich-tool", r#type: "button",
-                        title: tr("链接", "Link"), aria_label: tr("链接", "Link"),
-                        onclick: move |_| {
-                            rich_call("save-range", "", "");
-                            link_open.set(true);
-                        },
-                        Icon { name: "external", size: 14 } }
-                    button { class: "rich-tool", r#type: "button",
-                        title: tr("插入图片", "Insert image"), aria_label: tr("插入图片", "Insert image"),
-                        onclick: move |_| {
-                            rich_call("save-range", "", "");
-                            image_url.set(String::new());
-                            image_open.set(!image_open());
-                        },
-                        Icon { name: "image", size: 15 } }
-                    button { class: "rich-tool", r#type: "button",
-                        title: tr("移除链接", "Remove link"), aria_label: tr("移除链接", "Remove link"),
-                        onclick: move |_| rich_call("exec", "unlink", ""), "⤫" }
-                    button { class: "rich-tool", r#type: "button",
-                        title: tr("清除格式", "Clear formatting"), aria_label: tr("清除格式", "Clear formatting"),
-                        onclick: move |_| rich_call("exec", "removeFormat", ""), "⌫" }
-                    span { class: "rich-toolbar-spacer" }
-                    button { class: "rich-tool", r#type: "button",
-                        title: tr("撤销", "Undo"), aria_label: tr("撤销", "Undo"),
-                        onclick: move |_| rich_call("exec", "undo", ""), "↶" }
-                    button { class: "rich-tool", r#type: "button",
-                        title: tr("重做", "Redo"), aria_label: tr("重做", "Redo"),
-                        onclick: move |_| rich_call("exec", "redo", ""), "↷" }
-                }
-
-                if table_open() {
-                    div { class: "rich-table-panel", onmousedown: move |event| event.prevent_default(),
-                        div { class: "rich-table-row",
-                            span { class: "rich-table-label", {tr("插入表格", "Insert table")} }
-                            button { class: "rich-table-btn", r#type: "button",
-                                onclick: move |_| {
-                                    rich_call("table", "2x2", "");
-                                    table_open.set(false);
-                                }, "2 × 2" }
-                            button { class: "rich-table-btn", r#type: "button",
-                                onclick: move |_| {
-                                    rich_call("table", "3x3", "");
-                                    table_open.set(false);
-                                }, "3 × 3" }
-                            button { class: "rich-table-btn", r#type: "button",
-                                onclick: move |_| {
-                                    rich_call("table", "4x4", "");
-                                    table_open.set(false);
-                                }, "4 × 4" }
+                if markdown_mode() {
+                    div { class: "rich-toolbar",
+                        span { class: "rich-md-hint",
+                            {t("notes.markdown.hint")}
                         }
-                        div { class: "rich-table-row",
-                            span { class: "rich-table-label", {tr("编辑表格", "Edit table")} }
-                            button { class: "rich-table-btn", r#type: "button",
-                                onclick: move |_| rich_call("table-op", "row-below", ""),
-                                {tr("添加行", "Add row")} }
-                            button { class: "rich-table-btn", r#type: "button",
-                                onclick: move |_| rich_call("table-op", "col-right", ""),
-                                {tr("添加列", "Add column")} }
-                            button { class: "rich-table-btn", r#type: "button",
-                                onclick: move |_| rich_call("table-op", "row-delete", ""),
-                                {tr("删除行", "Delete row")} }
-                            button { class: "rich-table-btn", r#type: "button",
-                                onclick: move |_| rich_call("table-op", "col-delete", ""),
-                                {tr("删除列", "Delete column")} }
-                            button { class: "rich-table-btn danger", r#type: "button",
-                                onclick: move |_| rich_call("table-op", "table-delete", ""),
-                                {tr("删除表格", "Delete table")} }
-                        }
+                        span { class: "rich-toolbar-spacer" }
+                        button { class: "rich-tool rich-md-toggle active", r#type: "button",
+                            title: t("notes.markdown.back"),
+                            aria_label: t("notes.markdown.back"),
+                            aria_pressed: "true",
+                            onclick: close_markdown,
+                            "MD" }
                     }
-                }
 
-                if link_open() {
-                    form { class: "rich-link-form",
-                        onsubmit: move |event| {
-                            event.prevent_default();
-                            let url = link_url();
-                            if !url.trim().is_empty() {
-                                rich_call("link", "", &url);
+                    textarea {
+                        id: "notes-rich-markdown",
+                        class: "rich-surface rich-markdown-surface",
+                        spellcheck: "false",
+                        placeholder: "{markdown_placeholder}",
+                        aria_label: t("notes.markdown.aria"),
+                        value: "{markdown_source}",
+                        oninput: move |event| markdown_source.set(event.value()),
+                    }
+                } else {
+                    div { class: "rich-toolbar", onmousedown: move |event| event.prevent_default(),
+                        button { class: "rich-tool rich-bold", r#type: "button",
+                            title: tr("加粗", "Bold"), aria_label: tr("加粗", "Bold"),
+                            onclick: move |_| rich_call("exec", "bold", ""), "B" }
+                        button { class: "rich-tool rich-italic", r#type: "button",
+                            title: tr("斜体", "Italic"), aria_label: tr("斜体", "Italic"),
+                            onclick: move |_| rich_call("exec", "italic", ""), "I" }
+                        button { class: "rich-tool rich-underline", r#type: "button",
+                            title: tr("下划线", "Underline"), aria_label: tr("下划线", "Underline"),
+                            onclick: move |_| rich_call("exec", "underline", ""), "U" }
+                        button { class: "rich-tool rich-strike", r#type: "button",
+                            title: tr("删除线", "Strikethrough"), aria_label: tr("删除线", "Strikethrough"),
+                            onclick: move |_| rich_call("exec", "strikeThrough", ""), "S" }
+                        span { class: "rich-sep" }
+                        button { class: "rich-tool", r#type: "button",
+                            title: tr("二级标题", "Heading"), aria_label: tr("二级标题", "Heading"),
+                            onclick: move |_| rich_call("exec", "formatBlock", "h2"), "H2" }
+                        button { class: "rich-tool", r#type: "button",
+                            title: tr("正文", "Paragraph"), aria_label: tr("正文", "Paragraph"),
+                            onclick: move |_| rich_call("exec", "formatBlock", "p"), "¶" }
+                        span { class: "rich-sep" }
+                        button { class: "rich-tool", r#type: "button",
+                            title: tr("无序列表", "Bulleted list"), aria_label: tr("无序列表", "Bulleted list"),
+                            onclick: move |_| rich_call("exec", "insertUnorderedList", ""), "• —" }
+                        button { class: "rich-tool", r#type: "button",
+                            title: tr("有序列表", "Numbered list"), aria_label: tr("有序列表", "Numbered list"),
+                            onclick: move |_| rich_call("exec", "insertOrderedList", ""), "1." }
+                        button { class: "rich-tool", r#type: "button",
+                            title: tr("减少缩进", "Decrease indent"), aria_label: tr("减少缩进", "Decrease indent"),
+                            onclick: move |_| rich_call("exec", "outdent", ""),
+                            Icon { name: "indent-decrease", size: 16 } }
+                        button { class: "rich-tool", r#type: "button",
+                            title: tr("增加缩进", "Increase indent"), aria_label: tr("增加缩进", "Increase indent"),
+                            onclick: move |_| rich_call("exec", "indent", ""),
+                            Icon { name: "indent-increase", size: 16 } }
+                        button { class: "rich-tool", r#type: "button",
+                            title: tr("引用", "Quote"), aria_label: tr("引用", "Quote"),
+                            onclick: move |_| rich_call("exec", "formatBlock", "blockquote"), "❝" }
+                        button { class: "rich-tool", r#type: "button",
+                            title: tr("代码", "Code"), aria_label: tr("代码", "Code"),
+                            onclick: move |_| rich_call("exec", "formatBlock", "pre"), "</>" }
+                        button { class: "rich-tool", r#type: "button",
+                            title: tr("表格", "Table"), aria_label: tr("表格", "Table"),
+                            onclick: move |_| {
+                                rich_call("save-range", "", "");
+                                table_open.set(!table_open());
+                            },
+                            Icon { name: "grid", size: 15 } }
+                        span { class: "rich-sep" }
+                        button { class: "rich-tool", r#type: "button",
+                            title: tr("链接", "Link"), aria_label: tr("链接", "Link"),
+                            onclick: move |_| {
+                                rich_call("save-range", "", "");
+                                link_open.set(true);
+                            },
+                            Icon { name: "external", size: 14 } }
+                        button { class: "rich-tool", r#type: "button",
+                            title: tr("插入图片", "Insert image"), aria_label: tr("插入图片", "Insert image"),
+                            onclick: move |_| {
+                                rich_call("save-range", "", "");
+                                image_url.set(String::new());
+                                image_open.set(!image_open());
+                            },
+                            Icon { name: "image", size: 15 } }
+                        button { class: "rich-tool", r#type: "button",
+                            title: tr("移除链接", "Remove link"), aria_label: tr("移除链接", "Remove link"),
+                            onclick: move |_| rich_call("exec", "unlink", ""), "⤫" }
+                        button { class: "rich-tool", r#type: "button",
+                            title: tr("清除格式", "Clear formatting"), aria_label: tr("清除格式", "Clear formatting"),
+                            onclick: move |_| rich_call("exec", "removeFormat", ""), "⌫" }
+                        span { class: "rich-toolbar-spacer" }
+                        button { class: "rich-tool rich-md-toggle", r#type: "button",
+                            title: t("notes.markdown.mode"),
+                            aria_label: t("notes.markdown.mode"),
+                            aria_pressed: "false",
+                            onclick: open_markdown,
+                            "MD" }
+                        button { class: "rich-tool", r#type: "button",
+                            title: tr("撤销", "Undo"), aria_label: tr("撤销", "Undo"),
+                            onclick: move |_| rich_call("exec", "undo", ""), "↶" }
+                        button { class: "rich-tool", r#type: "button",
+                            title: tr("重做", "Redo"), aria_label: tr("重做", "Redo"),
+                            onclick: move |_| rich_call("exec", "redo", ""), "↷" }
+                    }
+
+                    if table_open() {
+                        div { class: "rich-table-panel", onmousedown: move |event| event.prevent_default(),
+                            div { class: "rich-table-row",
+                                span { class: "rich-table-label", {tr("插入表格", "Insert table")} }
+                                button { class: "rich-table-btn", r#type: "button",
+                                    onclick: move |_| {
+                                        rich_call("table", "2x2", "");
+                                        table_open.set(false);
+                                    }, "2 × 2" }
+                                button { class: "rich-table-btn", r#type: "button",
+                                    onclick: move |_| {
+                                        rich_call("table", "3x3", "");
+                                        table_open.set(false);
+                                    }, "3 × 3" }
+                                button { class: "rich-table-btn", r#type: "button",
+                                    onclick: move |_| {
+                                        rich_call("table", "4x4", "");
+                                        table_open.set(false);
+                                    }, "4 × 4" }
                             }
-                            link_url.set(String::new());
-                            link_open.set(false);
-                        },
-                        input {
-                            class: "text-input rich-link-input",
-                            r#type: "text",
-                            placeholder: tr("https://example.com", "https://example.com"),
-                            value: "{link_url()}",
-                            oninput: move |event| link_url.set(event.value()),
-                        }
-                        button { r#type: "submit", class: "btn-soft", {tr("插入链接", "Insert link")} }
-                        button { r#type: "button", class: "btn-secondary",
-                            onclick: move |_| link_open.set(false), {tr("取消", "Cancel")} }
-                    }
-                }
-
-                if image_open() {
-                    form { class: "rich-link-form",
-                        onsubmit: move |event| {
-                            event.prevent_default();
-                            let url = image_url().trim().to_string();
-                            if !url.is_empty() {
-                                rich_call("image", "", &url);
+                            div { class: "rich-table-row",
+                                span { class: "rich-table-label", {tr("编辑表格", "Edit table")} }
+                                button { class: "rich-table-btn", r#type: "button",
+                                    onclick: move |_| rich_call("table-op", "row-below", ""),
+                                    {tr("添加行", "Add row")} }
+                                button { class: "rich-table-btn", r#type: "button",
+                                    onclick: move |_| rich_call("table-op", "col-right", ""),
+                                    {tr("添加列", "Add column")} }
+                                button { class: "rich-table-btn", r#type: "button",
+                                    onclick: move |_| rich_call("table-op", "row-delete", ""),
+                                    {tr("删除行", "Delete row")} }
+                                button { class: "rich-table-btn", r#type: "button",
+                                    onclick: move |_| rich_call("table-op", "col-delete", ""),
+                                    {tr("删除列", "Delete column")} }
+                                button { class: "rich-table-btn danger", r#type: "button",
+                                    onclick: move |_| rich_call("table-op", "table-delete", ""),
+                                    {tr("删除表格", "Delete table")} }
                             }
-                            image_url.set(String::new());
-                            image_open.set(false);
-                        },
-                        input {
-                            class: "text-input rich-link-input",
-                            r#type: "text",
-                            placeholder: tr("图片链接 https://…", "Image URL https://…"),
-                            value: "{image_url()}",
-                            oninput: move |event| image_url.set(event.value()),
                         }
-                        label { class: "btn-soft rich-file-label", r#for: "notes-image-input",
-                            {tr("本地图片", "Local image")} }
-                        button { r#type: "submit", class: "btn-soft", {tr("插入", "Insert")} }
-                        button { r#type: "button", class: "btn-secondary",
-                            onclick: move |_| image_open.set(false), {tr("取消", "Cancel")} }
                     }
-                    input {
-                        id: "notes-image-input",
-                        class: "rich-file-input",
-                        r#type: "file",
-                        accept: "image/*",
-                        onchange: move |_| image_open.set(false),
-                    }
-                }
 
-                div {
-                    id: RICH_EDITOR_ID,
-                    class: "rich-surface",
-                    contenteditable: "true",
-                    role: "textbox",
-                    aria_multiline: "true",
-                    aria_label: tr("备注内容", "Notes content"),
+                    if link_open() {
+                        form { class: "rich-link-form",
+                            onsubmit: move |event| {
+                                event.prevent_default();
+                                let url = link_url();
+                                if !url.trim().is_empty() {
+                                    rich_call("link", "", &url);
+                                }
+                                link_url.set(String::new());
+                                link_open.set(false);
+                            },
+                            input {
+                                class: "text-input rich-link-input",
+                                r#type: "text",
+                                placeholder: tr("https://example.com", "https://example.com"),
+                                value: "{link_url()}",
+                                oninput: move |event| link_url.set(event.value()),
+                            }
+                            button { r#type: "submit", class: "btn-soft", {tr("插入链接", "Insert link")} }
+                            button { r#type: "button", class: "btn-secondary",
+                                onclick: move |_| link_open.set(false), {tr("取消", "Cancel")} }
+                        }
+                    }
+
+                    if image_open() {
+                        form { class: "rich-link-form",
+                            onsubmit: move |event| {
+                                event.prevent_default();
+                                let url = image_url().trim().to_string();
+                                if !url.is_empty() {
+                                    rich_call("image", "", &url);
+                                }
+                                image_url.set(String::new());
+                                image_open.set(false);
+                            },
+                            input {
+                                class: "text-input rich-link-input",
+                                r#type: "text",
+                                placeholder: tr("图片链接 https://…", "Image URL https://…"),
+                                value: "{image_url()}",
+                                oninput: move |event| image_url.set(event.value()),
+                            }
+                            label { class: "btn-soft rich-file-label", r#for: "notes-image-input",
+                                {tr("本地图片", "Local image")} }
+                            button { r#type: "submit", class: "btn-soft", {tr("插入", "Insert")} }
+                            button { r#type: "button", class: "btn-secondary",
+                                onclick: move |_| image_open.set(false), {tr("取消", "Cancel")} }
+                        }
+                        input {
+                            id: "notes-image-input",
+                            class: "rich-file-input",
+                            r#type: "file",
+                            accept: "image/*",
+                            onchange: move |_| image_open.set(false),
+                        }
+                    }
+
+                    div {
+                        id: RICH_EDITOR_ID,
+                        class: "rich-surface",
+                        contenteditable: "true",
+                        role: "textbox",
+                        aria_multiline: "true",
+                        aria_label: tr("备注内容", "Notes content"),
+                    }
                 }
 
                 div { class: "rich-footer",
                     span { class: "rich-count-wrap",
-                        span { id: format!("{RICH_EDITOR_ID}-count"), class: "rich-count", "0" }
+                        span { id: format!("{RICH_EDITOR_ID}-count"), class: "rich-count",
+                            if markdown_mode() {
+                                {super_todo_core::notes_char_count(&crate::markdown::to_html(&markdown_source())).to_string()}
+                            } else {
+                                "0"
+                            }
+                        }
                         span { class: "rich-count-max", " / {NOTES_MAX_CHARS}" }
                     }
                     div { class: "rich-footer-actions",

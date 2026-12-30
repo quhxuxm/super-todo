@@ -420,16 +420,20 @@ fn has_rich_markup(clean: &str) -> bool {
     OPENERS.iter().any(|tag| clean.contains(tag))
 }
 
-/// Returns notes as safe HTML ready for `dangerous_inner_html`. Notes written
-/// before the rich-text editor are plain text; those are wrapped into
-/// paragraphs so line breaks survive instead of collapsing in HTML.
+/// Returns notes as safe HTML ready for `dangerous_inner_html`. Rich HTML is
+/// sanitized in place, Markdown-authored notes are rendered as Markdown, and
+/// legacy plain text is wrapped into paragraphs so line breaks survive.
 pub fn to_html(input: &str) -> String {
-    let clean = sanitize(input.trim());
+    let raw = input.trim();
+    let clean = sanitize(raw);
     if clean.trim().is_empty() {
         return String::new();
     }
     if has_rich_markup(&clean) {
         return clean;
+    }
+    if crate::markdown::is_markdown(raw) {
+        return crate::markdown::to_html(raw);
     }
     let mut out = String::with_capacity(clean.len() + 16);
     for line in clean.split('\n') {
@@ -446,8 +450,12 @@ pub fn to_html(input: &str) -> String {
 }
 
 /// Flattens a note to plain text, e.g. to check whether it has visible
-/// content.
+/// content. Markdown syntax is rendered first so markers are not counted.
 pub fn plain_text(input: &str) -> String {
+    html_plain_text(&to_html(input))
+}
+
+fn html_plain_text(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -602,6 +610,21 @@ mod tests {
         assert_eq!(plain_text(&sanitize(escaped)), "A B");
         let code = "<pre>&lt;table&gt;&lt;td&gt;A&lt;/td&gt;&lt;/table&gt;</pre>";
         assert_eq!(sanitize(code), code);
+    }
+
+    #[test]
+    fn to_html_renders_markdown_notes() {
+        let html = to_html("# 标题\n\n**加粗** 与 [链接](https://example.com)\n\n- 一\n- 二");
+        assert!(html.contains("<h1>标题</h1>"));
+        assert!(html.contains("<strong>加粗</strong>"));
+        assert!(html.contains("<a href=\"https://example.com\""));
+        assert!(html.contains("<ul>"));
+        assert!(html.contains("<li>一</li>"));
+        assert_eq!(plain_text("**加粗** 与 `代码`"), "加粗 与 代码");
+        let unsafe_html = to_html("**安全** <img src=x onerror=alert(1)> <script>alert(1)</script>");
+        assert!(unsafe_html.contains("<strong>安全</strong>"));
+        assert!(!unsafe_html.contains("onerror"));
+        assert!(!unsafe_html.contains("<script"));
     }
 
     #[test]

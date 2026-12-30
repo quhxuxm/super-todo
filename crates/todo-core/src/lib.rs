@@ -373,7 +373,7 @@ pub fn clean_todo_fields(
 
 /// Counts visible note characters, ignoring HTML markup (including embedded
 /// image data) and decoding entities so each visible character counts once.
-fn notes_char_count(notes: &str) -> usize {
+pub fn notes_char_count(notes: &str) -> usize {
     let chars: Vec<char> = notes.chars().collect();
     let mut count = 0usize;
     let mut i = 0usize;

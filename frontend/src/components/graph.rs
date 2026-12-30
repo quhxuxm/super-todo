@@ -3265,7 +3265,7 @@ fn GraphCanvasView(
         let notes_preview = if enlarged_node(size)
             && !crate::richtext::plain_text(&notes).trim().is_empty()
         {
-            Some(crate::richtext::sanitize(&notes))
+            Some(crate::richtext::to_html(&notes))
         } else {
             None
         };
@@ -3851,7 +3851,7 @@ fn GraphCanvasView(
         let notes_preview = if enlarged
             && !crate::richtext::plain_text(&todo.notes).trim().is_empty()
         {
-            Some(crate::richtext::sanitize(&todo.notes))
+            Some(crate::richtext::to_html(&todo.notes))
         } else {
             None
         };

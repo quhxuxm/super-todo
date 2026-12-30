@@ -2883,15 +2883,6 @@ button:focus-visible {
     color: #4a7a63;
 }
 
-.group-rule {
-    flex: 1;
-    height: 1px;
-    background: linear-gradient(90deg, #e3d9cc, transparent);
-}
-
-.group-toggle:hover .group-rule {
-    background: linear-gradient(90deg, #d0c2b0, transparent);
-}
 
 .group-action {
     display: inline-flex;
@@ -2914,6 +2905,19 @@ button:focus-visible {
     display: flex;
     flex-direction: column;
     gap: 8px;
+}
+
+.task-runs-panel > .task-group .group-header {
+    margin-top: 14px;
+}
+
+.task-runs-panel > .task-group:first-child .group-header,
+.task-runs-panel > .ai-run-pagination-top + .task-group .group-header {
+    margin-top: 2px;
+}
+
+.task-runs-panel .ai-run-empty {
+    margin: 2px 0 4px;
 }
 
 .task-row {
@@ -3622,6 +3626,20 @@ button:focus-visible {
     color: var(--coral-deep);
 }
 
+.rich-tool.active,
+.rich-tool.active:hover {
+    background: var(--coral-soft);
+    color: var(--coral-deep);
+}
+
+.rich-md-hint {
+    padding: 0 5px;
+    color: #8b7963;
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 1.4;
+}
+
 .rich-bold { font-weight: 900; }
 .rich-italic { font-style: italic; font-family: Georgia, serif; }
 .rich-underline { text-decoration: underline; }
@@ -3729,6 +3747,18 @@ button:focus-visible {
     line-height: 1.7;
     outline: none;
     word-break: break-word;
+}
+
+.rich-surface.rich-markdown-surface {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px;
+    line-height: 1.65;
+    white-space: pre-wrap;
+    tab-size: 2;
 }
 
 .rich-surface:empty::before {
@@ -3988,6 +4018,10 @@ button:focus-visible {
     .rich-surface {
         min-height: 38vh;
         max-height: none;
+        font-size: 16px;
+    }
+
+    .rich-surface.rich-markdown-surface {
         font-size: 16px;
     }
 

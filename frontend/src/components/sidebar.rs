@@ -298,12 +298,6 @@ pub fn Sidebar(
             tr("依赖图谱", "Dependency graph"),
             graph_task_count,
         ),
-        (
-            View::Completed,
-            "completed",
-            tr("已完成", "Completed"),
-            counts.completed,
-        ),
     ];
     let running_label = t("ai.running.title");
 
