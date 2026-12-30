@@ -1177,7 +1177,23 @@ impl Database {
             "UPDATE task_ai_runs
              SET dismissed = 1, prompt = '', result = '', error = '',
                  finished_at = COALESCE(finished_at, ?1)
-             WHERE dismissed = 0 AND status IN ('succeeded', 'failed', 'cancelled')",
+             WHERE dismissed = 0 AND status IN ('succeeded', 'failed')",
+            params![now],
+        )
+        .map_err(db_error)?;
+        Self::commit_change(tx, true)?;
+        self.snapshot()
+    }
+
+    /// Clears every user-stopped AI action from the visible history.
+    pub fn clear_stopped_ai_runs(&mut self) -> Result<AppSnapshot, String> {
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        tx.execute(
+            "UPDATE task_ai_runs
+             SET dismissed = 1, prompt = '', result = '', error = '',
+                 finished_at = COALESCE(finished_at, ?1)
+             WHERE dismissed = 0 AND status = 'cancelled'",
             params![now],
         )
         .map_err(db_error)?;
@@ -4073,7 +4089,24 @@ mod tests {
         assert!(removed.error.is_empty());
         assert!(removed.prompt.is_empty());
         let cleared_all = db.clear_finished_ai_runs().unwrap();
-        assert!(cleared_all.ai_runs.iter().all(|item| item.status == AiRunStatus::Running || item.dismissed));
+        assert!(cleared_all.ai_runs.iter().all(|item| {
+            item.status == AiRunStatus::Running
+                || item.status == AiRunStatus::Cancelled
+                || item.dismissed
+        }));
+        let cleared_stopped = db.clear_stopped_ai_runs().unwrap();
+        assert!(cleared_stopped.ai_runs.iter().all(|item| {
+            item.status != AiRunStatus::Cancelled || item.dismissed
+        }));
+        let removed_stopped = cleared_stopped
+            .ai_runs
+            .iter()
+            .find(|item| item.id == stopped.id)
+            .unwrap();
+        assert!(removed_stopped.dismissed);
+        assert!(removed_stopped.result.is_empty());
+        assert!(removed_stopped.error.is_empty());
+        assert!(removed_stopped.prompt.is_empty());
 
         db.delete_todo(task_id).unwrap();
         let snapshot = db.snapshot().unwrap();

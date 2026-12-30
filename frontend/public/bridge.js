@@ -117,6 +117,36 @@
     } catch (_) {}
   };
 
+  window.__superTodoRunningPageSize = function () {
+    try {
+      const size = Number(localStorage.getItem("__super_todo_running_page_size_v1"));
+      return Number.isInteger(size) && size > 0 && size <= 0x7fffffff ? size : 0;
+    } catch (_) {
+      return 0;
+    }
+  };
+
+  window.__superTodoSetRunningPageSize = function (size) {
+    try {
+      localStorage.setItem("__super_todo_running_page_size_v1", String(size));
+    } catch (_) {}
+  };
+
+  window.__superTodoStoppedPageSize = function () {
+    try {
+      const size = Number(localStorage.getItem("__super_todo_stopped_page_size_v1"));
+      return Number.isInteger(size) && size > 0 && size <= 0x7fffffff ? size : 0;
+    } catch (_) {
+      return 0;
+    }
+  };
+
+  window.__superTodoSetStoppedPageSize = function (size) {
+    try {
+      localStorage.setItem("__super_todo_stopped_page_size_v1", String(size));
+    } catch (_) {}
+  };
+
   window.__superTodoResultPageSize = function () {
     try {
       const size = Number(localStorage.getItem("__super_todo_result_page_size_v1"));
@@ -1207,6 +1237,17 @@
           db.aiRuns.forEach((run) => {
             if (run.dismissed) return;
             if (run.status === "pending" || run.status === "running") return;
+            run.dismissed = true;
+            run.prompt = "";
+            run.result = "";
+            run.error = "";
+            if (!run.finishedAt) run.finishedAt = ts;
+          });
+          break;
+        }
+        case "ai_clear_stopped_runs": {
+          db.aiRuns.forEach((run) => {
+            if (run.dismissed || run.status !== "cancelled") return;
             run.dismissed = true;
             run.prompt = "";
             run.result = "";

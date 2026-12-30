@@ -420,6 +420,11 @@ pub async fn ai_clear_finished_runs() -> Result<AppSnapshot, String> {
     call("ai_clear_finished_runs", json!({})).await
 }
 
+/// Clears all user-stopped AI action records from the visible history.
+pub async fn ai_clear_stopped_runs() -> Result<AppSnapshot, String> {
+    call("ai_clear_stopped_runs", json!({})).await
+}
+
 /// Application-level HTTP / SOCKS5 proxy settings.
 #[derive(serde::Deserialize, serde::Serialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]

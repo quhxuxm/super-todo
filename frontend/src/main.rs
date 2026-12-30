@@ -56,6 +56,8 @@ static FLOW_CSS: Asset = asset!("/assets/flow.css");
 static GRAPH_REDO_STACK: GlobalSignal<Vec<UndoAction>> = Signal::global(|| Vec::new());
 
 const DEFAULT_TASK_PAGE_SIZE: usize = 20;
+const DEFAULT_RUNNING_PAGE_SIZE: usize = 10;
+const DEFAULT_STOPPED_PAGE_SIZE: usize = 10;
 const DEFAULT_RESULT_PAGE_SIZE: usize = 10;
 const MIN_PAGE_SIZE: usize = 5;
 const MAX_PAGE_SIZE: usize = 200;
@@ -67,6 +69,18 @@ extern "C" {
 
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = __superTodoSetTaskPageSize)]
     fn store_task_page_size(value: i32);
+
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = __superTodoRunningPageSize)]
+    fn stored_running_page_size() -> i32;
+
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = __superTodoSetRunningPageSize)]
+    fn store_running_page_size(value: i32);
+
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = __superTodoStoppedPageSize)]
+    fn stored_stopped_page_size() -> i32;
+
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = __superTodoSetStoppedPageSize)]
+    fn store_stopped_page_size(value: i32);
 
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = __superTodoResultPageSize)]
     fn stored_result_page_size() -> i32;
@@ -87,6 +101,34 @@ fn load_task_page_size() -> usize {
 
 fn save_task_page_size(value: usize) {
     store_task_page_size(value.clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE) as i32);
+}
+
+fn load_running_page_size() -> usize {
+    let saved = stored_running_page_size();
+    let value = if saved > 0 {
+        saved as usize
+    } else {
+        DEFAULT_RUNNING_PAGE_SIZE
+    };
+    value.clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE)
+}
+
+fn save_running_page_size(value: usize) {
+    store_running_page_size(value.clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE) as i32);
+}
+
+fn load_stopped_page_size() -> usize {
+    let saved = stored_stopped_page_size();
+    let value = if saved > 0 {
+        saved as usize
+    } else {
+        DEFAULT_STOPPED_PAGE_SIZE
+    };
+    value.clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE)
+}
+
+fn save_stopped_page_size(value: usize) {
+    store_stopped_page_size(value.clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE) as i32);
 }
 
 fn load_result_page_size() -> usize {
@@ -303,6 +345,8 @@ fn App() -> Element {
     let mut settings_tab = use_signal(|| 0usize);
     let mut theme = use_signal(|| Theme::Paper);
     let mut task_page_size = use_signal(load_task_page_size);
+    let mut running_page_size = use_signal(load_running_page_size);
+    let mut stopped_page_size = use_signal(load_stopped_page_size);
     let mut result_page_size = use_signal(load_result_page_size);
     let mut task_page = use_signal(|| 0usize);
     let mut mcp_status = use_signal(|| api::McpStatus {
@@ -353,6 +397,8 @@ fn App() -> Element {
             Theme::Paper,
             current_lang(),
             DEFAULT_TASK_PAGE_SIZE,
+            DEFAULT_RUNNING_PAGE_SIZE,
+            DEFAULT_STOPPED_PAGE_SIZE,
             DEFAULT_RESULT_PAGE_SIZE,
             &GithubSyncConfigView::default(),
             &api::ProxySettings::default(),
@@ -363,10 +409,14 @@ fn App() -> Element {
     });
     let mut settings_notice = use_signal(|| false);
     let mut task_page_size_error = use_signal(|| None::<String>);
+    let mut running_page_size_error = use_signal(|| None::<String>);
+    let mut stopped_page_size_error = use_signal(|| None::<String>);
     let mut result_page_size_error = use_signal(|| None::<String>);
     let mark_settings_edited = EventHandler::new(move |_: ()| {
         settings_notice.set(false);
         task_page_size_error.set(None);
+        running_page_size_error.set(None);
+        stopped_page_size_error.set(None);
         result_page_size_error.set(None);
         sync_modal_error.set(None);
         proxy_error.set(None);
@@ -380,6 +430,8 @@ fn App() -> Element {
             theme(),
             current_lang(),
             task_page_size(),
+            running_page_size(),
+            stopped_page_size(),
             result_page_size(),
             &sync_config(),
             &proxy_settings(),
@@ -390,6 +442,8 @@ fn App() -> Element {
         settings_drafts.set(drafts);
         settings_notice.set(false);
         task_page_size_error.set(None);
+        running_page_size_error.set(None);
+        stopped_page_size_error.set(None);
         result_page_size_error.set(None);
         sync_modal_error.set(None);
         proxy_error.set(None);
@@ -988,6 +1042,20 @@ fn App() -> Element {
         spawn(async move {
             match api::ai_clear_finished_runs().await {
                 Ok(data) => {
+                    snapshot.set(Some(data));
+                    auto_sync();
+                }
+                Err(message) => {
+                    toast_now(toast, message, ToastTone::Error);
+                }
+            }
+        });
+    };
+
+    let clear_ai_stopped = move |_| {
+        spawn(async move {
+            match api::ai_clear_stopped_runs().await {
+                Ok(data) => {
                     stopped_ai_run_ids.set(Vec::new());
                     snapshot.set(Some(data));
                     auto_sync();
@@ -1361,6 +1429,28 @@ fn App() -> Element {
                 None
             }
         };
+        let running_size = match parse_page_size_input(&drafts.running_page_size) {
+            Ok(size) => {
+                running_page_size_error.set(None);
+                Some(size)
+            }
+            Err(message) => {
+                running_page_size_error.set(Some(message));
+                first_invalid = Some(first_invalid.map_or(2, |tab| tab.min(2)));
+                None
+            }
+        };
+        let stopped_size = match parse_page_size_input(&drafts.stopped_page_size) {
+            Ok(size) => {
+                stopped_page_size_error.set(None);
+                Some(size)
+            }
+            Err(message) => {
+                stopped_page_size_error.set(Some(message));
+                first_invalid = Some(first_invalid.map_or(2, |tab| tab.min(2)));
+                None
+            }
+        };
         let result_size = match parse_page_size_input(&drafts.result_page_size) {
             Ok(size) => {
                 result_page_size_error.set(None);
@@ -1414,6 +1504,18 @@ fn App() -> Element {
                 save_task_page_size(size);
                 task_page_size.set(size);
                 task_page.set(0);
+            }
+        }
+        if let Some(size) = running_size {
+            if size != running_page_size() {
+                save_running_page_size(size);
+                running_page_size.set(size);
+            }
+        }
+        if let Some(size) = stopped_size {
+            if size != stopped_page_size() {
+                save_stopped_page_size(size);
+                stopped_page_size.set(size);
             }
         }
         if let Some(size) = result_size {
@@ -1794,7 +1896,8 @@ fn App() -> Element {
     let recently_stopped: Vec<_> = ai_runs
         .iter()
         .filter(|run| {
-            run.status == AiRunStatus::Cancelled && stopped_ids.contains(&run.id)
+            run.status == AiRunStatus::Cancelled
+                && (stopped_ids.contains(&run.id) || !run.error.trim().is_empty())
         })
         .cloned()
         .collect();
@@ -2090,7 +2193,7 @@ fn App() -> Element {
                 if show_running_ai {
                     main { class: "main",
                         div { class: "main-scroll",
-                            div { class: "main-inner",
+                            div { class: "main-inner ai-runs-inner",
                                 RunningAiView {
                                     runs: running_ai_runs.clone(),
                                     todos: todos.clone(),
@@ -2105,7 +2208,10 @@ fn App() -> Element {
                                     },
                                     on_delete_result: delete_ai_result,
                                     on_clear_results: clear_ai_results,
-                                    page_size: result_page_size(),
+                                    on_clear_stopped: clear_ai_stopped,
+                                    running_page_size: running_page_size(),
+                                    stopped_page_size: stopped_page_size(),
+                                    result_page_size: result_page_size(),
                                 }
                             }
                         }
@@ -2657,14 +2763,32 @@ fn App() -> Element {
                                         2 => rsx! {
                                             TaskDisplayModal {
                                                 task_page_size: settings_drafts().task_page_size,
+                                                running_page_size: settings_drafts().running_page_size,
+                                                stopped_page_size: settings_drafts().stopped_page_size,
                                                 result_page_size: settings_drafts().result_page_size,
                                                 task_error: task_page_size_error(),
+                                                running_error: running_page_size_error(),
+                                                stopped_error: stopped_page_size_error(),
                                                 result_error: result_page_size_error(),
                                                 on_task_change: move |value| {
                                                     let mut next = settings_drafts();
                                                     next.task_page_size = value;
                                                     settings_drafts.set(next);
                                                     task_page_size_error.set(None);
+                                                    mark_settings_edited.call(());
+                                                },
+                                                on_running_change: move |value| {
+                                                    let mut next = settings_drafts();
+                                                    next.running_page_size = value;
+                                                    settings_drafts.set(next);
+                                                    running_page_size_error.set(None);
+                                                    mark_settings_edited.call(());
+                                                },
+                                                on_stopped_change: move |value| {
+                                                    let mut next = settings_drafts();
+                                                    next.stopped_page_size = value;
+                                                    settings_drafts.set(next);
+                                                    stopped_page_size_error.set(None);
                                                     mark_settings_edited.call(());
                                                 },
                                                 on_result_change: move |value| {
