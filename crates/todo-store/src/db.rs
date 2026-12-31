@@ -972,6 +972,55 @@ impl Database {
         Ok(Some(self.load_ai_run(run_id)?))
     }
 
+    /// Re-executes an earlier run from its exact prompt snapshot as a new
+    /// manual pending run, so trigger-slot deduplication never blocks it.
+    pub fn rerun_ai_run(&mut self, run_id: i64) -> Result<TaskAiRun, String> {
+        let original = self.load_ai_run(run_id)?;
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM todos WHERE id = ?1",
+                [original.todo_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if exists.is_none() {
+            return Err(t("db.task.missing").to_string());
+        }
+        let prompt = original.prompt.trim().to_string();
+        if prompt.is_empty() {
+            return Err(t("error.ai.prompt_empty").to_string());
+        }
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO task_ai_runs
+                (todo_id, target_kind, flow_run_id, flow_id, step_id, step_description,
+                 trigger_kind, source, scheduled_for, status, prompt,
+                 result, error, agent, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'manual', ?8, 'pending', ?9, '', '', '', ?10)",
+            params![
+                original.todo_id,
+                original.target_kind.as_str(),
+                original.flow_run_id,
+                original.flow_id,
+                original.step_id,
+                original.step_description,
+                original.trigger.as_str(),
+                original.scheduled_for,
+                prompt,
+                now
+            ],
+        )
+        .map_err(db_error)?;
+        let new_id: i64 = tx
+            .query_row("SELECT last_insert_rowid()", [], |row| row.get(0))
+            .map_err(db_error)?;
+        Self::commit_change(tx, true)?;
+        self.load_ai_run(new_id)
+    }
+
     /// Atomically moves a pending run to running and returns its updated row.
     pub fn claim_ai_run(&mut self, run_id: i64, agent: &str) -> Result<TaskAiRun, String> {
         let current: Option<String> = self
@@ -4002,6 +4051,42 @@ mod tests {
                 && run.scheduled_for.as_deref() == Some("2026-12-18T10:00")
                 && run.prompt == "旧重复动作"
         }));
+    }
+
+    #[test]
+    fn rerun_ai_run_replays_prompt_as_new_manual_run() {
+        let mut db = Database::open_in_memory().unwrap();
+        let task_id = create_task(&mut db, "重跑任务");
+        let original = db
+            .create_ai_run(
+                task_id,
+                AiTrigger::Flow,
+                AiRunSource::Trigger,
+                Some("2026-12-20T09:00"),
+                "原始提示词".into(),
+            )
+            .unwrap()
+            .unwrap();
+        db.claim_ai_run(original.id, "codex").unwrap();
+        db.finish_ai_run(
+            original.id,
+            AiRunStatus::Failed,
+            String::new(),
+            "执行失败".into(),
+            Some("codex"),
+        )
+        .unwrap();
+
+        let rerun = db.rerun_ai_run(original.id).unwrap();
+        assert_ne!(rerun.id, original.id);
+        assert_eq!(rerun.todo_id, task_id);
+        assert_eq!(rerun.prompt, "原始提示词");
+        assert_eq!(rerun.trigger, original.trigger);
+        assert_eq!(rerun.scheduled_for, original.scheduled_for);
+        assert_eq!(rerun.source, AiRunSource::Manual);
+        assert_eq!(rerun.status, AiRunStatus::Pending);
+        assert!(rerun.result.is_empty() && rerun.error.is_empty());
+        assert!(db.claim_ai_run(rerun.id, "codex").is_ok());
     }
 
     #[test]

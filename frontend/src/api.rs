@@ -388,6 +388,10 @@ pub async fn ai_detect_agents() -> Result<Vec<AiAgentInfo>, String> {
     call("ai_detect_agents", json!({})).await
 }
 
+pub async fn ai_install_agent(agent_id: &str) -> Result<String, String> {
+    call("ai_install_agent", json!({ "agentId": agent_id })).await
+}
+
 pub async fn ai_list_models(agent_id: String) -> Result<Vec<String>, String> {
     call("ai_list_models", json!({ "agentId": agent_id })).await
 }
@@ -408,6 +412,11 @@ pub async fn ai_save_agent_settings(input: AiAgentSettings) -> Result<AiAgentSet
 /// Stops one running AI action and kills its agent process.
 pub async fn ai_stop_run(run_id: i64) -> Result<AppSnapshot, String> {
     call("ai_stop_run", json!({ "runId": run_id })).await
+}
+
+/// Re-executes a previous AI run from its original prompt snapshot.
+pub async fn ai_rerun_run(run_id: i64) -> Result<AppSnapshot, String> {
+    call("ai_rerun_run", json!({ "runId": run_id })).await
 }
 
 /// Clears one finished AI action result from the visible history.

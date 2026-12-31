@@ -16,6 +16,7 @@ pub fn McpModal(
     busy: bool,
     agents: Vec<AiAgentInfo>,
     agent_detecting: bool,
+    agent_installing: Option<String>,
     agent_saving: bool,
     agent_error: Option<String>,
     models: HashMap<String, Vec<AiModelOption>>,
@@ -24,6 +25,7 @@ pub fn McpModal(
     on_start: EventHandler<()>,
     on_stop: EventHandler<()>,
     on_detect_agents: EventHandler<()>,
+    on_install_agent: EventHandler<String>,
     on_edit: EventHandler<()>,
 ) -> Element {
     let mut active_tab = use_signal(|| 0usize);
@@ -394,6 +396,31 @@ pub fn McpModal(
                         if available_count == 0 {
                             div { class: "mcp-agent-empty",
                                 div { class: "mcp-agent-empty-title", {t("mcp.agent.none_title")} }
+                                p { {t("mcp.agent.install_hint")} }
+                                div { class: "mcp-agent-install-actions",
+                                    for agent in agents.iter() {
+                                        {
+                                            let id = agent.id.clone();
+                                            let name = agent.name.clone();
+                                            let installing = agent_installing.as_deref() == Some(id.as_str());
+                                            let label = if installing {
+                                                t("mcp.agent.installing")
+                                            } else {
+                                                t("mcp.agent.install")
+                                            };
+                                            rsx! {
+                                                button {
+                                                    key: "install-agent-{id}",
+                                                    r#type: "button",
+                                                    class: "mcp-agent-install-btn",
+                                                    disabled: agent_installing.is_some(),
+                                                    onclick: move |_| on_install_agent.call(id.clone()),
+                                                    "{name} · {label}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 p { {t("mcp.agent.none_desc")} }
                             }
                         } else {

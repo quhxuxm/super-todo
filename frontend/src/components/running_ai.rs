@@ -28,10 +28,12 @@ pub fn RunningAiView(
     stopped: Vec<TaskAiRun>,
     finished: Vec<TaskAiRun>,
     stopping_ids: Vec<i64>,
+    rerunning_ids: Vec<i64>,
     now_ms: i64,
     on_stop: EventHandler<i64>,
     on_open_task: EventHandler<Todo>,
     on_view_result: EventHandler<AiResultDetail>,
+    on_rerun_result: EventHandler<i64>,
     on_delete_result: EventHandler<i64>,
     on_clear_results: EventHandler<()>,
     on_clear_stopped: EventHandler<()>,
@@ -107,6 +109,7 @@ pub fn RunningAiView(
     let stop_tooltip = t("ai.running.stop_tooltip");
     let open_task_label = t("ai.running.open_task");
     let delete_label = t("ai.running.delete_result");
+    let rerun_label = t("ai.running.rerun_tooltip");
     let clear_label = t("ai.running.clear_results");
     let clear_tooltip = t("ai.running.clear_results_tooltip");
     let clear_stopped_tooltip = t("ai.running.clear_stopped_tooltip");
@@ -352,6 +355,7 @@ pub fn RunningAiView(
                             let status = status_label(run.status).to_string();
                             let status_kind = status_class(run.status);
                             let meta = run_meta_label(&run);
+                            let rerunning = rerunning_ids.contains(&run_id);
                             let detail = AiResultDetail {
                                 todo_title: title.clone(),
                                 run: run.clone(),
@@ -379,6 +383,15 @@ pub fn RunningAiView(
                                         }
                                         div { class: "ai-run-finished-side",
                                             span { class: "ai-run-finished-meta", "{meta}" }
+                                            button {
+                                                r#type: "button",
+                                                class: "ai-run-delete-btn",
+                                                disabled: rerunning,
+                                                title: "{rerun_label}",
+                                                aria_label: "{rerun_label}",
+                                                onclick: move |_| on_rerun_result.call(run_id),
+                                                Icon { name: "repeat", size: 13 }
+                                            }
                                             button {
                                                 r#type: "button",
                                                 class: "ai-run-delete-btn",
@@ -457,6 +470,7 @@ pub fn RunningAiView(
                                 .map(run_time_label)
                                 .unwrap_or_default();
                             let stopped_time = t_args("ai.running.stopped", &[when]);
+                            let rerunning = rerunning_ids.contains(&run_id);
                             rsx! {
                                 div {
                                     key: "ai-run-stopped-{run.id}",
@@ -476,6 +490,15 @@ pub fn RunningAiView(
                                     }
                                     div { class: "ai-run-stopped-side",
                                         span { class: "ai-run-stopped-time", "{stopped_time}" }
+                                        button {
+                                            r#type: "button",
+                                            class: "ai-run-delete-btn",
+                                            disabled: rerunning,
+                                            title: "{rerun_label}",
+                                            aria_label: "{rerun_label}",
+                                            onclick: move |_| on_rerun_result.call(run_id),
+                                            Icon { name: "repeat", size: 13 }
+                                        }
                                         button {
                                             r#type: "button",
                                             class: "ai-run-delete-btn",

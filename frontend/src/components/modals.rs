@@ -157,6 +157,8 @@ pub fn ModalHost(
     on_delete_flow: EventHandler<i64>,
     on_run_flow: EventHandler<(i64, Option<i64>)>,
     on_save_progress: EventHandler<(i64, i64)>,
+    rerunning_ai_run_id: Option<i64>,
+    on_rerun_ai: EventHandler<i64>,
 ) -> Element {
     match modal {
         ModalState::EditTodo { todo, ai_tab } => {
@@ -214,12 +216,17 @@ pub fn ModalHost(
                 }
             }
         }
-        ModalState::ViewAiResult(detail) => rsx! {
-            AiResultModal {
-                detail,
-                on_close: on_close,
+        ModalState::ViewAiResult(detail) => {
+            let rerunning = rerunning_ai_run_id == Some(detail.run.id);
+            rsx! {
+                AiResultModal {
+                    detail,
+                    rerunning,
+                    on_close: on_close,
+                    on_rerun: on_rerun_ai,
+                }
             }
-        },
+        }
         ModalState::TaskOverview(todo) => {
             let key = "task-overview";
             let todo_for_edit = todo.clone();
@@ -796,7 +803,12 @@ fn NotesViewerModal(
 }
 
 #[component]
-fn AiResultModal(detail: AiResultDetail, on_close: EventHandler<()>) -> Element {
+fn AiResultModal(
+    detail: AiResultDetail,
+    rerunning: bool,
+    on_close: EventHandler<()>,
+    on_rerun: EventHandler<i64>,
+) -> Element {
     let run = detail.run;
     let text = if !run.result.trim().is_empty() {
         run.result.clone()
@@ -842,6 +854,17 @@ fn AiResultModal(detail: AiResultDetail, on_close: EventHandler<()>) -> Element 
                 div { class: "rich-footer",
                     span { class: "rich-count-wrap", {tr("只读预览", "Read-only preview")} }
                     div { class: "rich-footer-actions",
+                        button {
+                            r#type: "button",
+                            class: "btn-primary",
+                            disabled: rerunning,
+                            onclick: move |_| on_rerun.call(run.id),
+                            if rerunning {
+                                {t("ai.running.rerunning")}
+                            } else {
+                                {t("ai.running.rerun")}
+                            }
+                        }
                         button { r#type: "button", class: "btn-secondary", onclick: close,
                             {t("ai.detail.close")} }
                     }

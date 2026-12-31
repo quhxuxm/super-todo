@@ -305,6 +305,7 @@ fn App() -> Element {
     let mut active_view = use_signal(|| View::All);
     let mut running_ai_open = use_signal(|| false);
     let mut stopping_ai_runs = use_signal(Vec::<i64>::new);
+    let mut rerunning_ai_runs = use_signal(Vec::<i64>::new);
     let mut stopped_ai_run_ids = use_signal(Vec::<i64>::new);
     let mut running_now_ms = use_signal(|| js_sys::Date::now() as i64);
     let mut graph_project = use_signal(|| INBOX_LIST_ID);
@@ -365,6 +366,7 @@ fn App() -> Element {
     let mut ai_agent_error = use_signal(|| None::<String>);
     let mut ai_agents = use_signal(Vec::<api::AiAgentInfo>::new);
     let ai_agents_detecting = use_signal(|| false);
+    let mut ai_agent_installing = use_signal(|| None::<String>);
     let mut agent_models =
         use_signal(std::collections::HashMap::<String, Vec<crate::api::AiModelOption>>::new);
     let mut agent_models_loading = use_signal(|| false);
@@ -1027,6 +1029,36 @@ fn App() -> Element {
         });
     };
 
+    let rerun_ai_run = move |run_id: i64| {
+        if rerunning_ai_runs().contains(&run_id) {
+            return;
+        }
+        let mut ids = rerunning_ai_runs();
+        ids.push(run_id);
+        rerunning_ai_runs.set(ids);
+        spawn(async move {
+            let result = api::ai_rerun_run(run_id).await;
+            let mut ids = rerunning_ai_runs();
+            ids.retain(|id| *id != run_id);
+            rerunning_ai_runs.set(ids);
+            match result {
+                Ok(data) => {
+                    snapshot.set(Some(data));
+                    modal.set(None);
+                    toast_now(toast, t("ai.running.toast_rerun"), ToastTone::Success);
+                    auto_sync();
+                }
+                Err(message) => {
+                    toast_now(
+                        toast,
+                        i18n::t_args("ai.running.toast_rerun_error", &[message]),
+                        ToastTone::Error,
+                    );
+                }
+            }
+        });
+    };
+
     let delete_ai_result = move |run_id: i64| {
         spawn(async move {
             match api::ai_delete_run(run_id).await {
@@ -1420,6 +1452,29 @@ fn App() -> Element {
         });
     };
 
+    let mut install_ai_agent = move |agent_id: String| {
+        if ai_agent_installing().is_some() {
+            return;
+        }
+        ai_agent_error.set(None);
+        ai_agent_installing.set(Some(agent_id.clone()));
+        spawn(async move {
+            match api::ai_install_agent(&agent_id).await {
+                Ok(message) => {
+                    if let Ok(list) = api::ai_detect_agents().await {
+                        ai_agents.set(list);
+                    }
+                    toast_now(toast, message, ToastTone::Success);
+                }
+                Err(message) => {
+                    ai_agent_error.set(Some(message));
+                    settings_notice.set(false);
+                }
+            }
+            ai_agent_installing.set(None);
+        });
+    };
+
     let mut apply_settings = move |_: ()| {
         let drafts = settings_drafts();
         let mut first_invalid: Option<usize> = None;
@@ -1586,7 +1641,9 @@ fn App() -> Element {
     };
 
     let mut load_agent_models = move |_: ()| {
-        if agent_models_loading() || !agent_models().is_empty() {
+        // Peek instead of tracking: this runs inside a `use_effect` and must
+        // not subscribe the effect to the loading/model signals it updates.
+        if *agent_models_loading.peek() || !agent_models.peek().is_empty() {
             return;
         }
         agent_models_loading.set(true);
@@ -2365,12 +2422,14 @@ fn App() -> Element {
                                     stopped: recently_stopped.clone(),
                                     finished: recent_finished.clone(),
                                     stopping_ids: stopping_ai_runs(),
+                                    rerunning_ids: rerunning_ai_runs(),
                                     now_ms: running_now_ms(),
                                     on_stop: stop_running_ai,
                                     on_open_task: open_ai_task,
                                     on_view_result: move |detail| {
                                         open_modal(ModalState::ViewAiResult(detail))
                                     },
+                                    on_rerun_result: rerun_ai_run,
                                     on_delete_result: delete_ai_result,
                                     on_clear_results: clear_ai_results,
                                     on_clear_stopped: clear_ai_stopped,
@@ -2864,6 +2923,8 @@ fn App() -> Element {
                         on_delete_flow: delete_flow,
                         on_run_flow: run_flow,
                         on_save_progress: save_progress,
+                        rerunning_ai_run_id: rerunning_ai_runs().first().copied(),
+                        on_rerun_ai: rerun_ai_run,
                         on_created_todo: move |new_id| {
                             modal.set(None);
                             modal_error.set(None);
@@ -3079,6 +3140,7 @@ fn App() -> Element {
                                                 busy: mcp_busy(),
                                                 agents: ai_agents(),
                                                 agent_detecting: ai_agents_detecting(),
+                                                agent_installing: ai_agent_installing(),
                                                 agent_saving: ai_agent_saving(),
                                                 agent_error: ai_agent_error(),
                                                 models: agent_models(),
@@ -3087,6 +3149,7 @@ fn App() -> Element {
                                                 on_start: move |_| start_mcp(()),
                                                 on_stop: move |_| stop_mcp(()),
                                                 on_detect_agents: move |_| refresh_ai_agents(ai_agents, ai_agents_detecting),
+                                                on_install_agent: move |id| install_ai_agent(id),
                                                 on_edit: mark_settings_edited,
                                             }
                                         },
@@ -3274,7 +3337,9 @@ fn refresh_ai_agents(
     mut agents: Signal<Vec<api::AiAgentInfo>>,
     mut detecting: Signal<bool>,
 ) {
-    if detecting() {
+    // Peek instead of tracking so callers inside `use_effect` only re-run on
+    // their own dependencies, not every time the detecting flag changes.
+    if *detecting.peek() {
         return;
     }
     detecting.set(true);

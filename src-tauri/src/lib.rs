@@ -738,13 +738,33 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
 async fn ai_detect_agents() -> Vec<storage::AgentInfo> {
     #[cfg(desktop)]
     {
-        tauri::async_runtime::spawn_blocking(ai_actions::detect_agents)
-            .await
-            .unwrap_or_default()
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tauri::async_runtime::spawn_blocking(ai_actions::detect_agents),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
     }
     #[cfg(mobile)]
     {
         Vec::new()
+    }
+}
+
+#[tauri::command]
+async fn ai_install_agent(agent_id: String) -> Result<String, String> {
+    #[cfg(desktop)]
+    {
+        tauri::async_runtime::spawn_blocking(move || ai_actions::install_agent(&agent_id))
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()))
+    }
+    #[cfg(mobile)]
+    {
+        let _ = agent_id;
+        Err(super_todo_core::t("mcp.agent.install_unsupported").to_string())
     }
 }
 
@@ -832,6 +852,14 @@ fn ai_stop_run(state: State<'_, AppState>, _run_id: i64) -> Result<AppSnapshot, 
         .lock()
         .map_err(|_| super_todo_core::t("storage.error.unavailable").to_string())?;
     db.snapshot().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn ai_rerun_run(state: State<'_, AppState>, run_id: i64) -> Result<AppSnapshot, String> {
+    with_db(&state, |db| db.rerun_ai_run(run_id).map(|_| ()))?;
+    #[cfg(desktop)]
+    ai_actions::tick_state(&state);
+    with_db(&state, |db| db.snapshot())
 }
 
 #[tauri::command]
@@ -1132,11 +1160,13 @@ pub fn run() {
             run_task_flow,
             set_task_progress,
             ai_detect_agents,
+            ai_install_agent,
             ai_list_models,
             ai_list_all_models,
             ai_get_agent_settings,
             ai_save_agent_settings,
             ai_stop_run,
+            ai_rerun_run,
             ai_delete_run,
             ai_clear_finished_runs,
             ai_clear_stopped_runs,

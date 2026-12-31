@@ -34,6 +34,39 @@ const MAX_DISPATCH_PER_TICK: usize = 4;
 /// found through the user's login shell (for example nvm bins).
 static DISCOVERED: Mutex<Vec<(&'static str, PathBuf)>> = Mutex::new(Vec::new());
 
+/// Decodes bytes captured from a child process. Windows console tools
+/// (`cmd.exe`, `reg.exe`, `where.exe` and CLI shims) emit text in the system
+/// OEM code page (GBK on Chinese Windows), which must not be decoded as UTF-8.
+#[cfg(windows)]
+fn decode_output(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+    let len = bytes.len().min(i32::MAX as usize) as i32;
+    if len == 0 {
+        return String::new();
+    }
+    unsafe {
+        let wide_len =
+            MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+        if wide_len > 0 {
+            let mut wide = vec![0u16; wide_len as usize];
+            let written =
+                MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), wide_len);
+            if written > 0 {
+                return String::from_utf16_lossy(&wide[..written as usize]);
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(not(windows))]
+fn decode_output(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AgentKind {
     Codex,
@@ -116,10 +149,29 @@ fn now_local_minute() -> String {
 // ------------------------------------------------------------- detection
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|value| !value.is_empty())
+    // On Windows `HOME` may be set by Git Bash / MSYS2 / dev tooling to a
+    // non-user directory; `USERPROFILE` is the real home for agent configs.
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| {
+            match (
+                std::env::var_os("HOMEDRIVE"),
+                std::env::var_os("HOMEPATH"),
+            ) {
+                (Some(drive), Some(path)) if !drive.is_empty() && !path.is_empty() => {
+                    Some(PathBuf::from(drive).join(path))
+                }
+                _ => None,
+            }
+        })
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    home.filter(|path| !path.as_os_str().is_empty())
 }
 
 fn mac_app_binary(app: &str, relative: &str) -> Option<PathBuf> {
@@ -192,7 +244,7 @@ fn parse_reg_query_path(output: &str) -> Vec<PathBuf> {
         return expand_windows_env(value)
             .split(';')
             .map(str::trim)
-            .filter(|entry| !entry.is_empty())
+            .filter(|entry| !entry.is_empty() && !entry.contains('\u{FFFD}'))
             .map(PathBuf::from)
             .collect();
     }
@@ -206,27 +258,32 @@ fn parse_reg_query_path(output: &str) -> Vec<PathBuf> {
 fn windows_registry_dirs() -> Vec<PathBuf> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
-    let mut dirs = Vec::new();
-    for key in [
-        r"HKCU\Environment",
-        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-    ] {
-        let Ok(output) = Command::new("reg.exe")
-            .args(["query", key, "/v", "Path"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        else {
-            continue;
-        };
-        for dir in parse_reg_query_path(&String::from_utf8_lossy(&output.stdout)) {
-            if !dirs.contains(&dir) {
-                dirs.push(dir);
+    static CACHED: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let mut dirs = Vec::new();
+            for key in [
+                r"HKCU\Environment",
+                r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            ] {
+                let Ok(output) = Command::new("reg.exe")
+                    .args(["query", key, "/v", "Path"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                else {
+                    continue;
+                };
+                for dir in parse_reg_query_path(&decode_output(&output.stdout)) {
+                    if !dirs.contains(&dir) {
+                        dirs.push(dir);
+                    }
+                }
             }
-        }
-    }
-    dirs
+            dirs
+        })
+        .clone()
 }
 
 #[cfg(not(windows))]
@@ -236,6 +293,24 @@ fn windows_registry_dirs() -> Vec<PathBuf> {
 
 fn candidate_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        // cmd.exe cannot resolve commands when PATH grows past roughly 8 KB,
+        // so essential directories must come before inherited/discovered ones.
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let root = PathBuf::from(root);
+            dirs.push(root.join("System32"));
+            dirs.push(root.clone());
+        }
+        for key in ["ProgramFiles", "PROGRAMFILES(X86)"] {
+            if let Some(program_files) = std::env::var_os(key) {
+                dirs.push(PathBuf::from(program_files).join("nodejs"));
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local).join("Programs").join("nodejs"));
+        }
+    }
     if let Some(path) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path));
     }
@@ -281,6 +356,14 @@ fn candidate_dirs() -> Vec<PathBuf> {
         for dir in windows_registry_dirs() {
             add(dir);
         }
+        // npm .cmd shims invoke `node` from PATH, so make sure common Node.js
+        // installations are reachable even when the registry PATH is stale.
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            add(PathBuf::from(&program_files).join("nodejs"));
+        }
+        if let Some(program_files_x86) = std::env::var_os("PROGRAMFILES(X86)") {
+            add(PathBuf::from(&program_files_x86).join("nodejs"));
+        }
         if let Some(appdata) = std::env::var_os("APPDATA") {
             add(PathBuf::from(&appdata).join("npm"));
             add(PathBuf::from(&appdata).join("pnpm"));
@@ -289,6 +372,9 @@ fn candidate_dirs() -> Vec<PathBuf> {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             let local = PathBuf::from(local);
             add(local.join("Programs"));
+            add(local.join("Programs").join("nodejs"));
+            // WorkBuddy Code CLI's native Windows installer puts codebuddy.exe here.
+            add(local.join("codebuddy").join("bin"));
             add(local.join("pnpm"));
             add(local.join("Volta").join("bin"));
             add(local.join("Microsoft").join("WinGet").join("Links"));
@@ -337,12 +423,57 @@ fn candidate_dirs() -> Vec<PathBuf> {
                 .join("cli")
                 .join("bin"));
         }
+        // Windows Node version managers keep each version in its own folder.
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let appdata = PathBuf::from(appdata);
+            add_node_version_bins(&mut dirs, &appdata.join("nvm"), &[]);
+            add_node_version_bins(
+                &mut dirs,
+                &appdata.join("fnm").join("node-versions"),
+                &["installation"],
+            );
+        }
+        if let Some(home) = home_dir() {
+            add_node_version_bins(
+                &mut dirs,
+                &home.join("scoop").join("apps"),
+                &["current", "bin"],
+            );
+        }
     }
     dirs
 }
 
 fn augmented_path() -> Option<std::ffi::OsString> {
-    std::env::join_paths(candidate_dirs()).ok()
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        // cmd.exe silently stops finding executables (such as `node` invoked
+        // by npm `.cmd` shims) once PATH exceeds roughly 8 KB. Keep the
+        // curated prefix within that budget and skip long speculative tails.
+        const MAX_PATH_LEN: usize = 7900;
+        let mut joined = OsString::new();
+        for dir in candidate_dirs() {
+            let text = dir.as_os_str();
+            let name = text.to_string_lossy();
+            if name.is_empty() || name.contains(';') {
+                continue;
+            }
+            let next_len = joined.len() + name.len() + usize::from(!joined.is_empty());
+            if next_len > MAX_PATH_LEN {
+                continue;
+            }
+            if !joined.is_empty() {
+                joined.push(";");
+            }
+            joined.push(text);
+        }
+        (!joined.is_empty()).then_some(joined)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::join_paths(candidate_dirs()).ok()
+    }
 }
 
 /// Builds a Command for an agent launcher. On Windows, npm-installed CLIs
@@ -451,7 +582,7 @@ fn shell_find_executable(names: &[&str]) -> Option<PathBuf> {
         else {
             continue;
         };
-        let text = String::from_utf8_lossy(&output.stdout);
+        let text = decode_output(&output.stdout);
         if let Some(path) = text
             .lines()
             .rev()
@@ -473,22 +604,46 @@ fn shell_find_executable(names: &[&str]) -> Option<PathBuf> {
     const CREATE_NO_WINDOW: u32 = 0x08000000;
     let path = augmented_path()?;
     for name in names {
-        let mut command = Command::new("cmd.exe");
-        command
-            .args(["/D", "/C", &format!("where {name}")])
+        let mut child = match Command::new("where.exe")
+            .arg(name)
             .env("PATH", &path)
             .env("PATHEXT", ".EXE;.CMD;.BAT;.COM")
             .current_dir(std::env::temp_dir())
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
-            .stderr(Stdio::null());
-        let Ok(output) = command.output() else {
-            continue;
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => continue,
         };
-        if !output.status.success() {
+        let reader = child.stdout.take().map(|mut stdout| {
+            std::thread::spawn(move || {
+                let mut buffer = Vec::new();
+                let _ = stdout.read_to_end(&mut buffer);
+                buffer
+            })
+        });
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if start.elapsed() < Duration::from_secs(5) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        if !status.is_some_and(|status| status.success()) {
             continue;
         }
-        let found = String::from_utf8_lossy(&output.stdout)
+        let buffer = reader.and_then(|reader| reader.join().ok()).unwrap_or_default();
+        let found = decode_output(&buffer)
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
@@ -556,6 +711,187 @@ pub fn detect_agents() -> Vec<AgentInfo> {
         *cache = discovered;
     }
     result
+}
+
+// ------------------------------------------------------------ agent install
+
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+struct InstallPlan {
+    program: &'static str,
+    args: Vec<String>,
+}
+
+fn install_plan(agent_id: &str) -> Result<InstallPlan, String> {
+    match agent_id {
+        "codex" => {
+            // The official standalone installer ships a native binary and does
+            // not require Node.js or administrator privileges.
+            #[cfg(windows)]
+            {
+                Ok(InstallPlan {
+                    program: "powershell.exe",
+                    args: vec![
+                        "-NoProfile".into(),
+                        "-ExecutionPolicy".into(),
+                        "Bypass".into(),
+                        "-Command".into(),
+                        "irm https://chatgpt.com/codex/install.ps1 | iex".into(),
+                    ],
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(InstallPlan {
+                    program: "sh",
+                    args: vec![
+                        "-c".into(),
+                        "curl -fsSL https://chatgpt.com/codex/install.sh | sh".into(),
+                    ],
+                })
+            }
+        }
+        "opencode" => {
+            #[cfg(windows)]
+            {
+                if find_executable(&["npm.cmd", "npm"]).is_none() {
+                    return Err(t("mcp.agent.install_needs_node").to_string());
+                }
+                Ok(InstallPlan {
+                    program: "cmd.exe",
+                    args: vec![
+                        "/D".into(),
+                        "/C".into(),
+                        "npm install -g opencode-ai --no-audit --no-fund".into(),
+                    ],
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(InstallPlan {
+                    program: "sh",
+                    args: vec![
+                        "-c".into(),
+                        "curl -fsSL https://opencode.ai/install | bash".into(),
+                    ],
+                })
+            }
+        }
+        "workbuddy" => {
+            // WorkBuddy Code CLI's native installer is standalone (no Node.js).
+            #[cfg(windows)]
+            {
+                Ok(InstallPlan {
+                    program: "powershell.exe",
+                    args: vec![
+                        "-NoProfile".into(),
+                        "-ExecutionPolicy".into(),
+                        "Bypass".into(),
+                        "-Command".into(),
+                        "irm https://www.codebuddy.cn/cli/install.ps1 | iex".into(),
+                    ],
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(InstallPlan {
+                    program: "sh",
+                    args: vec![
+                        "-c".into(),
+                        "curl -fsSL https://www.codebuddy.cn/cli/install.sh | bash".into(),
+                    ],
+                })
+            }
+        }
+        _ => Err(t("mcp.agent.install_unsupported").to_string()),
+    }
+}
+
+/// Runs the agent's official installer and refreshes detection afterwards so
+/// the newly installed CLI can be selected without restarting the app.
+pub fn install_agent(agent_id: &str) -> Result<String, String> {
+    let id = agent_id.trim().to_ascii_lowercase();
+    if !AGENTS.iter().any(|(agent_id, _, _, _)| *agent_id == id) {
+        return Err(t("mcp.agent.install_unsupported").to_string());
+    }
+    if scan_agent_path(&id).is_some() {
+        return Ok(t("mcp.agent.install_already").to_string());
+    }
+    let plan = install_plan(&id)?;
+    let mut command = Command::new(plan.program);
+    command.args(plan.args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    crate::proxy::apply_to_command(&mut command);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| t_args("mcp.agent.install_spawn_failed", &[error.to_string()]))?;
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
+        })
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < INSTALL_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(None) => {
+                kill_child_tree(&mut child);
+                return Err(t("mcp.agent.install_timeout").to_string());
+            }
+            Err(error) => return Err(t_args("mcp.agent.install_failed", &[error.to_string()])),
+        }
+    };
+    let stdout = stdout_reader
+        .and_then(|reader| reader.join().ok())
+        .map(|bytes| decode_output(&bytes))
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|reader| reader.join().ok())
+        .map(|bytes| decode_output(&bytes))
+        .unwrap_or_default();
+    if !status.success() {
+        let detail = [stderr.trim(), stdout.trim()]
+            .into_iter()
+            .find(|text| !text.is_empty())
+            .unwrap_or_default();
+        let tail: String = detail
+            .chars()
+            .rev()
+            .take(600)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        return Err(t_args("mcp.agent.install_failed", &[tail]));
+    }
+    detect_agents();
+    if scan_agent_path(&id).is_none() {
+        return Err(t("mcp.agent.install_not_detected").to_string());
+    }
+    Ok(t_args("mcp.agent.install_ok", &[id]))
 }
 
 fn find_agent_path(id: &str) -> Option<PathBuf> {
@@ -684,7 +1020,7 @@ fn list_codex_model_options() -> Vec<ModelOption> {
     let Ok(output) = child.wait_with_output() else {
         return Vec::new();
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = decode_output(&output.stdout);
     for line in stdout.lines() {
         if !line.contains("\"id\":2") || !line.contains("\"result\"") {
             continue;
@@ -754,7 +1090,7 @@ fn list_command_model_options(agent_id: &str, args: &[&str]) -> Vec<ModelOption>
     let Ok(output) = agent_command(&path).args(args).output() else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&output.stdout)
+    decode_output(&output.stdout)
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
@@ -1576,6 +1912,12 @@ fn apply_agent_env(command: &mut Command, agent: &ResolvedAgent) {
     if let Some(path) = augmented_path() {
         command.env("PATH", path);
     }
+    #[cfg(windows)]
+    {
+        // npm `.cmd` shims invoke `node` without an extension; cmd.exe needs
+        // PATHEXT to resolve `node.exe` from the augmented PATH.
+        command.env("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+    }
     if agent.kind == AgentKind::WorkBuddy && agent.bundled_workbuddy {
         let config_dir = home_dir()
             .map(|home| home.join(".workbuddy"))
@@ -1835,11 +2177,11 @@ fn execute_agent_with_control(
 
     let stdout = stdout_rx
         .recv_timeout(Duration::from_secs(2))
-        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+        .map(|bytes| decode_output(&bytes).trim().to_string())
         .unwrap_or_default();
     let stderr = stderr_rx
         .recv_timeout(Duration::from_secs(2))
-        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+        .map(|bytes| decode_output(&bytes).trim().to_string())
         .unwrap_or_default();
 
     if timed_out || status.is_none() {
@@ -3020,5 +3362,87 @@ mod tests {
         );
         assert!(!outcome.succeeded);
         assert!(outcome.error.contains("无法核实"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn augmented_path_can_resolve_node() {
+        let path = augmented_path().expect("augmented PATH");
+        println!("PATH len = {}", path.to_string_lossy().len());
+        let output = Command::new("where.exe")
+            .arg("node.exe")
+            .env("PATH", &path)
+            .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+            .output()
+            .expect("where.exe");
+        println!("where node.exe: {}", decode_output(&output.stdout));
+        println!("where stderr: {}", decode_output(&output.stderr));
+        assert!(output.status.success());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn codex_cmd_can_spawn_with_augmented_env() {
+        let path = PathBuf::from(r"C:\Users\quh\AppData\Roaming\npm\codex.cmd");
+        if !path.is_file() {
+            return;
+        }
+        let mut command = agent_command(&path);
+        command.arg("--version");
+        apply_agent_env(&mut command, &ResolvedAgent {
+            id: "codex",
+            kind: AgentKind::Codex,
+            bundled_workbuddy: false,
+            path: path.clone(),
+        });
+        let output = command.output().expect("codex cmd");
+        assert!(
+            output.status.success(),
+            "codex.cmd failed with PATH len {}: {}",
+            augmented_path().map(|path| path.len()).unwrap_or(0),
+            decode_output(&output.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_home_dir_prefers_userprofile_over_home() {
+        if let (Some(profile), Some(home)) =
+            (std::env::var_os("USERPROFILE"), std::env::var_os("HOME"))
+        {
+            if profile != home {
+                assert_eq!(home_dir(), Some(PathBuf::from(profile)));
+            }
+        }
+    }
+
+    #[test]
+    fn install_plan_uses_official_installers() {
+        let codex = install_plan("codex").unwrap();
+        let command = codex.args.join(" ");
+        #[cfg(windows)]
+        assert!(command.contains("chatgpt.com/codex/install.ps1"));
+        #[cfg(not(windows))]
+        assert!(command.contains("chatgpt.com/codex/install.sh"));
+
+        let workbuddy = install_plan("workbuddy").unwrap();
+        let command = workbuddy.args.join(" ");
+        #[cfg(windows)]
+        assert!(command.contains("www.codebuddy.cn/cli/install.ps1"));
+        #[cfg(not(windows))]
+        assert!(command.contains("www.codebuddy.cn/cli/install.sh"));
+
+        assert!(install_plan("unknown-agent").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decodes_gbk_console_errors() {
+        let gbk = [
+            0x22, 0x6E, 0x6F, 0x64, 0x65, 0x22, 0x20, 0xB2, 0xBB, 0xCA, 0xC7, 0xC4, 0xDA, 0xB2,
+            0xBF, 0xBB, 0xF2, 0xCD, 0xE2, 0xB2, 0xBF, 0xC3, 0xFC, 0xC1, 0xEE,
+        ];
+        assert_eq!(decode_output(&gbk), "\"node\" 不是内部或外部命令");
+        assert_eq!(decode_output("中文 UTF-8".as_bytes()), "中文 UTF-8");
     }
 }

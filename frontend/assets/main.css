@@ -1156,6 +1156,15 @@ button:focus-visible {
     border-color: color-mix(in srgb, var(--red, #c4452b) 35%, var(--line));
     background: color-mix(in srgb, var(--red, #c4452b) 10%, transparent);
 }
+.ai-run-delete-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+.ai-run-delete-btn:disabled:hover {
+    color: var(--muted);
+    border-color: transparent;
+    background: transparent;
+}
 
 .ai-run-clear-btn:focus-visible,
 .ai-run-delete-btn:focus-visible,
@@ -12527,6 +12536,27 @@ html.graph-zen .graph-board:focus {
     font-size: 11.5px;
     line-height: 1.65;
     color: var(--ink-soft);
+}
+.mcp-agent-install-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+}
+.mcp-agent-install-btn {
+    padding: 7px 12px;
+    border: 1px solid var(--coral-deep, #c8552f);
+    border-radius: 8px;
+    background: var(--coral-deep, #c8552f);
+    color: #fff;
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+}
+.mcp-agent-install-btn:disabled {
+    opacity: 0.6;
+    cursor: wait;
 }
 .ai-agent-options {
     display: flex;
