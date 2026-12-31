@@ -1,0 +1,1244 @@
+//! ACP (Agent Client Protocol) agent catalog and client.
+//!
+//! The catalog mirrors the official ACP agent directory
+//! (<https://agentclientprotocol.com/get-started/agents>). All agent
+//! communication goes through the official `agent-client-protocol` Rust SDK
+//! over stdio JSON-RPC instead of agent-specific CLI flags.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::{
+    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest,
+    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind,
+    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, TextContent,
+};
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client};
+use super_todo_core::t_args;
+
+use crate::storage::{AgentInfo, ModelOption};
+
+/// One entry from the official ACP agent directory.
+#[derive(Debug, Clone, Copy)]
+pub struct AcpSpec {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Executable to detect and spawn. `None` when the agent only provides a
+    /// setup guide (no documented standalone ACP command).
+    pub exec: Option<&'static str>,
+    /// Arguments that start the ACP server.
+    pub args: &'static [&'static str],
+    /// Optional copyable install command.
+    pub install: Option<&'static str>,
+    /// Short setup guidance shown when this agent is selected.
+    pub setup_zh: &'static str,
+    pub setup_en: &'static str,
+    /// Official setup / ACP documentation URL.
+    pub docs: &'static str,
+    /// True when a separate ACP adapter package is required.
+    pub adapter: bool,
+}
+
+const fn entry(
+    id: &'static str,
+    name: &'static str,
+    exec: Option<&'static str>,
+    args: &'static [&'static str],
+    install: Option<&'static str>,
+    setup_zh: &'static str,
+    setup_en: &'static str,
+    docs: &'static str,
+    adapter: bool,
+) -> AcpSpec {
+    AcpSpec {
+        id,
+        name,
+        exec,
+        args,
+        install,
+        setup_zh,
+        setup_en,
+        docs,
+        adapter,
+    }
+}
+
+/// Official ACP agent directory, in alphabetical order.
+/// <https://agentclientprotocol.com/get-started/agents>
+pub const CATALOG: &[AcpSpec] = &[
+    entry("a13n", "a13n Harness UI", Some("a13n-harness-ui"), &["acp"], None,
+        "安装 a13n-harness-ui 后以 `a13n-harness-ui acp` 启动 ACP 服务。",
+        "Install a13n-harness-ui and launch ACP with `a13n-harness-ui acp`.",
+        "https://a13n.dev/docs/a13n-harness-ui/agent-client-protocol/", false),
+    entry("acp-llm-adapter", "acp-llm-adapter", Some("acp-llm-adapter"), &[], None,
+        "用于 DeepSeek、GLM、Groq 等模型的 ACP 适配器；按仓库说明配置模型与密钥。",
+        "ACP adapter for DeepSeek, GLM and Groq models; configure model and API key per repository instructions.",
+        "https://github.com/euri10/acp-llm-adapter", true),
+    entry("agentpark", "AgentPark", None, &[], None,
+        "在 AgentPark 项目目录运行 `python -m src.cli acp` 启动 ACP 服务。",
+        "Run `python -m src.cli acp` from the AgentPark project directory.",
+        "https://github.com/GShenLin/AgentPark/blob/main/docs/agentpark-acp.en.md", false),
+    entry("agentpool", "AgentPool", None, &[], None,
+        "按官方 ACP 集成指南配置 AgentPool 后再连接。",
+        "Configure AgentPool following the official ACP integration guide.",
+        "https://phil65.github.io/agentpool/advanced/acp-integration/", false),
+    entry("ante", "Ante", Some("ante"), &["acp"], None,
+        "安装 Ante 后运行 `ante acp`。",
+        "Install Ante and run `ante acp`.",
+        "https://github.com/AntigmaLabs/ante/tree/main/ante-acp", false),
+    entry("augment", "Augment Code", Some("auggie"), &["--acp"], None,
+        "安装 Auggie CLI 后运行 `auggie --acp`，并先完成登录。",
+        "Install the Auggie CLI, sign in, and run `auggie --acp`.",
+        "https://docs.augmentcode.com/cli/acp", false),
+    entry("autodev", "AutoDev", None, &[], None,
+        "按项目仓库说明启用 ACP 支持。",
+        "Enable ACP support following the project repository instructions.",
+        "https://github.com/phodal/auto-dev", false),
+    entry("blackbox", "Blackbox AI", None, &[], None,
+        "按 Blackbox CLI 文档启用 ACP。",
+        "Enable ACP following the Blackbox CLI guide.",
+        "https://docs.blackbox.ai/features/blackbox-cli/introduction", false),
+    entry("bub", "Bub", Some("bub-acp-server"), &[], None,
+        "安装 `bub-acp-server` 适配器后按说明启动。",
+        "Install the `bub-acp-server` adapter and start it per its docs.",
+        "https://github.com/bubbuild/bub-contrib/tree/main/packages/bub-acp-server", true),
+    entry("claude", "Claude Agent SDK", Some("claude-agent-acp"), &[], Some("npm i -g @agentclientprotocol/claude-agent-acp"),
+        "安装官方 `claude-agent-acp` 适配器并配置 Claude 凭据后启动。",
+        "Install the official `claude-agent-acp` adapter and configure Claude credentials.",
+        "https://github.com/zed-industries/claude-agent-acp", true),
+    entry("claw", "Claw Orchestrator", None, &[], None,
+        "按官方 ACP 指南配置 Claw Orchestrator。",
+        "Configure Claw Orchestrator following its ACP guide.",
+        "https://github.com/Enderfga/claw-orchestrator/blob/main/skills/references/acp.md", false),
+    entry("cline", "Cline", None, &[], None,
+        "按 Cline CLI 文档启用 ACP 接入。",
+        "Enable ACP following the Cline CLI setup guide.",
+        "https://cline.bot/cli", false),
+    entry("code-assistant", "Code Assistant", None, &[], None,
+        "按项目配置指南启用 ACP。",
+        "Enable ACP following the project configuration guide.",
+        "https://github.com/stippi/code-assistant?tab=readme-ov-file#configuration", false),
+    entry("codex", "Codex CLI", Some("codex-acp"), &[], Some("npm i -g @agentclientprotocol/codex-acp"),
+        "Codex 需要官方 ACP 适配器：先运行 `npm i -g @agentclientprotocol/codex-acp`，再执行 `codex login` 登录。",
+        "Codex requires the official ACP adapter: run `npm i -g @agentclientprotocol/codex-acp`, then `codex login`.",
+        "https://github.com/agentclientprotocol/codex-acp", true),
+    entry("command-code", "Command Code", Some("cmd"), &["acp"], None,
+        "安装 Command Code 后运行 `cmd acp`。",
+        "Install Command Code and run `cmd acp`.",
+        "https://commandcode.ai/docs/acp", false),
+    entry("construct", "Construct", None, &[], None,
+        "按 Construct 的 ACP Server 文档启动。",
+        "Start Construct following its ACP server setup docs.",
+        "https://github.com/construct-worlds/construct#acp-agent-client-protocol-server", false),
+    entry("crow-cli", "crow-cli", None, &[], None,
+        "按 crow-cli 官网说明接入 ACP。",
+        "Follow the crow-cli website for ACP setup.",
+        "https://crow-ai.dev", false),
+    entry("crumb", "Crumb", None, &[], None,
+        "按 Crumb 的编辑器 ACP 配置说明接入。",
+        "Follow Crumb's editor ACP setup guide.",
+        "https://github.com/elixpo/crumb.elixpo#in-your-editor-agent-client-protocol", false),
+    entry("cuga", "CUGA", Some("cuga-acp"), &[], None,
+        "按 CUGA 的 ACP stdio 示例启动 `cuga-acp`。",
+        "Start `cuga-acp` following the CUGA ACP stdio example.",
+        "https://github.com/cuga-project/cuga-agent/tree/main/docs/examples/acp_stdio", true),
+    entry("cursor", "Cursor", None, &[], None,
+        "按 Cursor CLI 的 ACP 集成指南配置。",
+        "Follow Cursor's CLI ACP integration guide.",
+        "https://cursor.com/docs/cli/acp", false),
+    entry("docker-cagent", "Docker Agent (cagent)", None, &[], None,
+        "使用 `cagent` 以 ACP 方式提供 Agent 配置。",
+        "Serve an agent configuration over ACP using Docker cagent.",
+        "https://docs.docker.com/ai/docker-agent/features/acp/", false),
+    entry("empryo", "Empryo", Some("empryo"), &["acp"], None,
+        "安装 Empryo 后运行 `empryo acp`。",
+        "Install Empryo and run `empryo acp`.",
+        "https://empryo.com/docs/surfaces/acp", false),
+    entry("factory-droid", "Factory Droid", Some("droid"), &[], None,
+        "安装 Droid CLI 并按官方说明启用 ACP。",
+        "Install the Droid CLI and enable ACP per its docs.",
+        "https://factory.ai/product/cli", false),
+    entry("fast-agent", "fast-agent", None, &[], None,
+        "按 fast-agent 的 ACP 文档配置。",
+        "Configure fast-agent following its ACP guide.",
+        "https://fast-agent.ai/acp", false),
+    entry("fount", "fount", None, &[], None,
+        "按 fount 仓库说明启用 ACP。",
+        "Follow the fount repository for ACP setup.",
+        "https://github.com/steve02081504/fount", false),
+    entry("gemini", "Gemini CLI", Some("gemini"), &["--acp"], Some("npm i -g @google/gemini-cli"),
+        "安装 Gemini CLI 并完成登录（如 `gemini auth login`），然后以 `gemini --acp` 启动。",
+        "Install Gemini CLI, authenticate (e.g. `gemini auth login`), then launch `gemini --acp`.",
+        "https://geminicli.com/docs/cli/acp-mode/", false),
+    entry("github-copilot", "GitHub Copilot CLI", Some("copilot"), &["--acp", "--stdio"], Some("npm i -g @github/copilot"),
+        "安装 GitHub Copilot CLI 并登录，然后运行 `copilot --acp --stdio`（public preview）。",
+        "Install and sign in to GitHub Copilot CLI, then run `copilot --acp --stdio` (public preview).",
+        "https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server", false),
+    entry("goose", "Goose", None, &[], None,
+        "按 Goose 的 ACP Client 指南配置。",
+        "Configure Goose following its ACP client guide.",
+        "https://block.github.io/goose/docs/guides/acp-clients", false),
+    entry("grok", "Grok Build", Some("grok"), &["agent", "stdio"], None,
+        "安装 Grok CLI 后运行 `grok agent stdio`。",
+        "Install the Grok CLI and run `grok agent stdio`.",
+        "https://docs.grok.com/build/cli/headless-scripting#acp", false),
+    entry("hermes", "Hermes Agent", Some("hermes"), &["acp"], None,
+        "安装 Hermes Agent 后运行 `hermes acp`。",
+        "Install Hermes Agent and run `hermes acp`.",
+        "https://hermes-agent.nousresearch.com/docs/user-guide/features/acp", false),
+    entry("imagera", "Imagera Code", Some("imagera-code"), &["acp"], None,
+        "安装 Imagera Code 后运行 `imagera-code acp`。",
+        "Install Imagera Code and run `imagera-code acp`.",
+        "https://imagera.ai/code", false),
+    entry("inferpal", "Inferpal", Some("Inferpal.Host"), &["--acp"], None,
+        "运行 `Inferpal.Host --acp`。",
+        "Run `Inferpal.Host --acp`.",
+        "https://github.com/EstaxNet/Inferpal/blob/master/docs/acp.md", false),
+    entry("junie", "Junie by JetBrains", Some("junie"), &["--acp", "true"], None,
+        "安装 Junie CLI 后运行 `junie --acp true`。",
+        "Install the Junie CLI and run `junie --acp true`.",
+        "https://junie.jetbrains.com/docs/junie-cli-acp.html", false),
+    entry("kaagum", "Kaagum", None, &[], None,
+        "按 Kaagum 项目指南启用 ACP。",
+        "Follow the Kaagum project guide for ACP.",
+        "https://git.systemreboot.net/kaagum/about/", false),
+    entry("kimi", "Kimi CLI", Some("kimi"), &["acp"], None,
+        "安装 Kimi CLI 并登录，然后运行 `kimi acp`。",
+        "Install and sign in to Kimi CLI, then run `kimi acp`.",
+        "https://moonshotai.github.io/kimi-code/en/reference/kimi-acp.html", false),
+    entry("kiro", "Kiro CLI", Some("kiro-cli"), &["acp"], None,
+        "安装 Kiro CLI 后运行 `kiro-cli acp`。",
+        "Install Kiro CLI and run `kiro-cli acp`.",
+        "https://kiro.dev/docs/cli/acp/", false),
+    entry("localharness", "localharness", None, &[], None,
+        "按 localharness Quickstart 启动 ACP。",
+        "Follow the localharness Quickstart to start ACP.",
+        "https://github.com/compusophy/localharness#quickstart", false),
+    entry("mercury", "Mercury CLI", Some("mercury"), &["acp"], None,
+        "安装 Mercury CLI 后运行 `mercury acp`。",
+        "Install Mercury CLI and run `mercury acp`.",
+        "https://github.com/Whq02/MercuryCLI/blob/main/docs/AUTOMATION.md", false),
+    entry("minion-code", "Minion Code", Some("mcode"), &["acp"], None,
+        "安装 Minion Code 后运行 `mcode acp`。",
+        "Install Minion Code and run `mcode acp`.",
+        "https://github.com/femto/minion-code", false),
+    entry("mistral-vibe", "Mistral Vibe", Some("vibe-acp"), &[], None,
+        "安装 Mistral Vibe 的 `vibe-acp` 适配器并登录。",
+        "Install the `vibe-acp` adapter from Mistral Vibe and sign in.",
+        "https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides", true),
+    entry("muse-spark", "Muse Spark Code", None, &[], None,
+        "按社区 ACP 指南配置 Muse Spark Code。",
+        "Configure Muse Spark Code following the community ACP guide.",
+        "https://github.com/RandyNorthrup/muse-spark-code/blob/main/docs/acp.md", false),
+    entry("nodecode", "Nodecode", Some("nodecode"), &["acp"], None,
+        "安装 Nodecode 后运行 `nodecode acp`。",
+        "Install Nodecode and run `nodecode acp`.",
+        "https://nodecode.ai/docs/acp", false),
+    entry("octomind", "Octomind", Some("octomind"), &["acp"], None,
+        "安装 Octomind 后运行 `octomind acp`。",
+        "Install Octomind and run `octomind acp`.",
+        "https://github.com/muvon/octomind/blob/master/doc/integration/02-acp-protocol.md", false),
+    entry("openclaw", "OpenClaw", Some("openclaw"), &["acp"], None,
+        "通过 `openclaw acp` 网关桥接启用 ACP。",
+        "Use the `openclaw acp` gateway bridge.",
+        "https://docs.openclaw.ai/cli/acp", false),
+    entry("opencode", "OpenCode", Some("opencode"), &["acp"], None,
+        "安装 OpenCode 后先运行 `opencode auth login` 完成认证，再以 `opencode acp` 启动。",
+        "Install OpenCode, run `opencode auth login`, then launch `opencode acp`.",
+        "https://opencode.ai/docs/cli/acp/", false),
+    entry("openhands", "OpenHands", Some("openhands"), &["acp"], None,
+        "安装 OpenHands 后运行 `openhands acp`。",
+        "Install OpenHands and run `openhands acp`.",
+        "https://docs.openhands.dev/openhands/usage/run-openhands/acp", false),
+    entry("pi", "Pi", Some("pi-acp"), &[], None,
+        "安装 `pi-acp` 适配器后按说明启动。",
+        "Install the `pi-acp` adapter and start it per its docs.",
+        "https://github.com/svkozak/pi-acp", true),
+    entry("pi-n", "Piⁿ", Some("pi-n-acp"), &[], None,
+        "在 Piⁿ 中启用 ACP 访问后运行 `pi-n-acp`。",
+        "Enable ACP access in Piⁿ and run `pi-n-acp`.",
+        "https://github.com/zhexusun10/Pi-n/blob/main/docs/t3-code.md", true),
+    entry("plurnk", "Plurnk", Some("plurnk"), &["acp"], None,
+        "安装 Plurnk 后运行 `plurnk acp`。",
+        "Install Plurnk and run `plurnk acp`.",
+        "https://github.com/plurnk/plurnk-service/blob/main/plurnk-acp/README.md", false),
+    entry("poolside", "Poolside", Some("pool"), &["acp"], None,
+        "安装 Poolside CLI 后运行 `pool acp`。",
+        "Install the Poolside CLI and run `pool acp`.",
+        "https://github.com/poolsideai/pool", false),
+    entry("qoder", "Qoder CLI", Some("qoder"), &["--acp"], None,
+        "安装 Qoder CLI 后运行 `qoder --acp`。",
+        "Install Qoder CLI and run `qoder --acp`.",
+        "https://docs.qoder.com/cli/acp", false),
+    entry("qwen", "Qwen Code", None, &[], None,
+        "按 Qwen Code 的编辑器 ACP 集成文档配置。",
+        "Follow Qwen Code's editor ACP integration docs.",
+        "https://qwenlm.github.io/qwen-code-docs/en/users/integration-zed/", false),
+    entry("raven", "Raven", Some("raven"), &["acp"], None,
+        "安装 Raven 后运行 `raven acp`。",
+        "Install Raven and run `raven acp`.",
+        "https://evermind-ai.github.io/Raven/agent-protocols/", false),
+    entry("raxol", "Raxol", Some("raxol"), &["acp"], None,
+        "安装 Raxol 后运行 `raxol acp`。",
+        "Install Raxol and run `raxol acp`.",
+        "https://github.com/DROOdotFOO/raxol/blob/main/docs/features/CODING_AGENT.md", false),
+    entry("sigit", "siGit Code", Some("sigit"), &["--acp"], None,
+        "以 `sigit --acp` 启动 siGit Code。",
+        "Start siGit Code with `sigit --acp`.",
+        "https://github.com/getsigit/sigit", false),
+    entry("stakpak", "Stakpak", None, &[], None,
+        "按 Stakpak 的 ACP 文档配置。",
+        "Configure Stakpak following its ACP guide.",
+        "https://github.com/stakpak/agent?tab=readme-ov-file#agent-client-protocol-acp", false),
+    entry("stdio-bus", "stdio Bus", None, &[], None,
+        "按 stdio Bus 仓库说明接入 ACP。",
+        "Follow the stdio Bus repository for ACP setup.",
+        "https://github.com/stdiobus/stdiobus", false),
+    entry("vt-code", "VT Code", None, &[], None,
+        "按 VT Code 的 ACP 集成文档配置。",
+        "Follow VT Code's ACP integration docs.",
+        "https://github.com/vinhnx/vtcode/blob/main/README.md#zed-ide-integration-agent-client-protocol", false),
+    entry("workbuddy", "WorkBuddy Code", Some("codebuddy"), &["--acp"], Some("npm i -g @tencent-ai/codebuddy-code"),
+        "安装 WorkBuddy / CodeBuddy Code CLI（`npm i -g @tencent-ai/codebuddy-code`），运行 `codebuddy` 完成登录（或配置 `CODEBUDDY_API_KEY`），然后通过 `codebuddy --acp` 启动 ACP 服务。",
+        "Install the WorkBuddy / CodeBuddy Code CLI (`npm i -g @tencent-ai/codebuddy-code`), sign in with `codebuddy` (or set `CODEBUDDY_API_KEY`), then start ACP with `codebuddy --acp`.",
+        "https://www.codebuddy.cn/docs/cli/acp", false),
+    entry("wrongstack", "WrongStack", Some("wstack"), &["acp"], None,
+        "安装 WrongStack 后运行 `wstack acp`。",
+        "Install WrongStack and run `wstack acp`.",
+        "https://github.com/WrongStack/WrongStack/blob/main/docs/acp-editor-integration.md", false),
+    entry("zencode", "ZenCODE", Some("zen"), &["--acp"], None,
+        "安装 ZenCODE 后运行 `zen --acp`。",
+        "Install ZenCODE and run `zen --acp`.",
+        "https://github.com/gerardogrisolini/ZenCODE/blob/main/Docs/xcode.md", false),
+    entry("zycode", "zycode", Some("pi-agent-cli-lc"), &[], None,
+        "运行 `pi-agent-cli-lc` 启动 zycode 的 ACP Agent。",
+        "Run `pi-agent-cli-lc` to start the zycode ACP agent.",
+        "https://zycode.dev", false),
+];
+
+pub fn spec(id: &str) -> Option<&'static AcpSpec> {
+    let id = id.trim().to_ascii_lowercase();
+    // Accept the names used by the ACP Registry and earlier WorkBuddy
+    // configurations so saved settings keep resolving after the rename.
+    let canonical = match id.as_str() {
+        "codebuddy" | "codebuddy-code" => "workbuddy",
+        _ => id.as_str(),
+    };
+    CATALOG.iter().find(|item| item.id == canonical)
+}
+
+/// Full ACP launch command shown in the UI (e.g. `opencode acp`).
+pub fn launch_command(spec: &AcpSpec) -> String {
+    match spec.exec {
+        Some(exec) if spec.args.is_empty() => exec.to_string(),
+        Some(exec) => format!("{exec} {}", spec.args.join(" ")),
+        None => String::new(),
+    }
+}
+
+/// Cached paths discovered through login-shell PATH by [`detect`].
+static DETECTED_PATHS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+
+/// Returns the resolved executable path for an ACP spec, including paths
+/// discovered through the login shell by [`detect`].
+pub fn executable_path(spec: &AcpSpec) -> Option<PathBuf> {
+    if let Some(path) = find_in_path(spec.exec?) {
+        return Some(path);
+    }
+    DETECTED_PATHS
+        .get()
+        .and_then(|cache| cache.lock().ok())
+        .and_then(|cache| cache.get(spec.id).cloned())
+        .filter(|path| path.is_file())
+}
+
+/// On Windows, bare `cmd` resolves to the system `cmd.exe` shell, which is not
+/// the Command Code CLI. Skip that shell binary so it is never misdetected.
+fn is_system_cmd_shell(exec: &str, candidate: &Path) -> bool {
+    cfg!(windows)
+        && exec.eq_ignore_ascii_case("cmd")
+        && candidate
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|file| file.eq_ignore_ascii_case("cmd.exe"))
+}
+
+/// Well-known global package-manager bin directories that may not be present
+/// in the app process PATH (for example when npm's global prefix was never
+/// added to the Windows user PATH).
+fn extra_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if cfg!(windows) {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local = PathBuf::from(local);
+            dirs.push(local.join("pnpm"));
+            dirs.push(local.join("Yarn").join("bin"));
+            dirs.push(local.join("Programs").join("bun").join("bin"));
+            dirs.push(local.join("Volta").join("bin"));
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let profile = PathBuf::from(profile);
+            dirs.push(profile.join(".bun").join("bin"));
+            dirs.push(profile.join(".cargo").join("bin"));
+            dirs.push(profile.join(".local").join("bin"));
+        }
+        if let Some(symlink) = std::env::var_os("NVM_SYMLINK") {
+            dirs.push(PathBuf::from(symlink));
+        }
+        if let Some(nvm_home) = std::env::var_os("NVM_HOME") {
+            let nvm_home = PathBuf::from(nvm_home);
+            if let Ok(entries) = std::fs::read_dir(&nvm_home) {
+                for entry in entries.flatten() {
+                    let dir = entry.path();
+                    if dir.is_dir() {
+                        dirs.push(dir);
+                    }
+                }
+            }
+        }
+    } else {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            dirs.push(home.join(".local").join("bin"));
+            dirs.push(home.join(".local").join("share").join("pnpm"));
+            dirs.push(home.join("Library").join("pnpm"));
+            dirs.push(home.join(".npm-global").join("bin"));
+            dirs.push(home.join(".bun").join("bin"));
+            dirs.push(home.join(".cargo").join("bin"));
+            dirs.push(home.join(".volta").join("bin"));
+            dirs.push(home.join(".yarn").join("bin"));
+            push_node_manager_dirs(&mut dirs, &home);
+        }
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    dirs
+}
+
+/// Add Node version-manager bin directories (nvm, fnm, asdf, mise, nodenv)
+/// where globally installed npm CLIs often live without being on the app PATH.
+#[cfg_attr(windows, allow(dead_code))]
+fn push_node_manager_dirs(dirs: &mut Vec<PathBuf>, home: &Path) {
+    let layouts: [(&str, &str); 6] = [
+        (".nvm/versions/node", "bin"),
+        (".fnm/node-versions", "installation/bin"),
+        (".local/share/fnm/node-versions", "installation/bin"),
+        (".asdf/installs/nodejs", "bin"),
+        (".local/share/mise/installs/node", "bin"),
+        (".nodenv/versions", "bin"),
+    ];
+    for (root, bin_suffix) in layouts {
+        let Ok(entries) = std::fs::read_dir(home.join(root)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path().join(bin_suffix);
+            if dir.is_dir() {
+                dirs.push(dir);
+            }
+        }
+    }
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let extra_exts: &[&str] = if cfg!(windows) {
+        &["exe", "cmd", "bat", "com"]
+    } else {
+        &[""]
+    };
+    let dirs = std::env::split_paths(&path_var).chain(extra_search_dirs());
+    for dir in dirs {
+        for ext in extra_exts {
+            let candidate = if ext.is_empty() {
+                dir.join(name)
+            } else {
+                dir.join(format!("{name}.{ext}"))
+            };
+            if candidate.is_file()
+                && has_runnable_extension(&candidate)
+                && !is_system_cmd_shell(name, &candidate)
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// On Windows, skip npm's extensionless POSIX shell shim and only accept
+/// binaries or batch scripts that `Command` can launch directly.
+fn has_runnable_extension(path: &Path) -> bool {
+    if cfg!(windows) {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "exe" | "cmd" | "bat" | "com"
+                )
+            })
+    } else {
+        true
+    }
+}
+
+/// Builds the agent list shown in the settings UI, enriched with setup info.
+pub fn detect() -> Vec<AgentInfo> {
+    let mut paths: Vec<Option<PathBuf>> = CATALOG
+        .iter()
+        .map(|item| executable_path(item))
+        .collect();
+    // Resolve shell-only installs (nvm, fnm, Homebrew, etc.) in one shell call
+    // instead of spawning a shell per catalog entry.
+    let missing_names: Vec<&str> = CATALOG
+        .iter()
+        .zip(paths.iter())
+        .filter(|(_, path)| path.is_none())
+        .filter_map(|(item, _)| item.exec)
+        .collect();
+    if !missing_names.is_empty() {
+        #[cfg(windows)]
+        let script = missing_names
+            .iter()
+            .map(|name| format!("where {name} 2>nul"))
+            .collect::<Vec<_>>()
+            .join(" & ");
+        #[cfg(not(windows))]
+        let script = missing_names
+            .iter()
+            .map(|name| format!("{name}=$(command -v {name} 2>/dev/null || true); [ -n \"${name}\" ] && printf '%s\\n' \"${name}\""))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut command;
+        #[cfg(windows)]
+        {
+            command = Command::new("cmd.exe");
+            command.args(["/D", "/C", script.as_str()]);
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(not(windows))]
+        {
+            // Prefer the user's login shell so PATH entries configured in
+            // ~/.zprofile or ~/.profile are visible, but fall back to a POSIX
+            // shell when the configured shell uses a different syntax (fish).
+            let shell = std::env::var_os("SHELL")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            !matches!(name, "fish" | "csh" | "tcsh")
+                        })
+                })
+                .unwrap_or_else(|| PathBuf::from("sh"));
+            command = Command::new(shell);
+            command.args(["-lc", script.as_str()]);
+        }
+        if let Ok(output) = command.output() {
+            let found: Vec<PathBuf> = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(PathBuf::from)
+                .filter(|path| path.is_file() && has_runnable_extension(path))
+                .collect();
+            for (item, slot) in CATALOG.iter().zip(paths.iter_mut()) {
+                if slot.is_none() {
+                    if let Some(name) = item.exec {
+                        *slot = found
+                            .iter()
+                            .find(|path| {
+                                path.file_stem()
+                                    .and_then(|stem| stem.to_str())
+                                    .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
+                                    && !is_system_cmd_shell(name, path)
+                            })
+                            .cloned();
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut cache) = DETECTED_PATHS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        cache.clear();
+        for (item, path) in CATALOG.iter().zip(paths.iter()) {
+            if let Some(path) = path {
+                cache.insert(item.id.to_string(), path.clone());
+            }
+        }
+    }
+    CATALOG
+        .iter()
+        .zip(paths)
+        .map(|(item, path)| AgentInfo {
+            id: item.id.to_string(),
+            name: item.name.to_string(),
+            available: path.is_some(),
+            path: path.map(|path| path.to_string_lossy().to_string()),
+            launch_command: launch_command(item),
+            install_command: item.install.map(str::to_string),
+            setup_zh: item.setup_zh.to_string(),
+            setup_en: item.setup_en.to_string(),
+            docs_url: item.docs.to_string(),
+            adapter: item.adapter,
+        })
+        .collect()
+}
+
+/// Builds the child PATH so npm launchers whose shebang is `#!/usr/bin/env
+/// node` can still find `node` when the desktop app was started with a minimal
+/// GUI PATH (common on macOS/Linux, and for nvm/fnm installations).
+fn agent_path(exec: &Path) -> Option<String> {
+    let mut entries = Vec::new();
+    if let Some(parent) = exec.parent() {
+        entries.push(parent.to_path_buf());
+    }
+    entries.extend(extra_search_dirs().into_iter().filter(|dir| dir.is_dir()));
+    entries.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let mut seen = std::collections::HashSet::new();
+    entries.retain(|path| !path.as_os_str().is_empty() && seen.insert(path.clone()));
+    std::env::join_paths(entries)
+        .ok()
+        .map(|joined| joined.to_string_lossy().into_owned())
+}
+
+/// Environment overrides required by the app's proxy settings, passed to the
+/// ACP child process via `AcpAgentConfig::envs`.
+fn agent_env(exec: &Path) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    if let Some(path) = agent_path(exec) {
+        env.insert("PATH".to_string(), path);
+    }
+    let proxy_vars = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ];
+    let no_proxy_vars = ["NO_PROXY", "no_proxy"];
+    if crate::proxy::enabled() {
+        if let Some(url) = crate::proxy::url() {
+            for name in proxy_vars {
+                env.insert(name.to_string(), url.clone());
+            }
+            for name in no_proxy_vars {
+                env.insert(name.to_string(), "localhost,127.0.0.1,::1".to_string());
+            }
+        }
+    } else {
+        // ACP's process config only sets env vars; empty values bypass any
+        // system proxy inherited from the host environment.
+        for name in proxy_vars.iter().chain(no_proxy_vars.iter()) {
+            env.insert((*name).to_string(), String::new());
+        }
+    }
+    env
+}
+
+/// Result of one ACP prompt turn.
+#[derive(Debug, Clone, Default)]
+pub struct AcpOutcome {
+    pub output: String,
+    pub error: String,
+    pub succeeded: bool,
+}
+
+fn acp_error(error: agent_client_protocol::Error) -> String {
+    t_args("ai.error.acp_failed", &[error.to_string()])
+}
+
+fn text_from_chunk(chunk: &agent_client_protocol::v1::schema::ContentChunk) -> Option<String> {
+    match &chunk.content {
+        ContentBlock::Text(text) => Some(text.text.clone()),
+        _ => None,
+    }
+}
+
+/// Aborts a spawned helper task when dropped, so a timed-out or cancelled
+/// session never leaves a task holding a connection clone alive.
+struct TaskGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Runs an ACP session against `spec_id`: initialize -> session/new ->
+/// optional model config -> prompt, collecting streamed agent text.
+async fn run_session(
+    spec: &AcpSpec,
+    model: &str,
+    prompt: &str,
+    cwd: &Path,
+    timeout: Duration,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<AcpOutcome, String> {
+    let exec = executable_path(spec)
+        .ok_or_else(|| t_args("ai.error.acp_not_installed", &[launch_command(spec)]))?;
+    let env = agent_env(&exec);
+    let config = AcpAgentConfig::new(exec)
+        .args(spec.args.iter().copied())
+        .envs(env);
+    let agent = AcpAgent::new(config);
+    let output = Arc::new(Mutex::new(String::new()));
+    let output_for_notification = Arc::clone(&output);
+    let cancel_for_permission = cancel.clone();
+    let cancel_for_session = cancel.clone();
+
+    let result = tokio::time::timeout(timeout, async {
+        Client
+            .v1()
+            .on_receive_notification(
+                async move |notification: SessionNotification, _cx| {
+                    if let SessionUpdate::AgentMessageChunk(chunk) = &notification.update {
+                        if let Some(text) = text_from_chunk(chunk) {
+                            if let Ok(mut buffer) = output_for_notification.lock() {
+                                buffer.push_str(&text);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_request(
+                async move |request: RequestPermissionRequest, responder, _connection| {
+                    let cancelled = cancel_for_permission
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::SeqCst));
+                    let allow = if cancelled {
+                        None
+                    } else {
+                        [PermissionOptionKind::AllowOnce, PermissionOptionKind::AllowAlways]
+                            .iter()
+                            .find_map(|kind| {
+                                request
+                                    .options
+                                    .iter()
+                                    .find(|option| option.kind == *kind)
+                                    .map(|option| option.option_id.clone())
+                            })
+                    };
+                    let outcome = match allow {
+                        Some(id) => RequestPermissionOutcome::Selected(
+                            SelectedPermissionOutcome::new(id),
+                        ),
+                        None => RequestPermissionOutcome::Cancelled,
+                    };
+                    responder.respond(RequestPermissionResponse::new(outcome))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(agent, |connection: ConnectionTo<agent_client_protocol::Agent>| async move {
+                let _init = connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await
+                    ?;
+                let session = connection
+                    .send_request(NewSessionRequest::new(cwd.to_path_buf()))
+                    .block_task()
+                    .await
+                    ?;
+                let session_id = session.session_id.clone();
+
+                let model_config_id = session.config_options.as_ref().and_then(|options| {
+                    options.iter().find_map(|option| {
+                        let is_model = option.category == Some(SessionConfigOptionCategory::Model)
+                            || option.id.0.as_ref() == "model";
+                        if is_model && matches!(option.kind, SessionConfigKind::Select(_)) {
+                            Some(option.id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if let (Some(config_id), true) = (model_config_id, !model.trim().is_empty()) {
+                    let _ = connection
+                        .send_request(SetSessionConfigOptionRequest::new(
+                            session_id.clone(),
+                            config_id,
+                            model.trim(),
+                        ))
+                        .block_task()
+                        .await;
+                }
+
+                let _watcher_guard = TaskGuard(cancel_for_session.as_ref().map(|flag| {
+                    let conn = connection.clone();
+                    let flag = Arc::clone(flag);
+                    let sid = session_id.clone();
+                    tokio::spawn(async move {
+                        while !flag.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        let _ = conn.send_notification(CancelNotification::new(sid));
+                    })
+                }));
+
+                let response = connection
+                    .send_request(PromptRequest::new(
+                        session_id,
+                        vec![ContentBlock::Text(TextContent::new(prompt.to_string()))],
+                    ))
+                    .block_task()
+                    .await?;
+
+                Ok(response)
+            })
+            .await
+            .map_err(acp_error)
+    })
+    .await;
+
+    let text = output.lock().map(|buffer| buffer.clone()).unwrap_or_default();
+    match result {
+        Ok(Ok(response)) => {
+            if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst))
+                || response.stop_reason == agent_client_protocol::v1::schema::StopReason::Cancelled
+            {
+                return Ok(AcpOutcome {
+                    output: text,
+                    error: String::new(),
+                    succeeded: false,
+                });
+            }
+            Ok(AcpOutcome {
+                output: text,
+                error: String::new(),
+                succeeded: true,
+            })
+        }
+        Ok(Err(error)) => Ok(AcpOutcome {
+            output: text,
+            error,
+            succeeded: false,
+        }),
+        Err(_) => Ok(AcpOutcome {
+            output: text,
+            error: super_todo_core::t("ai.error.timeout").to_string(),
+            succeeded: false,
+        }),
+    }
+}
+
+/// Parses an agent-reported credit multiplier (for example `x0.29 credits`,
+/// `×0.5`, or `Fast · x0.21`) into a compact badge plus the description with
+/// the multiplier wording removed. Ordinary descriptions return `None`.
+fn parse_credit_multiplier(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let mut search_from = 0;
+    while let Some(rel) = trimmed[search_from..].find(['x', 'X', '×']) {
+        let start = search_from + rel;
+        let prev_ok = trimmed[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+        if !prev_ok {
+            search_from = start + 1;
+            continue;
+        }
+        let marker_len = trimmed[start..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        let mut idx = start + marker_len;
+        idx += trimmed[idx..].len() - trimmed[idx..].trim_start().len();
+        let number_len = trimmed[idx..]
+            .char_indices()
+            .take_while(|(_, ch)| ch.is_ascii_digit() || *ch == '.')
+            .map(|(offset, ch)| offset + ch.len_utf8())
+            .last()
+            .unwrap_or(0);
+        let number = trimmed[idx..idx + number_len].trim_end_matches('.');
+        if number.is_empty() || !number.chars().any(|ch| ch.is_ascii_digit()) {
+            search_from = start + 1;
+            continue;
+        }
+        let mut end = idx + number_len;
+        let after = trimmed[end..].trim_start();
+        let after_ws = trimmed[end..].len() - after.len();
+        for unit in ["credits", "credit", "倍率", "倍"] {
+            if let Some(tail) = after.strip_prefix(unit) {
+                let unit_end = end + after_ws + unit.len();
+                let boundary_ok = unit.is_ascii()
+                    && tail
+                        .chars()
+                        .next()
+                        .is_none_or(|ch| !ch.is_alphanumeric())
+                    || !unit.is_ascii();
+                if boundary_ok {
+                    end = unit_end;
+                    break;
+                }
+            }
+        }
+        let is_separator =
+            |ch: char| ch.is_whitespace() || matches!(ch, '·' | '|' | '•' | ',' | '，' | ';' | '；' | '-' | '(' | '[' | ')' | ']');
+        let before = trimmed[..start].trim_end_matches(is_separator);
+        let after = trimmed[end..].trim_start_matches(is_separator);
+        let cleaned = if before.is_empty() {
+            after.to_string()
+        } else if after.is_empty() {
+            before.to_string()
+        } else {
+            format!("{before} {after}")
+        };
+        return Some((format!("×{number}"), cleaned.trim().to_string()));
+    }
+    // Suffix form, as used by GitHub Copilot's `copilotUsage`: `1x`, `0.33x`.
+    for (marker_start, marker) in trimmed.char_indices() {
+        if !matches!(marker, 'x' | 'X' | '×') {
+            continue;
+        }
+        let Some(prev) = trimmed[..marker_start].chars().next_back() else {
+            continue;
+        };
+        if !prev.is_ascii_digit() {
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut number_start = marker_start;
+        while number_start > 0 && matches!(bytes[number_start - 1], b'0'..=b'9' | b'.') {
+            number_start -= 1;
+        }
+        let number = trimmed[number_start..marker_start].trim_matches('.');
+        if number.is_empty() || !number.chars().any(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        let before_ok = trimmed[..number_start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+        if !before_ok {
+            continue;
+        }
+        let marker_end = marker_start + marker.len_utf8();
+        let end = consume_credit_unit(trimmed, marker_end);
+        let after = trimmed[end..].trim_start();
+        let suffix_ok = end > marker_end
+            || after.is_empty()
+            || after
+                .chars()
+                .next()
+                .is_some_and(|ch| is_multiplier_separator(ch) && !ch.is_whitespace());
+        if !suffix_ok {
+            continue;
+        }
+        let before = trimmed[..number_start].trim_end_matches(is_multiplier_separator);
+        let after = trimmed[end..].trim_start_matches(is_multiplier_separator);
+        let cleaned = if before.is_empty() {
+            after.to_string()
+        } else if after.is_empty() {
+            before.to_string()
+        } else {
+            format!("{before} {after}")
+        };
+        return Some((format!("×{number}"), cleaned.trim().to_string()));
+    }
+    None
+}
+
+fn is_multiplier_separator(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '·' | '|' | '•' | ',' | '，' | ';' | '；' | '-' | '(' | '[' | ')' | ']'
+        )
+}
+
+fn consume_credit_unit(trimmed: &str, from: usize) -> usize {
+    let after = trimmed[from..].trim_start();
+    let whitespace = trimmed[from..].len() - after.len();
+    for unit in ["credits", "credit", "倍率", "倍"] {
+        if let Some(tail) = after.strip_prefix(unit) {
+            let boundary_ok = unit.is_ascii()
+                && tail
+                    .chars()
+                    .next()
+                    .is_none_or(|ch| !ch.is_alphanumeric())
+                || !unit.is_ascii();
+            if boundary_ok {
+                return from + whitespace + unit.len();
+            }
+        }
+    }
+    from
+}
+
+fn normalize_multiplier(raw: &str) -> Option<String> {
+    parse_credit_multiplier(raw).map(|(badge, _)| badge)
+}
+
+fn multiplier_from_meta(meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    const PREFERRED: &[&str] = &["credits", "copilotUsage", "multiplier", "usage", "rate"];
+    for key in PREFERRED {
+        if let Some(value) = meta.get(*key) {
+            let badge = match value {
+                serde_json::Value::String(text) => normalize_multiplier(text),
+                serde_json::Value::Number(number) => normalize_multiplier(&format!("x{number}")),
+                _ => None,
+            };
+            if badge.is_some() {
+                return badge;
+            }
+        }
+    }
+    meta.values().find_map(|value| match value {
+        serde_json::Value::String(text) => normalize_multiplier(text),
+        _ => None,
+    })
+}
+
+fn model_option_from_entry(
+    entry: agent_client_protocol::v1::schema::SessionConfigSelectOption,
+) -> ModelOption {
+    let name = entry.name;
+    let mut description = entry
+        .description
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let mut credits = entry
+        .meta
+        .as_ref()
+        .and_then(multiplier_from_meta);
+    if let Some(raw) = description.as_deref() {
+        if let Some((badge, cleaned)) = parse_credit_multiplier(raw) {
+            credits.get_or_insert(badge);
+            description = if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            };
+        }
+    }
+    let description = description.filter(|text| !text.eq_ignore_ascii_case(name.trim()));
+    ModelOption {
+        id: entry.value.to_string(),
+        name,
+        description,
+        credits,
+    }
+}
+
+/// Queries the agent's available models through ACP `session/new` config options.
+pub async fn fetch_models(
+    spec_id: &str,
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<Vec<ModelOption>, String> {
+    let Some(spec) = spec(spec_id) else {
+        return Ok(Vec::new());
+    };
+    if executable_path(spec).is_none() {
+        return Ok(Vec::new());
+    }
+    let exec = executable_path(spec)
+        .ok_or_else(|| t_args("ai.error.acp_not_installed", &[launch_command(spec)]))?;
+    let env = agent_env(&exec);
+    let agent = AcpAgent::new(
+        AcpAgentConfig::new(exec)
+            .args(spec.args.iter().copied())
+            .envs(env),
+    );
+    tokio::time::timeout(timeout, async {
+        Client
+            .v1()
+            .connect_with(
+                agent,
+                |connection: ConnectionTo<agent_client_protocol::Agent>| async move {
+                    let _init = connection
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await
+                        ?;
+                    let session = connection
+                        .send_request(NewSessionRequest::new(cwd.to_path_buf()))
+                        .block_task()
+                        .await
+                        ?;
+                    let mut models = Vec::new();
+                    if let Some(options) = session.config_options {
+                        for option in options {
+                            let is_model =
+                                option.category == Some(SessionConfigOptionCategory::Model)
+                                    || option.id.0.as_ref() == "model";
+                            if !is_model {
+                                continue;
+                            }
+                            if let SessionConfigKind::Select(select) = option.kind {
+                                let entries = match select.options {
+                                    SessionConfigSelectOptions::Ungrouped(items) => items,
+                                    SessionConfigSelectOptions::Grouped(groups) => groups
+                                        .into_iter()
+                                        .flat_map(|group| group.options)
+                                        .collect(),
+                                    _ => Vec::new(),
+                                };
+                                for entry in entries {
+                                    models.push(model_option_from_entry(entry));
+                                }
+                            }
+                        }
+                    }
+                    Ok(models)
+                },
+            )
+            .await
+            .map_err(acp_error)
+    })
+    .await
+    .unwrap_or_else(|_| Err(super_todo_core::t("ai.error.timeout").to_string()))
+}
+
+/// Executes one prompt via ACP.
+pub async fn run_prompt(
+    spec_id: &str,
+    model: &str,
+    prompt: &str,
+    cwd: &Path,
+    timeout: Duration,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<AcpOutcome, String> {
+    let Some(spec) = spec(spec_id) else {
+        return Ok(AcpOutcome {
+            output: String::new(),
+            error: t_args("ai.error.acp_not_installed", &[spec_id]),
+            succeeded: false,
+        });
+    };
+    if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Ok(AcpOutcome::default());
+    }
+    run_session(spec, model, prompt, cwd, timeout, cancel).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_ids_are_unique_and_sorted() {
+        let mut previous = "";
+        for item in CATALOG {
+            assert!(item.id > previous, "catalog not sorted at {}", item.id);
+            previous = item.id;
+            assert!(!item.name.is_empty());
+            assert!(!item.docs.starts_with("javascript:"));
+        }
+    }
+
+    #[test]
+    fn launch_commands_match_official_directory() {
+        assert_eq!(launch_command(spec("opencode").unwrap()), "opencode acp");
+        assert_eq!(launch_command(spec("codex").unwrap()), "codex-acp");
+        assert_eq!(launch_command(spec("gemini").unwrap()), "gemini --acp");
+        assert_eq!(
+            launch_command(spec("github-copilot").unwrap()),
+            "copilot --acp --stdio"
+        );
+        assert!(spec("opencode").unwrap().adapter == false);
+        assert!(spec("codex").unwrap().adapter);
+        assert!(launch_command(spec("agentpool").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn workbuddy_uses_native_acp_and_registry_aliases() {
+        let workbuddy = spec("workbuddy").unwrap();
+        assert_eq!(launch_command(workbuddy), "codebuddy --acp");
+        assert_eq!(workbuddy.install, Some("npm i -g @tencent-ai/codebuddy-code"));
+        assert_eq!(spec("codebuddy-code").unwrap().id, "workbuddy");
+        assert_eq!(spec("codebuddy").unwrap().id, "workbuddy");
+        assert!(!workbuddy.adapter);
+    }
+
+    #[test]
+    fn unknown_spec_returns_none() {
+        assert!(spec("nonexistent-agent").is_none());
+    }
+
+    #[test]
+    fn model_credit_multiplier_is_normalized() {
+        assert_eq!(normalize_multiplier("x0.29 credits"), Some("×0.29".into()));
+        assert_eq!(normalize_multiplier("X 1.5"), Some("×1.5".into()));
+        assert_eq!(normalize_multiplier("×0.5"), Some("×0.5".into()));
+        assert_eq!(normalize_multiplier("x0.08"), Some("×0.08".into()));
+        assert_eq!(normalize_multiplier("Fast · x0.21"), Some("×0.21".into()));
+        assert_eq!(normalize_multiplier("1x"), Some("×1".into()));
+        assert_eq!(normalize_multiplier("0.33x"), Some("×0.33".into()));
+        assert_eq!(normalize_multiplier("1x credits"), Some("×1".into()));
+        assert_eq!(normalize_multiplier("Fast coding model"), None);
+        assert_eq!(normalize_multiplier("x credits"), None);
+        assert_eq!(normalize_multiplier("1.5x speed"), None);
+        assert_eq!(
+            parse_credit_multiplier("Fast · x0.21"),
+            Some(("×0.21".into(), "Fast".into()))
+        );
+        assert_eq!(
+            parse_credit_multiplier("x0.29 credits"),
+            Some(("×0.29".into(), String::new()))
+        );
+        let meta = serde_json::json!({
+            "copilotUsage": "0.33x",
+            "copilotPriceCategory": "low",
+            "copilotEnablement": "enabled"
+        });
+        assert_eq!(
+            multiplier_from_meta(meta.as_object().unwrap()).as_deref(),
+            Some("×0.33")
+        );
+    }
+
+    #[test]
+    fn child_path_prepends_agent_directory() {
+        let exec = extra_search_dirs()
+            .into_iter()
+            .next()
+            .map(|dir| dir.join("demo-agent"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/demo-agent"));
+        let parent = exec.parent().unwrap().to_path_buf();
+        let path = agent_path(&exec).expect("child PATH");
+        assert_eq!(std::env::split_paths(&path).next().unwrap(), parent);
+    }
+
+    #[test]
+    fn npm_global_bin_is_searched_even_when_missing_from_path() {
+        #[cfg(windows)]
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            assert!(extra_search_dirs().contains(&PathBuf::from(appdata).join("npm")));
+        }
+        #[cfg(not(windows))]
+        {
+            let dirs = extra_search_dirs();
+            assert!(dirs.contains(&PathBuf::from("/usr/local/bin")));
+            if let Some(home) = std::env::var_os("HOME") {
+                let home = PathBuf::from(home);
+                assert!(dirs.contains(&home.join(".local").join("share").join("pnpm")));
+                assert!(dirs.contains(&home.join("Library").join("pnpm")));
+            }
+        }
+    }
+}

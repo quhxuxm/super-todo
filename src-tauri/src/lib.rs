@@ -14,6 +14,8 @@ use tauri_plugin_dialog::DialogExt;
 
 mod agent_config;
 #[cfg(desktop)]
+mod acp;
+#[cfg(desktop)]
 mod ai_actions;
 mod github;
 #[cfg(test)]
@@ -1008,9 +1010,7 @@ async fn ai_install_agent(agent_id: String) -> Result<String, String> {
 async fn ai_list_models(agent_id: String) -> Vec<String> {
     #[cfg(desktop)]
     {
-        tauri::async_runtime::spawn_blocking(move || ai_actions::list_models(&agent_id))
-            .await
-            .unwrap_or_default()
+        ai_actions::list_models(&agent_id).await
     }
     #[cfg(mobile)]
     {
@@ -1023,28 +1023,29 @@ async fn ai_list_models(agent_id: String) -> Vec<String> {
 async fn ai_list_all_models() -> std::collections::HashMap<String, Vec<storage::ModelOption>> {
     #[cfg(desktop)]
     {
-        tauri::async_runtime::spawn_blocking(|| {
-            let ids: Vec<String> = ai_actions::detect_agents()
-                .into_iter()
-                .map(|agent| agent.id)
-                .collect();
-            // Query each agent concurrently so one slow CLI does not delay others.
-            let handles: Vec<_> = ids
-                .into_iter()
-                .map(|id| {
-                    std::thread::spawn(move || {
-                        let models = ai_actions::list_model_options(&id);
-                        (id, models)
-                    })
+        let ids: Vec<String> = ai_actions::detect_agents()
+            .into_iter()
+            .filter(|agent| agent.available)
+            .map(|agent| agent.id)
+            .collect();
+        // Query each installed ACP agent concurrently so one slow agent does
+        // not delay the others.
+        let handles: Vec<_> = ids
+            .into_iter()
+            .map(|id| {
+                tokio::spawn(async move {
+                    let models = ai_actions::list_model_options(&id).await;
+                    (id, models)
                 })
-                .collect();
-            handles
-                .into_iter()
-                .filter_map(|handle| handle.join().ok())
-                .collect()
-        })
-        .await
-        .unwrap_or_default()
+            })
+            .collect();
+        let mut result = std::collections::HashMap::new();
+        for handle in handles {
+            if let Ok((id, models)) = handle.await {
+                result.insert(id, models);
+            }
+        }
+        result
     }
     #[cfg(mobile)]
     {

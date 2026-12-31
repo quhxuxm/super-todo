@@ -4,10 +4,7 @@ use std::collections::HashMap;
 use crate::api::{AiAgentInfo, AiModelOption, McpConfigResult, McpStatus};
 use crate::components::icons::Icon;
 use crate::components::settings_draft::SettingsDrafts;
-use crate::i18n::{t, t_args, tr};
-
-/// Show a search box once the agent list grows past this many entries.
-const AGENT_SEARCH_THRESHOLD: usize = 6;
+use crate::i18n::{t, t_args, tf, tr};
 
 #[component]
 pub fn McpModal(
@@ -32,6 +29,8 @@ pub fn McpModal(
     let mut model_open = use_signal(|| false);
     let mut model_menu_style = use_signal(String::new);
     let mut agent_search = use_signal(String::new);
+    let mut agent_filter = use_signal(|| 0usize);
+    let mut details_agent = use_signal(String::new);
 
     let agent_settings = drafts().agent;
     let available_count = agents.iter().filter(|agent| agent.available).count();
@@ -39,7 +38,7 @@ pub fn McpModal(
         .iter()
         .find(|agent| agent.available)
         .map(|agent| agent.id.clone())
-        .unwrap_or_else(|| "codex".to_string());
+        .unwrap_or_else(|| "opencode".to_string());
     let selected_value = agent_settings.agent.clone();
     // A saved id may no longer exist (e.g. an agent removed in a later build),
     // which would leave no row selected. Fall back to the default in that case.
@@ -51,19 +50,21 @@ pub fn McpModal(
         selected_value
     };
     let agent_checked = agent_settings.enabled;
-    let show_agent_search = agents.len() > AGENT_SEARCH_THRESHOLD;
     let search_query = agent_search();
-    let search_needle = if show_agent_search {
-        search_query.trim().to_lowercase()
-    } else {
-        String::new()
-    };
+    let search_needle = search_query.trim().to_lowercase();
+    let filter = agent_filter();
     let mut visible_agents: Vec<&AiAgentInfo> = agents
         .iter()
+        .filter(|agent| match filter {
+            1 => agent.available,
+            2 => agent.adapter,
+            _ => true,
+        })
         .filter(|agent| {
             search_needle.is_empty()
                 || agent.name.to_lowercase().contains(&search_needle)
                 || agent.id.to_lowercase().contains(&search_needle)
+                || agent.launch_command.to_lowercase().contains(&search_needle)
         })
         .collect();
     visible_agents.sort_by_key(|agent| !agent.available);
@@ -83,9 +84,24 @@ pub fn McpModal(
         format!("{state} · {}", status.url)
     };
 
+    let inspected_id = {
+        let requested = details_agent();
+        if requested.is_empty() || !agents.iter().any(|agent| agent.id == requested) {
+            effective_selected.clone()
+        } else {
+            requested
+        }
+    };
+    let inspected = agents.iter().find(|agent| agent.id == inspected_id);
+
     let selected_model = agent_settings.model.clone();
     let current_models = models.get(&effective_selected).cloned().unwrap_or_default();
     let current_models_for_menu = current_models.clone();
+    let selected_model_credits = current_models
+        .iter()
+        .find(|option| option.id == selected_model)
+        .and_then(|option| option.credits.clone());
+    let has_model_credits = current_models.iter().any(|option| option.credits.is_some());
     let selected_model_label = {
         let id = selected_model.clone();
         if id.is_empty() {
@@ -143,8 +159,14 @@ pub fn McpModal(
         });
     };
 
+    let root_class = if active_tab() == 1 {
+        "settings-tab-content mcp-modal mcp-agent-mode"
+    } else {
+        "settings-tab-content mcp-modal"
+    };
+
     rsx! {
-        div { class: "settings-tab-content mcp-modal",
+        div { class: "{root_class}",
                 div { class: "edit-tabs", role: "tablist", aria_label: t("mcp.tabs.aria"),
                     button {
                         r#type: "button",
@@ -250,34 +272,47 @@ pub fn McpModal(
                 }
 
                 if active_tab() == 1 {
-                    div { class: "mcp-agent-section",
-                        div { class: "mcp-agent-title", {t("mcp.agent.title")} }
-                        p { class: "mcp-agent-intro", {t("mcp.agent.intro")} }
-                        if let Some(message) = agent_error.as_ref() {
-                            p { class: "update-error", role: "alert", "{message}" }
-                        }
-                        div { class: "sync-toggle-row",
-                            div { class: "sync-toggle-copy",
-                                div { class: "sync-toggle-title", {t("mcp.agent.enable")} }
-                                div { class: "sync-toggle-desc", {t("mcp.agent.enable_desc")} }
+                    div { class: "mcp-agent-page",
+                        div { class: "mcp-agent-head",
+                            div { class: "mcp-agent-head-copy",
+                                h3 { class: "mcp-agent-title", {t("mcp.agent.title")} }
+                                p { class: "mcp-agent-intro", {t("mcp.agent.intro")} }
                             }
-                            button {
-                                r#type: "button",
-                                class: if agent_checked { "sync-switch on" } else { "sync-switch" },
-                                role: "switch",
-                                aria_checked: if agent_checked { "true" } else { "false" },
-                                aria_label: t("mcp.agent.enable"),
-                                disabled: agent_saving,
-                                onclick: move |_| {
-                                    let mut next = drafts();
-                                    next.agent.enabled = !next.agent.enabled;
-                                    drafts.set(next);
-                                    on_edit.call(());
-                                },
+                            div { class: "mcp-agent-enable",
+                                span { class: "mcp-agent-enable-label", {t("mcp.agent.enable")} }
+                                button {
+                                    r#type: "button",
+                                    class: if agent_checked { "sync-switch on" } else { "sync-switch" },
+                                    role: "switch",
+                                    aria_checked: if agent_checked { "true" } else { "false" },
+                                    aria_label: t("mcp.agent.enable"),
+                                    disabled: agent_saving,
+                                    onclick: move |_| {
+                                        let mut next = drafts();
+                                        next.agent.enabled = !next.agent.enabled;
+                                        drafts.set(next);
+                                        on_edit.call(());
+                                    },
+                                }
+                            }
+                        }
+                        if let Some(message) = agent_error.as_ref() {
+                            p { class: "update-error mcp-agent-error", role: "alert", "{message}" }
+                        }
+                        if available_count == 0 {
+                            div { class: "mcp-agent-empty mcp-agent-empty-banner",
+                                div { class: "mcp-agent-empty-title", {t("mcp.agent.none_title")} }
+                                p { {tr(
+                                    "从 ACP 官方清单中选择任意 Agent，即可查看对应的启动命令、安装命令与配置方法。",
+                                    "Pick any agent from the official ACP directory to see its launch command, install command and setup steps."
+                                )} }
+                                if let Some(agent_installing) = agent_installing.as_ref() {
+                                    p { class: "field-note", "{agent_installing}" }
+                                }
                             }
                         }
 
-                        if show_agent_search {
+                        div { class: "mcp-agent-toolbar",
                             div {
                                 class: if search_query.is_empty() { "agent-search" } else { "agent-search has-value" },
                                 span { class: "agent-search-icon", Icon { name: "search", size: 14 } }
@@ -305,54 +340,252 @@ pub fn McpModal(
                                     }
                                 }
                             }
+
+                            div { class: "mcp-agent-filters", role: "tablist",
+                                for (index, (zh, en)) in [
+                                    (tr("全部", "All"), ""),
+                                    (tr("已安装", "Installed"), ""),
+                                    (tr("需适配器", "Adapter"), ""),
+                                ].into_iter().enumerate() {
+                                    {
+                                        let label = if index == 0 {
+                                            format!("{} ({})", zh, agents.len())
+                                        } else if index == 1 {
+                                            format!("{} ({})", zh, available_count)
+                                        } else {
+                                            format!("{} ({})", zh, agents.iter().filter(|a| a.adapter).count())
+                                        };
+                                        let en_label = if index == 0 {
+                                            format!("{} ({})", en, agents.len())
+                                        } else if index == 1 {
+                                            format!("{} ({})", en, available_count)
+                                        } else {
+                                            format!("{} ({})", en, agents.iter().filter(|a| a.adapter).count())
+                                        };
+                                        rsx! {
+                                            button {
+                                                key: "agent-filter-{index}",
+                                                r#type: "button",
+                                                role: "tab",
+                                                class: if filter == index { "agent-filter-chip active" } else { "agent-filter-chip" },
+                                                aria_selected: if filter == index { "true" } else { "false" },
+                                                onclick: move |_| agent_filter.set(index),
+                                                {tf(label, en_label)}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            button {
+                                r#type: "button",
+                                class: "mcp-agent-redetect",
+                                disabled: agent_detecting,
+                                onclick: move |_| on_detect_agents.call(()),
+                                Icon { name: "repeat", size: 13 }
+                                if agent_detecting {
+                                    {t("mcp.agent.detecting")}
+                                } else {
+                                    {t("mcp.agent.redetect")}
+                                }
+                            }
                         }
 
-                        div { class: "mcp-agent-list", role: "radiogroup",
-                            aria_label: t("mcp.agent.use"),
-                            for agent in visible_agents.iter() {
-                                {
-                                    let id = agent.id.clone();
-                                    let is_active = id == effective_selected;
-                                    let available = agent.available;
-                                    let item_class = if is_active {
-                                        "ai-agent-option active"
-                                    } else if available {
-                                        "ai-agent-option"
-                                    } else {
-                                        "ai-agent-option unavailable"
-                                    };
-                                    let select_id = id.clone();
-                                    let scroll_id = id.clone();
-                                    rsx! {
-                                        button {
-                                            key: "agent-option-{id}",
-                                            r#type: "button",
-                                            role: "radio",
-                                            class: "{item_class}",
-                                            "data-agent-id": "{id}",
-                                            aria_checked: if is_active { "true" } else { "false" },
-                                            disabled: !available || agent_saving,
-                                            onclick: move |_| {
-                                                if available {
-                                                    let mut next = drafts();
-                                                    next.agent.agent = select_id.clone();
-                                                    next.agent.model = String::new();
-                                                    drafts.set(next);
-                                                    on_edit.call(());
-                                                    model_open.set(false);
-                                                    let _ = document::eval(&format!(
-                                                        "document.querySelector('[data-agent-id=\"{scroll_id}\"]')?.scrollIntoView({{block:'nearest'}});"
-                                                    ));
-                                                }
-                                            },
-                                            span { class: "ai-agent-radio", aria_hidden: "true" }
-                                            span { class: "ai-agent-copy",
-                                                span { class: "ai-agent-name-row",
-                                                    span { class: "ai-agent-name", {agent.name.clone()} }
+                        div { class: "mcp-agent-workspace",
+                            div { class: "mcp-agent-list", role: "radiogroup",
+                                aria_label: t("mcp.agent.use"),
+                                if visible_agents.is_empty() {
+                                    div { class: "mcp-agent-list-empty", {t("mcp.agent.search_empty")} }
+                                }
+                                for agent in visible_agents.iter() {
+                                    {
+                                        let id = agent.id.clone();
+                                        let is_active = id == effective_selected;
+                                        let is_inspected = id == inspected_id;
+                                        let available = agent.available;
+                                        let item_class = if is_inspected {
+                                            "ai-agent-option active"
+                                        } else if available {
+                                            "ai-agent-option"
+                                        } else {
+                                            "ai-agent-option unavailable"
+                                        };
+                                        let select_id = id.clone();
+                                        rsx! {
+                                            button {
+                                                key: "agent-option-{id}",
+                                                r#type: "button",
+                                                role: "radio",
+                                                class: "{item_class}",
+                                                "data-agent-id": "{id}",
+                                                aria_checked: if is_active { "true" } else { "false" },
+                                                disabled: agent_saving,
+                                                onclick: move |_| {
+                                                    details_agent.set(select_id.clone());
                                                     if available {
+                                                        let mut next = drafts();
+                                                        next.agent.agent = select_id.clone();
+                                                        next.agent.model = String::new();
+                                                        drafts.set(next);
+                                                        on_edit.call(());
+                                                        model_open.set(false);
+                                                    }
+                                                },
+                                                span { class: "ai-agent-radio", aria_hidden: "true" }
+                                                span { class: "ai-agent-name", "{agent.name}" }
+                                                if agent.adapter {
+                                                    span { class: "ai-agent-tag", {tr("适配器", "Adapter")} }
+                                                }
+                                                if available {
+                                                    span { class: "ai-agent-state available", {t("mcp.agent.available")} }
+                                                } else {
+                                                    span { class: "ai-agent-state", {t("mcp.agent.unavailable")} }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            div { class: "mcp-agent-details",
+                                if let Some(agent) = inspected {
+                                    {
+                                        let setup = tf(agent.setup_zh.clone(), agent.setup_en.clone());
+                                        let command = agent.launch_command.clone();
+                                        let install = agent.install_command.clone().unwrap_or_default();
+                                        let docs = agent.docs_url.clone();
+                                        let is_active = agent.id == effective_selected;
+                                        let copy_cmd = command.clone();
+                                        let copy_install = install.clone();
+                                        rsx! {
+                                            div { class: "mcp-agent-details-head",
+                                                span { class: "mcp-agent-details-name", "{agent.name}" }
+                                                div { class: "mcp-agent-badges",
+                                                    if agent.adapter {
+                                                        span { class: "ai-agent-tag", {tr("适配器", "Adapter")} }
+                                                    }
+                                                    if agent.available {
                                                         span { class: "ai-agent-state available", {t("mcp.agent.available")} }
                                                     } else {
                                                         span { class: "ai-agent-state", {t("mcp.agent.unavailable")} }
+                                                    }
+                                                    if agent.available && is_active {
+                                                        span { class: "ai-agent-state using", {tr("当前使用", "In use")} }
+                                                    }
+                                                }
+                                            }
+
+                                            if agent.available && is_active {
+                                                div { class: "mcp-model-field",
+                                                    div { class: "mcp-model-head",
+                                                        span { class: "mcp-agent-detail-label", {t("mcp.agent.model")} }
+                                                        if models_loading {
+                                                            span { class: "mcp-model-loading", {t("mcp.agent.model_loading")} }
+                                                        }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "mcp-model-trigger",
+                                                        disabled: agent_saving,
+                                                        onclick: toggle_model_menu,
+                                                        span { class: "mcp-model-trigger-main",
+                                                            span { class: "mcp-model-value", "{selected_model_label}" }
+                                                            if let Some(credits) = selected_model_credits.clone() {
+                                                                span { class: "mcp-model-multiplier", "{credits}" }
+                                                            }
+                                                        }
+                                                        Icon { name: "chevron-down", size: 14 }
+                                                    }
+                                                    if current_models.is_empty() && !models_loading && !model_open() {
+                                                        p { class: "field-note", {t("mcp.agent.model_empty")} }
+                                                    } else if has_model_credits {
+                                                        p { class: "field-note mcp-model-note",
+                                                            {tr("倍率表示该模型相对基础模型的消耗比例。", "Multiplier shows usage cost relative to the base model.")}
+                                                        }
+                                                    } else {
+                                                        p { class: "field-note mcp-model-note", {t("mcp.agent.model_hint")} }
+                                                    }
+                                                }
+                                            }
+
+                                            div { class: "mcp-agent-divider" }
+
+                                            div { class: "mcp-agent-info-list",
+                                                if !command.is_empty() {
+                                                    div { class: "mcp-agent-info-row",
+                                                        div { class: "mcp-agent-info-key", {tr("启动命令", "Launch")} }
+                                                        div { class: "mcp-agent-command",
+                                                            code { "{command}" }
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "mcp-agent-copy",
+                                                                aria_label: tr("复制命令", "Copy command"),
+                                                                onclick: move |_| {
+                                                                    let literal = serde_json::to_string(&copy_cmd).unwrap_or_default();
+                                                                    let _ = document::eval(&format!(
+                                                                        "navigator.clipboard?.writeText({literal});"
+                                                                    ));
+                                                                },
+                                                                Icon { name: "settings", size: 12 }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if !install.is_empty() {
+                                                    div { class: "mcp-agent-info-row",
+                                                        div { class: "mcp-agent-info-key", {tr("安装命令", "Install")} }
+                                                        div { class: "mcp-agent-command",
+                                                            code { "{install}" }
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "mcp-agent-copy",
+                                                                aria_label: tr("复制命令", "Copy command"),
+                                                                onclick: move |_| {
+                                                                    let literal = serde_json::to_string(&copy_install).unwrap_or_default();
+                                                                    let _ = document::eval(&format!(
+                                                                        "navigator.clipboard?.writeText({literal});"
+                                                                    ));
+                                                                },
+                                                                Icon { name: "settings", size: 12 }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "mcp-agent-info-row",
+                                                    div { class: "mcp-agent-info-key", {tr("配置方法", "Setup")} }
+                                                    p { class: "mcp-agent-detail-copy", "{setup}" }
+                                                }
+                                                if !docs.is_empty() {
+                                                    div { class: "mcp-agent-info-row",
+                                                        div { class: "mcp-agent-info-key", {tr("官方文档", "Docs")} }
+                                                        a {
+                                                            class: "mcp-agent-docs",
+                                                            href: "{docs}",
+                                                            target: "_blank",
+                                                            rel: "noopener noreferrer",
+                                                            span { {tr("查看官方文档", "Open official docs")} }
+                                                            span { " ↗" }
+                                                        }
+                                                    }
+                                                }
+                                                if !agent.available {
+                                                    div { class: "mcp-agent-info-row",
+                                                        div { class: "mcp-agent-info-key", {tr("安装指引", "Guides")} }
+                                                        div { class: "mcp-agent-guide",
+                                                            p { class: "field-note",
+                                                                {tr("安装并按上述命令启动后，点击「重新检测」即可选用。", "Install and start it with the command above, then click Re-detect to enable it.")}
+                                                            }
+                                                            {
+                                                                let install_id = agent.id.clone();
+                                                                rsx! {
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        class: "ai-link-btn",
+                                                                        onclick: move |_| on_install_agent.call(install_id.clone()),
+                                                                        {tr("查看安装指引", "Show setup guidance")}
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -361,14 +594,10 @@ pub fn McpModal(
                                 }
                             }
                         }
-                        if show_agent_search && visible_agents.is_empty() {
-                            div { class: "agent-search-empty",
-                                div { class: "mcp-agent-empty-title", {t("mcp.agent.search_empty")} }
-                            }
-                        }
-                        div { class: "mcp-agent-tab-tools",
-                            p { class: "field-note",
-                                if search_needle.is_empty() {
+
+                        div { class: "mcp-agent-foot",
+                            p { class: "field-note mcp-agent-status",
+                                if search_needle.is_empty() && filter == 0 {
                                     {t_args("mcp.agent.detected", &[available_count.to_string()])}
                                 } else {
                                     {t_args(
@@ -380,73 +609,8 @@ pub fn McpModal(
                                     )}
                                 }
                             }
-                            button {
-                                r#type: "button",
-                                class: "ai-link-btn",
-                                disabled: agent_detecting,
-                                onclick: move |_| on_detect_agents.call(()),
-                                if agent_detecting {
-                                    {t("mcp.agent.detecting")}
-                                } else {
-                                    {t("mcp.agent.redetect")}
-                                }
-                            }
+                            p { class: "field-note mcp-agent-auth", {t("mcp.agent.auth_hint")} }
                         }
-
-                        if available_count == 0 {
-                            div { class: "mcp-agent-empty",
-                                div { class: "mcp-agent-empty-title", {t("mcp.agent.none_title")} }
-                                p { {t("mcp.agent.install_hint")} }
-                                div { class: "mcp-agent-install-actions",
-                                    for agent in agents.iter() {
-                                        {
-                                            let id = agent.id.clone();
-                                            let name = agent.name.clone();
-                                            let installing = agent_installing.as_deref() == Some(id.as_str());
-                                            let label = if installing {
-                                                t("mcp.agent.installing")
-                                            } else {
-                                                t("mcp.agent.install")
-                                            };
-                                            rsx! {
-                                                button {
-                                                    key: "install-agent-{id}",
-                                                    r#type: "button",
-                                                    class: "mcp-agent-install-btn",
-                                                    disabled: agent_installing.is_some(),
-                                                    onclick: move |_| on_install_agent.call(id.clone()),
-                                                    "{name} · {label}"
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                p { {t("mcp.agent.none_desc")} }
-                            }
-                        } else {
-                            div { class: "mcp-model-field",
-                                div { class: "mcp-model-head",
-                                    span { class: "field-label", {t("mcp.agent.model")} }
-                                    if models_loading {
-                                        span { class: "mcp-model-loading", {t("mcp.agent.model_loading")} }
-                                    }
-                                }
-                                button {
-                                    r#type: "button",
-                                    class: "mcp-model-trigger",
-                                    disabled: agent_saving,
-                                    onclick: toggle_model_menu,
-                                    span { class: "mcp-model-value", "{selected_model_label}" }
-                                    Icon { name: "chevron-down", size: 14 }
-                                }
-                                if current_models.is_empty() && !models_loading && !model_open() {
-                                    p { class: "field-note", {t("mcp.agent.model_empty")} }
-                                }
-                                p { class: "field-note", {t("mcp.agent.model_hint")} }
-                            }
-                            p { class: "field-note", {t("mcp.agent.auth_hint")} }
-                        }
-
                     }
                 }
             if model_open() {
@@ -466,14 +630,21 @@ pub fn McpModal(
                                 model_open.set(false);
                             }
                         },
-                        span { class: "mcp-model-check-space" }
-                        span { {t("mcp.agent.model_default")} }
+                        if selected_model.is_empty() {
+                            Icon { name: "check", size: 12 }
+                        } else {
+                            span { class: "mcp-model-check-space" }
+                        }
+                        span { class: "mcp-model-option-info",
+                            span { class: "mcp-model-option-name", {t("mcp.agent.model_default")} }
+                        }
                     }
                     for model in current_models_for_menu.iter() {
                         {
                             let model_id = model.id.clone();
                             let active = selected_model == model.id;
                             let credits = model.credits.clone();
+                            let description = model.description.clone();
                             rsx! {
                                 button {
                                     key: "{effective_selected}-{model_id}",
@@ -495,9 +666,14 @@ pub fn McpModal(
                                     } else {
                                         span { class: "mcp-model-check-space" }
                                     }
-                                    span { class: "mcp-model-option-name", "{model.name}" }
+                                    span { class: "mcp-model-option-info",
+                                        span { class: "mcp-model-option-name", "{model.name}" }
+                                        if let Some(description) = description {
+                                            span { class: "mcp-model-option-desc", "{description}" }
+                                        }
+                                    }
                                     if let Some(credits) = credits {
-                                        span { class: "mcp-model-credits", "{credits}" }
+                                        span { class: "mcp-model-multiplier", "{credits}" }
                                     }
                                 }
                             }

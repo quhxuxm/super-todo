@@ -50,7 +50,8 @@ super-todo/
 │   └── src/main.rs            # CLI 入口与数据库路径解析（读取 sqliteDir）
 ├── src-tauri/                 # Tauri 2 后端
 │   ├── src/lib.rs             # #[tauri::command]、状态管理与异步同步
-│   ├── src/ai_actions.rs      # 任务流程 AI 执行调度器与 Agent CLI 自动执行
+│   ├── src/acp.rs             # ACP 官方 Agent 清单、检测与 agent-client-protocol 客户端
+│   ├── src/ai_actions.rs      # 任务流程 AI 执行调度器（通过 ACP 驱动 Agent）
 │   ├── src/agent_config.rs    # 检测本机 Agent 并写入 MCP 配置
 │   ├── src/github.rs          # 同步配置存储、仓库提交、错误映射
 │   ├── src/notifications.rs   # 提醒计划计算与系统通知调度
@@ -150,6 +151,12 @@ super-todo/
 ## MCP 接入实现
 
 桌面端内置 Streamable HTTP MCP server，默认端点 `http://127.0.0.1:39393/mcp`（桌面 App 启动时会自动启动并把端点合并写入已安装的 codex、opencode、workbuddy 与 workbuddy-code 配置文件，包括 `~/.codebuddy/mcp.json`；端口被占用时依次尝试后续端口，实际端口以界面显示为准）。在「设置 → AI Agent 接入 → MCP 接入」中仍可点击「重新配置 Agent」或「启动并配置 Agent」手动覆盖更新，也可临时停止服务，下次启动桌面 App 时会再次自动启动并更新配置。
+
+### 任务流程自动执行（ACP）
+
+桌面端调用本机 AI Agent 走官方 [Agent Client Protocol](https://agentclientprotocol.com/) 的 Rust SDK `agent-client-protocol`（stdio JSON-RPC v1）：`initialize` → `session/new` → 可选 `session/set_config_option` 选择模型 → `session/prompt`，流式汇总 `AgentMessageChunk`，按 `AllowOnce` 自动放行权限请求；用户停止时发送 `session/cancel`，超时或会话结束时销毁连接并终止子进程树。
+
+`src-tauri/src/acp.rs` 收录 ACP 官方 Agent 目录的全部 Agent，并补充官方 ACP Registry 中的 WorkBuddy Code（原生 ACP：`codebuddy --acp`；同时接受 `codebuddy` / `codebuddy-code` 别名）（均含启动命令、安装命令、配置说明与官方文档链接），检测本机已安装项；设置 → AI Agent 接入的「自动执行」标签以搜索 + 筛选 + 详情面板展示清单，选中任意 Agent 即可查看对应配置方法与命令。模型列表直接来自 ACP `session/new` 返回的 `config_options`（类别 `model`），不再依赖各 CLI 私有命令。
 
 MCP 工具覆盖项目备注、任务流程与 AI 执行：`update_project`、`get_task_ai_actions`、`list_ai_actions`、`claim_ai_action`、`complete_ai_action`、`cancel_ai_action`、`get_task_flow`、`update_task_flow`、`set_flow_trigger`、`run_task_flow`、`create_step`、`update_step`、`delete_step`，以及 `get_snapshot`、`list_projects`、`list_tasks`、`get_task`、`get_stats`、`list_dependencies`、`get_task_dependencies`、`get_critical_path`、`query_tasks`、`create_project`、`delete_project`、`complete_project`、`create_task`、`update_task`、`complete_task`、`delete_task`、`add_dependency`、`remove_dependency`、`clear_completed`。MCP server 与桌面 App 共用同一个 SQLite 数据库和同一套校验规则；桌面端每约 1 秒轮询 `external_change_stamp`，因此 AI 的写入会近乎实时地反映到桌面界面、提醒与同步。另提供独立 stdio 二进制 `super-todo-mcp`，它会从平台配置目录的 `app-settings.json` 读取 `sqliteDir` 以跟随自定义数据存储位置（也可用 `--db` 或 `SUPER_TODO_DB` 覆盖）。完整工具协议见 [MCP.md](MCP.md)。
 

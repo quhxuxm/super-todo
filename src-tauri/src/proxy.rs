@@ -6,23 +6,11 @@
 //! When disabled, all system and environment proxies are bypassed, so the app
 //! always connects directly.
 
-use std::process::Command;
 use std::sync::RwLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use super_todo_core::{t, t_args};
-
-const PROXY_ENV_VARS: [&str; 6] = [
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-];
-const NO_PROXY_VARS: [&str; 2] = ["NO_PROXY", "no_proxy"];
-const DEFAULT_NO_PROXY: &str = "localhost,127.0.0.1,::1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -158,30 +146,6 @@ pub fn apply_to_client(builder: reqwest::ClientBuilder) -> Result<reqwest::Clien
         (guard.enabled, guard.url.clone())
     };
     apply_proxy(builder, enabled, url)
-}
-
-/// Passes the active proxy to AI agent CLI processes, which read the standard
-/// `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables. When the
-/// toggle is off, those variables are removed from the child's environment so
-/// subprocesses connect directly as well.
-pub fn apply_to_command(command: &mut Command) {
-    let Ok(guard) = CURRENT.read() else {
-        return;
-    };
-    if !guard.enabled {
-        for &name in PROXY_ENV_VARS.iter().chain(NO_PROXY_VARS.iter()) {
-            command.env_remove(name);
-        }
-        return;
-    }
-    if let Some(url) = &guard.url {
-        for &name in &PROXY_ENV_VARS {
-            command.env(name, url);
-        }
-        for &name in &NO_PROXY_VARS {
-            command.env(name, DEFAULT_NO_PROXY);
-        }
-    }
 }
 
 /// Tests connectivity to GitHub through the given (possibly unsaved) settings.

@@ -56,6 +56,17 @@ pub struct AgentInfo {
     pub name: String,
     pub available: bool,
     pub path: Option<String>,
+    /// ACP launch command shown when this agent is selected.
+    pub launch_command: String,
+    /// Optional copyable install command.
+    pub install_command: Option<String>,
+    /// Setup guidance (bilingual, chosen by the frontend locale).
+    pub setup_zh: String,
+    pub setup_en: String,
+    /// Official ACP documentation URL.
+    pub docs_url: String,
+    /// True when a separate ACP adapter package is required.
+    pub adapter: bool,
 }
 
 /// A model option offered by an installed AI agent.
@@ -64,6 +75,8 @@ pub struct AgentInfo {
 pub struct ModelOption {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits: Option<String>,
 }
@@ -237,7 +250,11 @@ impl AppSettings {
 
     pub fn set_ai_agent_settings(&mut self, settings: AiAgentSettings) -> Result<(), String> {
         let agent = settings.agent.trim().to_ascii_lowercase();
-        if !matches!(agent.as_str(), "" | "codex" | "opencode" | "workbuddy") {
+        #[cfg(desktop)]
+        let valid_agent = agent.is_empty() || crate::acp::spec(&agent).is_some();
+        #[cfg(mobile)]
+        let valid_agent = matches!(agent.as_str(), "" | "codex" | "opencode" | "workbuddy");
+        if !valid_agent {
             return Err(t("ai.error.invalid_agent").to_string());
         }
         let previous_enabled = self.ai_agent_enabled;

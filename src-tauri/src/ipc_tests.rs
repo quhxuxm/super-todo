@@ -707,7 +707,21 @@ fn tauri_ipc_smoke_test() {
     assert_eq!(record["description"], json!("分析这个任务的风险"));
 
     let agents = ipc(&webview, "ai_detect_agents", Value::Null).expect("detect agents");
-    assert_eq!(agents.as_array().unwrap().len(), 3);
+    let agents = agents.as_array().unwrap();
+    #[cfg(desktop)]
+    {
+        assert_eq!(agents.len(), crate::acp::CATALOG.len());
+        let opencode = agents
+            .iter()
+            .find(|agent| agent["id"] == "opencode")
+            .expect("opencode in ACP catalog");
+        assert_eq!(opencode["launchCommand"], json!("opencode acp"));
+        assert!(opencode["docsUrl"].as_str().is_some_and(|url| !url.is_empty()));
+    }
+    #[cfg(mobile)]
+    {
+        assert!(agents.is_empty());
+    }
     let agent_default =
         ipc(&webview, "ai_get_agent_settings", Value::Null).expect("get agent settings");
     assert_eq!(agent_default["enabled"], true);

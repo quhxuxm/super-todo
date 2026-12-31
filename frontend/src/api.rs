@@ -356,6 +356,18 @@ pub struct AiAgentInfo {
     pub name: String,
     pub available: bool,
     pub path: Option<String>,
+    #[serde(default)]
+    pub launch_command: String,
+    #[serde(default)]
+    pub install_command: Option<String>,
+    #[serde(default)]
+    pub setup_zh: String,
+    #[serde(default)]
+    pub setup_en: String,
+    #[serde(default)]
+    pub docs_url: String,
+    #[serde(default)]
+    pub adapter: bool,
 }
 
 /// Model option offered by an installed agent.
@@ -364,6 +376,8 @@ pub struct AiAgentInfo {
 pub struct AiModelOption {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
     #[serde(default)]
     pub credits: Option<String>,
 }
