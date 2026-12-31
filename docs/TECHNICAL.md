@@ -107,7 +107,7 @@ super-todo/
 - 界面：Tauri 2 使用系统 WebView（macOS WKWebView、Windows WebView2、Linux WebKitGTK、Android 系统 WebView、iOS WKWebView），Dioxus 输出标准 WASM/JS/CSS；Android 与 iOS 共用独立的 `AndroidShell` 路由与 `android.css`，`bridge.js` 的 `detectPlatform()` 区分 `android` / `ios` / `desktop`，Rust 侧通过 `api::is_mobile()` / `api::is_ios()` 隐藏桌面专属的 MCP、更新与数据存储位置入口
 - 移动端界面：表单控件统一 `font-size: 16px`，避免 iOS WKWebView 聚焦输入时自动放大页面；主题卡片 `.a-theme-card` 使用 `align-items: stretch`，保证 `<button>` 内的预览在 Chromium 与 WebKit 中都铺满卡片宽度
 - 数据库：`rusqlite` 使用内置 `bundled` SQLite，不依赖系统 SQLite；快照导出对 Windows 路径分隔符做了归一化；Android 与 iOS 上同样直接使用应用私有目录中的 `super-todo.db`
-- 网络：`reqwest` + `rustls`（ring），不依赖系统 OpenSSL；桌面端与移动端使用同一套 HTTPS 实现
+- 网络：`octocrab` 提供 GitHub REST API 类型化客户端，底层复用应用内 `reqwest` + `rustls`（ring）的代理感知连接，不依赖系统 OpenSSL 或本机 git；桌面端与移动端使用同一套 HTTPS 实现
 - 配置：通过 Tauri 的 `app_data_dir` / `app_config_dir` 获取各平台标准目录；Unix（macOS/Linux/Android/iOS）下同步配置文件权限设为 `0600`，Windows 下保存在当前用户配置目录
 - 移动端：`src-tauri/gen/android/` 与 `src-tauri/gen/apple/` 分别由 `cargo tauri android init` / `cargo tauri ios init` 生成（已加入 `.gitignore`）；Android Manifest 声明了 `INTERNET` 权限，通知权限由 `tauri-plugin-notification` 在启动时申请（Android 为 `POST_NOTIFICATIONS` 运行时权限，iOS 为本地通知授权弹窗）；两端均使用同一通知插件进行系统本地通知调度
 - 打包：桌面端使用 `cargo tauri build`，Android 使用 `cargo tauri android build`，iOS 使用 `cargo tauri ios build`
@@ -120,7 +120,7 @@ super-todo/
 | Android | JDK 17+（已验证 JDK 25）、Android SDK（Platform 37 / Build Tools）、NDK 28、Rust Android targets、Gradle（wrapper 自动下载） | `/data/user/0/com.supertodo.desktop/`（`super-todo.db` 与 `github-sync.json`） | Debug/Release `.apk`、`.aab` |
 | iOS | macOS + Xcode（含 iOS SDK 与模拟器）、Rust iOS targets（`aarch64-apple-ios`、`aarch64-apple-ios-sim`） | 应用沙盒内 `Library/Application Support/com.supertodo.desktop/` | Simulator `.app`、未签名 `.ipa` |
 
-> 本项目在 macOS（Apple Silicon）上完成了桌面打包与真实桌面交互验证，在 Android 模拟器（API 35）中完成了 APK 构建、安装、运行与 GitHub 请求验证，并在 iOS 模拟器（iPhone 18 Pro / iOS 27.3）中完成了模拟器构建、安装与全 Tab/弹窗交互验证。iOS 端尚未接入自动发版与签名 IPA 发布流程，真机安装需自行配置 Apple 签名。Windows 与 Linux 版本使用跨平台 API 和依赖，但未在对应系统上实际运行验证，需在对应系统准备环境后执行相同构建命令。
+> 本项目在 macOS（Apple Silicon）上完成了桌面打包与真实桌面交互验证，在 Windows 11（x64）上完成了构建、安装与真实桌面运行验证，在 Android 模拟器（API 35）中完成了 APK 构建、安装、运行与 GitHub 请求验证，并在 iOS 模拟器（iPhone 18 Pro / iOS 27.3）中完成了模拟器构建、安装与全 Tab/弹窗交互验证。iOS 端尚未接入自动发版与签名 IPA 发布流程，真机安装需自行配置 Apple 签名。Linux 版本使用跨平台 API 和依赖，尚未在对应系统上实际运行验证，需在对应系统准备环境后执行相同构建命令。
 
 ## 数据存储
 
@@ -169,7 +169,9 @@ https://github.com/quhxuxm/super-todo/releases/latest/download/latest.json
 | --- | --- | --- |
 | macOS（Apple Silicon） | `darwin-aarch64` | `bundle/macos/*.app.tar.gz` |
 | Windows x64 | `windows-x86_64`（含 `-nsis` / `-msi`） | `bundle/nsis/*-setup.exe`、`bundle/msi/*.msi` |
+| Windows ARM64 | `windows-aarch64`（含 `-nsis`） | `bundle/nsis/*-setup.exe` |
 | Linux x64 | `linux-x86_64`（含 `-appimage` / `-deb` / `-rpm`） | `bundle/appimage/*.AppImage.tar.gz`（或 `*.AppImage`）、`.deb`、`.rpm` |
+| Linux ARM64 | `linux-aarch64`（含 `-appimage` / `-deb` / `-rpm`） | `bundle/appimage/*.AppImage.tar.gz`（或 `*.AppImage`）、`.deb`、`.rpm` |
 
 `latest.json` 结构（示例包含三个平台）：
 

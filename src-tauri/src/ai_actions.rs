@@ -1074,13 +1074,6 @@ fn list_codex_model_options() -> Vec<ModelOption> {
     Vec::new()
 }
 
-fn list_codex_models() -> Vec<String> {
-    list_codex_model_options()
-        .into_iter()
-        .map(|option| option.id)
-        .collect()
-}
-
 /// Agents such as OpenCode list their models with a single CLI command, one
 /// `provider/model` id per line.
 fn list_command_model_options(agent_id: &str, args: &[&str]) -> Vec<ModelOption> {
@@ -1107,13 +1100,6 @@ fn list_command_model_options(agent_id: &str, args: &[&str]) -> Vec<ModelOption>
                 credits: None,
             }
         })
-        .collect()
-}
-
-fn list_command_models(agent_id: &str, args: &[&str]) -> Vec<String> {
-    list_command_model_options(agent_id, args)
-        .into_iter()
-        .map(|option| option.id)
         .collect()
 }
 
@@ -2000,7 +1986,7 @@ fn stale_running_run_ids(snapshot: &AppSnapshot, cutoff_ms: i64) -> Vec<i64> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn execute_agent(
     agent: &ResolvedAgent,
     prompt: &str,

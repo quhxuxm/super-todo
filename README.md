@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/quhxuxm/super-todo/main/scripts/ins
 
 ### Windows / Linux
 
-在 [GitHub Releases](https://github.com/quhxuxm/super-todo/releases) 下载对应平台的安装包：Windows 提供 NSIS `.exe` / `.msi`，Linux 提供 `.AppImage` / `.deb` / `.rpm`（取决于系统工具）。安装后即可使用；Windows 与 Linux 版本尚未在对应系统上实机验证。
+在 [GitHub Releases](https://github.com/quhxuxm/super-todo/releases) 下载对应平台的安装包：Windows 提供 x64 / ARM64 的 NSIS `.exe`（另有 x64 `.msi`），Linux 提供 x86_64 / ARM64 的 `.AppImage` / `.deb` / `.rpm`（取决于系统工具）。安装后即可使用；Windows 版本（x64）已在 Windows 11 上实机验证，Linux 版本尚未在对应系统上实机验证。
 
 ### Android
 

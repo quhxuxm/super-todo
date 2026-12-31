@@ -352,13 +352,6 @@ pub fn AndroidShell(
     let task_dependencies = dependencies.clone();
     let task_ai_runs = ai_runs.clone();
     let search_value = search.clone();
-    let tab_key = match tab_value {
-        AndroidTab::Tasks => "tasks",
-        AndroidTab::Today => "today",
-        AndroidTab::Graph => "graph",
-        AndroidTab::Profile => "profile",
-    };
-    let content_key = format!("android-content-{tab_key}-{}", theme.id());
 
     rsx! {
         div { class: "android-shell",
@@ -391,7 +384,7 @@ pub fn AndroidShell(
                 }
             }
 
-            main { key: "{content_key}", class: "a-content", id: "android-content",
+            main { class: "a-content", id: "android-content",
                 if tab_value == AndroidTab::Tasks {
                     div { class: "a-page",
                         div { class: "a-hero",

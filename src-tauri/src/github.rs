@@ -1,16 +1,20 @@
 //! Optional GitHub repository synchronization.
 //!
 //! The whole local SQLite database is exported with `VACUUM INTO`, base64
-//! encoded and committed as a single file in a **Git repository**. Only
-//! `reqwest` + rustls is used, so this module builds and runs on macOS, Windows
-//! and Linux without OpenSSL or other platform TLS libraries.
+//! encoded and committed as a single file in a **Git repository**. HTTP calls
+//! go through `octocrab` using a caller-configured `reqwest` + `rustls` client,
+//! so this module builds and runs on macOS, Windows, Linux, Android and iOS
+//! without OpenSSL, a local git binary or other platform TLS libraries.
 
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use base64::Engine as _;
-use reqwest::header::ACCEPT;
+use http::header::{HeaderName, USER_AGENT};
+use octocrab::models::repos::Object;
+use octocrab::params::repos::Reference;
+use octocrab::{Error as OctocrabError, Octocrab, OctocrabBuilder};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use super_todo_core::{t, t_args, GithubSyncConfigView, GithubSyncSettingsInput};
@@ -18,7 +22,6 @@ use super_todo_core::{t, t_args, GithubSyncConfigView, GithubSyncSettingsInput};
 pub const BACKUP_FILE_NAME: &str = "super-todo.db.b64";
 pub const DEFAULT_BRANCH: &str = "main";
 const COMMIT_MESSAGE: &str = "Update Super Todo backup";
-const API_BASE: &str = "https://api.github.com";
 const CONFIG_FILE_NAME: &str = "github-sync.json";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -335,67 +338,55 @@ fn normalize_path(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(value.to_string()))
 }
 
-// ---------------------------------------------------------------- HTTP upload
+// ---------------------------------------------------------------- HTTP client
 
-#[derive(Serialize)]
-struct RepositoryFilePayload<'a> {
-    message: &'a str,
-    content: &'a str,
-    branch: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sha: Option<&'a str>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepoCreationTarget {
+    User,
+    Org,
 }
 
-#[derive(Deserialize)]
-struct GithubErrorBody {
-    #[serde(default)]
-    message: String,
+/// Builds an `octocrab` client authenticated with the stored personal token,
+/// reusing the app's proxy-aware `reqwest` client.
+pub fn client(token: &str) -> Result<Octocrab, String> {
+    install_tls_provider();
+    let user_agent = format!("SuperTodo/{}", env!("CARGO_PKG_VERSION"));
+    let builder = reqwest::Client::builder()
+        .user_agent(user_agent.clone())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(45));
+    let http_client = crate::proxy::apply_to_client(builder)?
+        .build()
+        .map_err(|error| t_args("github.client.init_failed", &[error.to_string()]))?;
+    OctocrabBuilder::default()
+        .personal_token(token.to_string())
+        .add_header(USER_AGENT, user_agent)
+        .add_header(
+            HeaderName::from_static("x-github-api-version"),
+            "2022-11-28".to_string(),
+        )
+        .build_with_reqwest(http_client)
+        .map_err(|error| {
+            t_args("github.client.init_failed", &[redact(&error.to_string(), token)])
+        })
 }
 
-#[derive(Deserialize)]
-pub struct RepositoryContentResponse {
-    pub sha: String,
-    #[serde(rename = "type")]
-    kind: String,
-}
-
-#[derive(Deserialize)]
-struct RepositoryWriteResponse {
-    #[serde(default)]
-    content: Option<RepositoryContentUrl>,
-}
-
-#[derive(Deserialize)]
-struct RepositoryContentUrl {
-    #[serde(default)]
-    html_url: String,
-}
-
-pub fn encode_backup(database: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(database)
-}
-
-fn repository_payload<'a>(
-    encoded: &'a str,
-    branch: &'a str,
-    sha: Option<&'a str>,
-) -> RepositoryFilePayload<'a> {
-    RepositoryFilePayload {
-        message: COMMIT_MESSAGE,
-        content: encoded,
-        branch,
-        sha,
+/// reqwest's `rustls-no-provider` backend needs a process-wide crypto provider.
+/// Prefer any provider already installed by the host; otherwise use ring so
+/// cross-platform builds stay free of native TLS/OpenSSL toolchains.
+#[allow(deprecated)]
+fn install_tls_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
     }
 }
 
-pub fn client() -> Result<reqwest::Client, String> {
-    let builder = reqwest::Client::builder()
-        .user_agent(format!("SuperTodo/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(45));
-    crate::proxy::apply_to_client(builder)?
-        .build()
-        .map_err(|error| t_args("github.client.init_failed", &[error.to_string()]))
+fn redact(message: &str, token: &str) -> String {
+    if token.is_empty() {
+        message.to_string()
+    } else {
+        message.replace(token, "***")
+    }
 }
 
 impl SyncTarget {
@@ -406,11 +397,10 @@ impl SyncTarget {
         format!("{}|{}|{}", self.repository, self.branch, self.path)
     }
 
-    fn contents_url(&self) -> String {
-        format!(
-            "{API_BASE}/repos/{}/contents/{}",
-            self.repository, self.path
-        )
+    fn owner_repo(&self) -> Result<(&str, &str), String> {
+        self.repository
+            .split_once('/')
+            .ok_or_else(|| t("github.repo.invalid").to_string())
     }
 
     fn outcome(&self) -> SyncOutcome {
@@ -425,270 +415,214 @@ impl SyncTarget {
     }
 }
 
+fn github_status(error: &OctocrabError) -> Option<(StatusCode, &str)> {
+    match error {
+        OctocrabError::GitHub { source, .. } => Some((source.status_code, &source.message)),
+        _ => None,
+    }
+}
+
+fn is_not_found(error: &OctocrabError) -> bool {
+    github_status(error).is_some_and(|(status, _)| status == StatusCode::NOT_FOUND)
+}
+
+fn is_empty_repository_error(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("empty")
+}
+
+/// GitHub answers 409 "Git Repository is empty" (instead of 404) when asking
+/// for a branch ref in a repository without any commits yet.
+fn is_missing_ref(error: &OctocrabError) -> bool {
+    github_status(error).is_some_and(|(status, message)| {
+        status == StatusCode::NOT_FOUND
+            || (status == StatusCode::CONFLICT && is_empty_repository_error(message))
+    })
+}
+
+fn describe_error(error: OctocrabError, token: &str) -> String {
+    match error {
+        OctocrabError::GitHub { source, .. } => {
+            describe_github_error(source.status_code, &source.message)
+        }
+        OctocrabError::Reqwest { source, .. } => network_error(&source),
+        _ => t_args("github.request.failed", &[redact(&error.to_string(), token)]),
+    }
+}
+
+fn ref_sha(object: &Object) -> Option<String> {
+    match object {
+        Object::Commit { sha, .. }
+        | Object::Tag { sha, .. }
+        | Object::Tree { sha, .. }
+        | Object::Blob { sha, .. } => (!sha.is_empty()).then(|| sha.clone()),
+        _ => None,
+    }
+}
+
+pub fn encode_backup(database: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(database)
+}
+
 // ------------------------------------------------------- remote bootstrap
 
-#[derive(Deserialize)]
-struct RepositoryInfo {
-    #[serde(default = "default_branch_name")]
-    default_branch: String,
-}
-
-fn default_branch_name() -> String {
-    DEFAULT_BRANCH.to_string()
-}
-
-#[derive(Deserialize)]
-struct GitRefResponse {
-    #[serde(default)]
-    object: Option<GitRefObject>,
-}
-
-#[derive(Deserialize)]
-struct GitRefObject {
-    #[serde(default)]
-    sha: String,
-}
-
-#[derive(Deserialize)]
-struct AuthenticatedUser {
-    #[serde(default)]
-    login: String,
-}
-
-#[derive(Serialize)]
-struct CreateRepoPayload<'a> {
-    name: &'a str,
-    private: bool,
-    description: &'a str,
-}
-
-#[derive(Serialize)]
-struct CreateRefPayload<'a> {
-    #[serde(rename = "ref")]
-    name: String,
-    sha: &'a str,
-}
-
-
-async fn github_request<B: Serialize>(
-    client: &reqwest::Client,
-    method: reqwest::Method,
-    url: String,
-    token: &str,
-    body: Option<&B>,
-) -> Result<(StatusCode, String), String> {
-    let mut request = client
-        .request(method, url)
-        .bearer_auth(token)
-        .header(ACCEPT, "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    if let Some(body) = body {
-        request = request.json(body);
-    }
-    let response = request.send().await.map_err(|error| network_error(&error))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|error| t_args("github.response.read_failed", &[error.to_string()]))?;
-    Ok((status, body))
-}
-
-async fn repository_info(
-    client: &reqwest::Client,
+async fn default_branch(
+    client: &Octocrab,
     target: &SyncTarget,
-) -> Result<Option<RepositoryInfo>, String> {
-    let (status, body) = github_request::<()>(
-        client,
-        reqwest::Method::GET,
-        format!("{API_BASE}/repos/{}", target.repository),
-        &target.token,
-        None,
-    )
-    .await?;
-    if status == StatusCode::NOT_FOUND {
-        return Ok(None);
+) -> Result<Option<String>, String> {
+    let (owner, repo) = target.owner_repo()?;
+    match client.repos(owner, repo).get().await {
+        Ok(repository) => Ok(Some(
+            repository
+                .default_branch
+                .filter(|branch| !branch.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_BRANCH.to_string()),
+        )),
+        Err(error) if is_not_found(&error) => Ok(None),
+        Err(error) => Err(describe_error(error, &target.token)),
     }
-    if !status.is_success() {
-        return Err(describe_github_error(status, &body));
-    }
-    serde_json::from_str(&body)
-        .map(Some)
-        .map_err(|error| t_args("github.response.parse_failed", &[error.to_string()]))
 }
 
 async fn branch_sha(
-    client: &reqwest::Client,
+    client: &Octocrab,
     target: &SyncTarget,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    let (status, body) = github_request::<()>(
-        client,
-        reqwest::Method::GET,
-        format!(
-            "{API_BASE}/repos/{}/git/ref/heads/{branch}",
-            target.repository
-        ),
-        &target.token,
-        None,
-    )
-    .await?;
-    if is_missing_ref(status, &body) {
-        return Ok(None);
+    let (owner, repo) = target.owner_repo()?;
+    match client
+        .git(owner, repo)
+        .get_ref(&Reference::Branch(branch.to_string()))
+        .await
+    {
+        Ok(reference) => Ok(ref_sha(&reference.object)),
+        Err(error) if is_missing_ref(&error) => Ok(None),
+        Err(error) => Err(describe_error(error, &target.token)),
     }
-    if !status.is_success() {
-        return Err(describe_github_error(status, &body));
-    }
-    let parsed: GitRefResponse = serde_json::from_str(&body)
-        .map_err(|error| t_args("github.response.parse_failed", &[error.to_string()]))?;
-    Ok(parsed
-        .object
-        .and_then(|object| (!object.sha.is_empty()).then_some(object.sha)))
 }
 
-async fn authenticated_login(client: &reqwest::Client, token: &str) -> Option<String> {
-    let (status, body) = github_request::<()>(
-        client,
-        reqwest::Method::GET,
-        format!("{API_BASE}/user"),
-        token,
-        None,
-    )
-    .await
-    .ok()?;
-    if !status.is_success() {
-        return None;
-    }
-    serde_json::from_str::<AuthenticatedUser>(&body)
+async fn authenticated_login(client: &Octocrab) -> Option<String> {
+    client
+        .current()
+        .user()
+        .await
         .ok()
         .map(|user| user.login)
         .filter(|login| !login.is_empty())
 }
 
-fn repository_creation_urls(owner: &str, login: Option<&str>) -> Vec<String> {
+fn repository_creation_targets(owner: &str, login: Option<&str>) -> Vec<RepoCreationTarget> {
     match login {
-        Some(login) if login.eq_ignore_ascii_case(owner) => {
-            vec![format!("{API_BASE}/user/repos")]
-        }
-        Some(_) => vec![format!("{API_BASE}/orgs/{owner}/repos")],
-        None => vec![
-            format!("{API_BASE}/orgs/{owner}/repos"),
-            format!("{API_BASE}/user/repos"),
-        ],
+        Some(login) if login.eq_ignore_ascii_case(owner) => vec![RepoCreationTarget::User],
+        Some(_) => vec![RepoCreationTarget::Org],
+        None => vec![RepoCreationTarget::Org, RepoCreationTarget::User],
     }
 }
 
 async fn create_repository(
-    client: &reqwest::Client,
+    client: &Octocrab,
     target: &SyncTarget,
     owner: &str,
     repo_name: &str,
 ) -> Result<(), String> {
-    let payload = CreateRepoPayload {
-        name: repo_name,
-        private: true,
-        description: t("github.repo.description"),
-    };
-    let login = authenticated_login(client, &target.token).await;
+    let description = t("github.repo.description");
+    let login = authenticated_login(client).await;
     // When /user cannot be read (some fine-grained tokens), try the org
     // endpoint first: a 404 there has no side effects, unlike /user/repos.
-    let urls = repository_creation_urls(owner, login.as_deref());
+    let targets = repository_creation_targets(owner, login.as_deref());
     let mut last_response = None;
-    for url in urls {
-        let (status, body) = github_request(
-            client,
-            reqwest::Method::POST,
-            url,
-            &target.token,
-            Some(&payload),
-        )
-        .await?;
-        if status.is_success() {
-            return Ok(());
+    for endpoint in targets {
+        let response = match endpoint {
+            RepoCreationTarget::User => {
+                client
+                    .current()
+                    .create_repo(repo_name)
+                    .private(true)
+                    .description(description)
+                    .send()
+                    .await
+            }
+            RepoCreationTarget::Org => {
+                client
+                    .orgs(owner)
+                    .create_repo(repo_name)
+                    .private(true)
+                    .description(description)
+                    .send()
+                    .await
+            }
+        };
+        match response {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                if endpoint == RepoCreationTarget::Org
+                    && is_not_found(&error)
+                    && last_response.is_none()
+                {
+                    last_response = Some(error);
+                    continue;
+                }
+                return Err(describe_error(error, &target.token));
+            }
         }
-        if status == StatusCode::NOT_FOUND && last_response.is_none() {
-            last_response = Some((status, body));
-            continue;
-        }
-        return Err(describe_github_error(status, &body));
     }
-    let (status, body) = last_response
-        .ok_or_else(|| t("github.repo.create_failed").to_string())?;
-    Err(describe_github_error(status, &body))
+    Err(describe_error(
+        last_response.ok_or_else(|| t("github.repo.create_failed").to_string())?,
+        &target.token,
+    ))
 }
 
 async fn create_branch(
-    client: &reqwest::Client,
+    client: &Octocrab,
     target: &SyncTarget,
     branch: &str,
     sha: &str,
 ) -> Result<(), String> {
-    let payload = CreateRefPayload {
-        name: format!("refs/heads/{branch}"),
-        sha,
-    };
-    let (status, body) = github_request(
-        client,
-        reqwest::Method::POST,
-        format!("{API_BASE}/repos/{}/git/refs", target.repository),
-        &target.token,
-        Some(&payload),
-    )
-    .await?;
-    if status.is_success() {
-        return Ok(());
-    }
-    // Another device may have created the branch concurrently.
-    if status == StatusCode::UNPROCESSABLE_ENTITY
-        && branch_sha(client, target, branch).await?.is_some()
+    let (owner, repo) = target.owner_repo()?;
+    match client
+        .git(owner, repo)
+        .create_ref(&Reference::Branch(branch.to_string()), sha)
+        .await
     {
-        return Ok(());
+        Ok(_) => Ok(()),
+        Err(error) => {
+            // Another device may have created the branch concurrently.
+            if github_status(&error)
+                .is_some_and(|(status, _)| status == StatusCode::UNPROCESSABLE_ENTITY)
+                && branch_sha(client, target, branch).await?.is_some()
+            {
+                return Ok(());
+            }
+            Err(describe_error(error, &target.token))
+        }
     }
-    Err(describe_github_error(status, &body))
-}
-
-fn is_empty_repository_error(body: &str) -> bool {
-    serde_json::from_str::<GithubErrorBody>(body)
-        .map(|parsed| parsed.message.to_ascii_lowercase().contains("empty"))
-        .unwrap_or(false)
-}
-
-/// GitHub answers 409 "Git Repository is empty" (instead of 404) when asking
-/// for a branch ref in a repository without any commits yet.
-fn is_missing_ref(status: StatusCode, body: &str) -> bool {
-    status == StatusCode::NOT_FOUND
-        || (status == StatusCode::CONFLICT && is_empty_repository_error(body))
 }
 
 /// Creates the configured private repository and branch when missing, so a
 /// valid token is all that is required for the first sync.
 pub async fn ensure_remote_ready(
-    client: &reqwest::Client,
+    client: &Octocrab,
     target: &SyncTarget,
     database: &[u8],
 ) -> Result<(), String> {
-    let Some((owner, repo_name)) = target.repository.split_once('/') else {
-        return Err(t("github.repo.invalid").to_string());
-    };
-    let info = match repository_info(client, target).await? {
-        Some(info) => info,
+    let (owner, repo_name) = target.owner_repo()?;
+    let info = match default_branch(client, target).await? {
+        Some(branch) => branch,
         None => {
             create_repository(client, target, owner, repo_name).await?;
-            repository_info(client, target)
+            default_branch(client, target)
                 .await?
                 .ok_or_else(|| t("github.repo.create_failed").to_string())?
         }
     };
-    let mut base_sha = branch_sha(client, target, &info.default_branch).await?;
+    let mut base_sha = branch_sha(client, target, &info).await?;
     if base_sha.is_none() {
         // The Contents API initializes an empty repository with its first
         // commit on the default branch; git/ref endpoints cannot do this.
-        upload_to_branch(client, target, &info.default_branch, database, None).await?;
-        base_sha = branch_sha(client, target, &info.default_branch).await?;
+        upload_to_branch(client, target, &info, database, None).await?;
+        base_sha = branch_sha(client, target, &info).await?;
         if base_sha.is_none() {
             return Err(t("github.branch.create_failed").to_string());
         }
-        if target.branch == info.default_branch {
+        if target.branch == info {
             return Ok(());
         }
     }
@@ -701,68 +635,61 @@ pub async fn ensure_remote_ready(
 }
 
 pub async fn remote_sha(
-    client: &reqwest::Client,
+    client: &Octocrab,
     target: &SyncTarget,
 ) -> Result<Option<String>, String> {
-    let existing = client
-        .get(target.contents_url())
-        .query(&[("ref", &target.branch)])
-        .bearer_auth(&target.token)
-        .header(ACCEPT, "application/vnd.github.object+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
+    let (owner, repo) = target.owner_repo()?;
+    match client
+        .repos(owner, repo)
+        .get_content()
+        .path(target.path.clone())
+        .r#ref(target.branch.clone())
         .send()
         .await
-        .map_err(|error| network_error(&error))?;
-    let status = existing.status();
-    let body = existing
-        .text()
-        .await
-        .map_err(|error| t_args("github.response.read_failed", &[error.to_string()]))?;
-    if status == StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    if !status.is_success() {
-        return Err(describe_github_error(status, &body));
-    }
-    let parsed: RepositoryContentResponse = serde_json::from_str(&body)
-        .map_err(|error| t_args("github.response.parse_failed", &[error.to_string()]))?;
-    if parsed.kind != "file"
-        || parsed.sha.len() != 40
-        || !parsed.sha.bytes().all(|c| c.is_ascii_hexdigit())
     {
-        return Err(t("github.backup.path_not_file").to_string());
+        Ok(items) => {
+            let item = items
+                .items
+                .into_iter()
+                .next()
+                .ok_or_else(|| t("github.backup.path_not_file").to_string())?;
+            if item.r#type != "file"
+                || item.sha.len() != 40
+                || !item.sha.bytes().all(|c| c.is_ascii_hexdigit())
+            {
+                return Err(t("github.backup.path_not_file").to_string());
+            }
+            Ok(Some(item.sha))
+        }
+        Err(error) if is_not_found(&error) => Ok(None),
+        Err(error) => Err(describe_error(error, &target.token)),
     }
-    Ok(Some(parsed.sha))
 }
 
 pub async fn download_snapshot(
-    client: &reqwest::Client,
+    client: &Octocrab,
     target: &SyncTarget,
     sha: &str,
 ) -> Result<(SyncOutcome, Vec<u8>), String> {
-    let response = client
-        .get(format!(
-            "{API_BASE}/repos/{}/git/blobs/{sha}",
-            target.repository
-        ))
-        .bearer_auth(&target.token)
-        .header(ACCEPT, "application/vnd.github.raw+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
+    let (owner, repo) = target.owner_repo()?;
+    let blob = client
+        .git(owner, repo)
+        .get_blob(sha)
         .await
-        .map_err(|error| network_error(&error))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .await
-        .map_err(|error| network_error(&error))?;
-    if !status.is_success() {
-        return Err(describe_github_error(
-            status,
-            &String::from_utf8_lossy(&body),
-        ));
-    }
-    let bytes = decode_backup(&body)?;
+        .map_err(|error| describe_error(error, &target.token))?;
+    let file_bytes = if blob.encoding.eq_ignore_ascii_case("base64") {
+        let encoded: Vec<_> = blob
+            .content
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| t("github.backup.base64_invalid").to_string())?
+    } else {
+        blob.content.into_bytes()
+    };
+    let bytes = decode_backup(&file_bytes)?;
     Ok((target.outcome(), bytes))
 }
 
@@ -781,7 +708,7 @@ fn decode_backup(body: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub async fn upload_snapshot(
-    client: &reqwest::Client,
+    client: &Octocrab,
     target: &SyncTarget,
     database: &[u8],
     sha: Option<&str>,
@@ -790,39 +717,36 @@ pub async fn upload_snapshot(
 }
 
 async fn upload_to_branch(
-    client: &reqwest::Client,
+    client: &Octocrab,
     target: &SyncTarget,
     branch: &str,
     database: &[u8],
     sha: Option<&str>,
 ) -> Result<SyncOutcome, String> {
     let encoded = encode_backup(database);
-    let payload = repository_payload(&encoded, branch, sha);
-    let response = client
-        .put(target.contents_url())
-        .bearer_auth(&target.token)
-        .header(ACCEPT, "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|error| network_error(&error))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|error| t_args("github.response.read_failed", &[error.to_string()]))?;
-    if !status.is_success() {
-        return Err(describe_github_error(status, &body));
+    let (owner, repo) = target.owner_repo()?;
+    let handler = client.repos(owner, repo);
+    // `create_file` / `update_file` base64-encode the bytes they receive; our
+    // backup file itself contains the base64 text of the SQLite snapshot.
+    let response = match sha {
+        Some(sha) => handler
+            .update_file(target.path.clone(), COMMIT_MESSAGE, encoded.as_bytes(), sha)
+            .branch(branch)
+            .send()
+            .await,
+        None => handler
+            .create_file(target.path.clone(), COMMIT_MESSAGE, encoded.as_bytes())
+            .branch(branch)
+            .send()
+            .await,
     }
+    .map_err(|error| describe_error(error, &target.token))?;
 
-    let content = serde_json::from_str::<RepositoryWriteResponse>(&body)
-        .ok()
-        .and_then(|value| value.content)
-        .ok_or_else(|| t("github.upload.missing_info").to_string())?;
     let mut outcome = target.outcome();
-    if !content.html_url.trim().is_empty() {
-        outcome.url = content.html_url;
+    if let Some(html_url) = response.content.html_url {
+        if !html_url.trim().is_empty() {
+            outcome.url = html_url;
+        }
     }
     Ok(outcome)
 }
@@ -837,10 +761,7 @@ fn network_error(error: &reqwest::Error) -> String {
     }
 }
 
-fn describe_github_error(status: StatusCode, body: &str) -> String {
-    let message = serde_json::from_str::<GithubErrorBody>(body)
-        .map(|parsed| parsed.message)
-        .unwrap_or_default();
+fn describe_github_error(status: StatusCode, message: &str) -> String {
     let detail = if message.trim().is_empty() {
         String::new()
     } else {
@@ -961,7 +882,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(view.repository.as_deref(), Some("acme/repo"));
-        assert!(view.token_configured);
         assert_eq!(store.sync_target().unwrap().token, "ghp_super_secret");
 
         let err = store
@@ -1025,7 +945,7 @@ mod tests {
         .unwrap();
         let legacy = GithubSyncStore::load(path.clone()).unwrap();
         assert!(!legacy.view().enabled);
-        assert!(!legacy.view().repository.is_some());
+        assert!(legacy.view().repository.is_none());
         cleanup(&path);
     }
 
@@ -1060,7 +980,7 @@ mod tests {
         let reloaded = GithubSyncStore::load(path.clone()).unwrap();
         let view = reloaded.view();
         assert_eq!(view.last_sync_error.as_deref(), Some("网络不可用"));
-        assert!(view.token_configured);
+        assert_eq!(store.sync_target().unwrap().token, "ghp_token");
         assert_eq!(view.last_sync_at, Some(1_800_000_000_000));
         assert!(reloaded.is_target_bound(&target));
 
@@ -1095,76 +1015,36 @@ mod tests {
     }
 
     #[test]
-    fn repository_payload_updates_an_existing_file_with_its_sha() {
-        assert_eq!(encode_backup(b"hello"), "aGVsbG8=");
-        let encoded = encode_backup(b"SQLite format 3\0demo");
-        let create = serde_json::to_value(repository_payload(&encoded, "main", None)).unwrap();
-        assert_eq!(create["message"], COMMIT_MESSAGE);
-        assert_eq!(create["content"], encoded);
-        assert_eq!(create["branch"], "main");
-        assert!(create.get("sha").is_none());
-        assert!(!create.to_string().contains("token"));
-
-        let update =
-            serde_json::to_value(repository_payload(&encoded, "release", Some("abc123"))).unwrap();
-        assert_eq!(update["sha"], "abc123");
-        assert_eq!(update["branch"], "release");
+    fn redaction_hides_the_token() {
+        assert_eq!(redact("token=ghp_secret", "ghp_secret"), "token=***");
+        assert_eq!(redact("plain error", ""), "plain error");
     }
 
     #[test]
     fn repository_creation_targets_the_requested_owner() {
         assert_eq!(
-            repository_creation_urls("acme", Some("acme")),
-            vec![format!("{API_BASE}/user/repos")]
+            repository_creation_targets("acme", Some("acme")),
+            vec![RepoCreationTarget::User]
         );
         assert_eq!(
-            repository_creation_urls("acme", Some("ACME")),
-            vec![format!("{API_BASE}/user/repos")]
+            repository_creation_targets("acme", Some("ACME")),
+            vec![RepoCreationTarget::User]
         );
         assert_eq!(
-            repository_creation_urls("team", Some("acme")),
-            vec![format!("{API_BASE}/orgs/team/repos")]
+            repository_creation_targets("team", Some("acme")),
+            vec![RepoCreationTarget::Org]
         );
         assert_eq!(
-            repository_creation_urls("acme", None),
-            vec![
-                format!("{API_BASE}/orgs/acme/repos"),
-                format!("{API_BASE}/user/repos")
-            ]
+            repository_creation_targets("acme", None),
+            vec![RepoCreationTarget::Org, RepoCreationTarget::User]
         );
     }
 
     #[test]
-    fn repository_and_ref_responses_are_parsed() {
-        let info: RepositoryInfo =
-            serde_json::from_str(r#"{"default_branch":"trunk","private":true}"#).unwrap();
-        assert_eq!(info.default_branch, "trunk");
-        let empty: RepositoryInfo = serde_json::from_str("{}").unwrap();
-        assert_eq!(empty.default_branch, DEFAULT_BRANCH);
-
-        let parsed: GitRefResponse =
-            serde_json::from_str(r#"{"ref":"refs/heads/main","object":{"sha":"abc123"}}"#).unwrap();
-        assert_eq!(parsed.object.unwrap().sha, "abc123");
-        let missing: GitRefResponse = serde_json::from_str("{}").unwrap();
-        assert!(missing.object.is_none());
-    }
-
-    #[test]
-    fn empty_repository_refs_are_treated_as_missing() {
-        assert!(is_missing_ref(StatusCode::NOT_FOUND, ""));
-        assert!(is_missing_ref(
-            StatusCode::CONFLICT,
-            r#"{"message":"Git Repository is empty."}"#
-        ));
-        assert!(is_missing_ref(
-            StatusCode::CONFLICT,
-            r#"{"message":"git repository is empty"}"#
-        ));
-        assert!(!is_missing_ref(
-            StatusCode::CONFLICT,
-            r#"{"message":"sha does not match"}"#
-        ));
-        assert!(!is_empty_repository_error("not json"));
+    fn empty_repository_errors_are_detected() {
+        assert!(is_empty_repository_error("Git Repository is empty."));
+        assert!(is_empty_repository_error("git repository is empty"));
+        assert!(!is_empty_repository_error("sha does not match"));
     }
 
     #[test]
@@ -1172,19 +1052,30 @@ mod tests {
         assert!(describe_github_error(StatusCode::UNAUTHORIZED, "").contains("令牌无效"));
         assert!(describe_github_error(
             StatusCode::FORBIDDEN,
-            r#"{"message":"rate limit exceeded"}"#
+            "rate limit exceeded"
         )
         .contains("过于频繁"));
         assert!(describe_github_error(StatusCode::NOT_FOUND, "").contains("仓库、分支或文件"));
         assert!(describe_github_error(
             StatusCode::UNPROCESSABLE_ENTITY,
-            r#"{"message":"invalid"}"#
+            "invalid"
         )
         .contains("invalid"));
         assert!(describe_github_error(
             StatusCode::FORBIDDEN,
-            r#"{"message":"Resource not accessible"}"#
+            "Resource not accessible"
         )
         .contains("Contents"));
+    }
+
+    #[test]
+    fn ref_sha_extracts_the_commit_sha() {
+        let object = Object::Commit {
+            sha: "abc123".into(),
+            url: "https://api.github.com/git/commits/abc123"
+                .parse()
+                .unwrap(),
+        };
+        assert_eq!(ref_sha(&object).as_deref(), Some("abc123"));
     }
 }

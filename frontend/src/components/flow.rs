@@ -28,7 +28,7 @@ fn live_text(raw: &str, max: usize) -> String {
 
 fn apply_mutation(
     todo_id: i64,
-    mut record: Signal<TaskFlowRecord>,
+    record: Signal<TaskFlowRecord>,
     id: &str,
     on_save: EventHandler<TaskFlowInput>,
     f: impl FnOnce(&mut TaskFlowRecord, &str),
@@ -1815,6 +1815,7 @@ fn auto_route_data(
     Some((p, route, q))
 }
 
+#[cfg(test)]
 fn auto_route_points(flow: &TaskFlow, edge: &FlowEdge) -> Option<Vec<(f32, f32)>> {
     let (p, route, q) = auto_route_data(flow, edge)?;
     let mut points = Vec::with_capacity(route.len() + 2);
@@ -2309,7 +2310,7 @@ fn fit_view_now(mut view: Signal<(f64, f64, f64)>, flow: &TaskFlow) {
 
 fn add_node_at(
     todo_id: i64,
-    mut draft: Signal<TaskFlowRecord>,
+    draft: Signal<TaskFlowRecord>,
     mut selected_node: Signal<Option<String>>,
     mut selected_edge: Signal<Option<String>>,
     mut selected_nodes: Signal<HashSet<String>>,
@@ -2359,7 +2360,7 @@ fn add_node_at(
 
 fn delete_selected_now(
     todo_id: i64,
-    mut draft: Signal<TaskFlowRecord>,
+    draft: Signal<TaskFlowRecord>,
     mut selected_node: Signal<Option<String>>,
     mut selected_edge: Signal<Option<String>>,
     mut selected_nodes: Signal<HashSet<String>>,
@@ -3107,7 +3108,7 @@ pub fn FlowEditorModal(
                                                             target,
                                                         }));
                                                     },
-                                                    ondblclick: move |event| {
+                                                    ondoubleclick: move |event| {
                                                         event.stop_propagation();
                                                         event.prevent_default();
                                                         let cp = event.client_coordinates();

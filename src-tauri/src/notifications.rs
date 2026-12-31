@@ -160,6 +160,7 @@ pub fn notify_flow_result(app: &AppHandle, title: String, body: String) {
         let Some(notification) = app.try_state::<Notification<Wry>>() else {
             return;
         };
+        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
         let mut builder = notification
             .builder()
             .id(id)
@@ -284,6 +285,7 @@ impl NotificationScheduler {
 
     #[cfg(mobile)]
     fn schedule_mobile(&self, notification: &Notification<Wry>, plan: &NotificationPlan) {
+        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
         let mut builder = notification
             .builder()
             .id(plan.id)

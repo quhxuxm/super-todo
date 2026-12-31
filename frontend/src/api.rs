@@ -396,10 +396,6 @@ pub async fn ai_install_agent(agent_id: &str) -> Result<String, String> {
     call("ai_install_agent", json!({ "agentId": agent_id })).await
 }
 
-pub async fn ai_list_models(agent_id: String) -> Result<Vec<String>, String> {
-    call("ai_list_models", json!({ "agentId": agent_id })).await
-}
-
 pub async fn ai_list_all_models(
 ) -> Result<std::collections::HashMap<String, Vec<AiModelOption>>, String> {
     call("ai_list_all_models", json!({})).await

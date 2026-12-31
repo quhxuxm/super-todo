@@ -88,7 +88,7 @@ fn record_sync_baseline(state: &AppState, target: &github::SyncTarget, sha: &str
 /// automatically; otherwise ask the user to pick a winner.
 async fn decide_divergence(
     state: &State<'_, AppState>,
-    client: &reqwest::Client,
+    client: &octocrab::Octocrab,
     target: &github::SyncTarget,
     sha: &str,
     outcome: github::SyncOutcome,
@@ -743,7 +743,7 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
     let target = with_sync(&state, |sync| sync.sync_target())?;
     let bound = with_sync(&state, |sync| Ok(sync.is_target_bound(&target)))?;
     let transfer = async {
-        let client = github::client()?;
+        let client = github::client(&target.token)?;
         if !bound {
             if let Some(sha) = github::remote_sha(&client, &target).await? {
                 let (outcome, remote_bytes) =
@@ -918,7 +918,7 @@ async fn github_sync_resolve(
         }
         "local" => {
             let bytes = snapshot_for_sync(&state)?;
-            let client = github::client()?;
+            let client = github::client(&pending.target.token)?;
             let outcome = github::upload_snapshot(&client, &pending.target, &bytes, Some(&pending.sha))
                 .await
                 .map_err(|error| {

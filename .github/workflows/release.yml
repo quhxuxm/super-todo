@@ -102,9 +102,18 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             artifact: linux-x86_64
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: linux-aarch64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: windows-x86_64
+          # Native ARM runner: avoids x64-host MSVC ARM64 cross-toolchain and
+          # WiX v3 (unavailable on windows-11-arm), so NSIS is the only bundle.
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            artifact: windows-aarch64
+            bundles: nsis
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -194,7 +203,7 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: cargo tauri build --target ${{ matrix.target }}
+        run: cargo tauri build --target ${{ matrix.target }} ${{ matrix.bundles && format('--bundles {0}', matrix.bundles) || '' }}
 
       - name: Collect updater artifacts
         shell: bash
@@ -351,12 +360,22 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: windows-x86_64
-          path: dist/windows
+          path: dist/windows-x86_64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-aarch64
+          path: dist/windows-aarch64
 
       - uses: actions/download-artifact@v4
         with:
           name: linux-x86_64
-          path: dist/linux
+          path: dist/linux-x86_64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-aarch64
+          path: dist/linux-aarch64
 
       - uses: actions/download-artifact@v4
         with:
@@ -436,13 +455,18 @@ jobs:
               if path.is_file():
                   shutil.copy2(path, root / path.name.replace(" ", "."))
 
-          def first(pattern, contains=None):
+          def first(pattern, contains=None, any_of=None):
               matches = [
                   path for path in sorted(root.glob(pattern))
                   if path.is_file() and not path.name.endswith(".sig")
               ]
               if contains is not None:
                   matches = [path for path in matches if contains in path.name]
+              if any_of is not None:
+                  matches = [
+                      path for path in matches
+                      if any(token in path.name for token in any_of)
+                  ]
               return matches[0] if matches else None
 
           tag = os.environ["RELEASE_TAG"]
@@ -471,20 +495,39 @@ jobs:
               }
               print(f"  + {key}: {artifact.name}")
 
+          X86 = ("x86_64", "amd64", "x64")
+          ARM = ("aarch64", "arm64")
+
           mac = first("*.app.tar.gz")
           add("darwin-aarch64", mac)
 
-          nsis = first("*x64-setup.exe") or first("*-setup.exe")
-          add("windows-x86_64", nsis)
-          add("windows-x86_64-nsis", nsis)
-          msi = first("*.msi", contains="x64") or first("*.msi")
-          add("windows-x86_64-msi", msi)
+          nsis_x64 = first("*-setup.exe", any_of=X86)
+          add("windows-x86_64", nsis_x64)
+          add("windows-x86_64-nsis", nsis_x64)
+          add("windows-x86_64-msi", first("*.msi", any_of=X86))
 
-          appimage = first("*.AppImage.tar.gz") or first("*.AppImage")
-          add("linux-x86_64", appimage)
-          add("linux-x86_64-appimage", appimage)
-          add("linux-x86_64-deb", first("*.deb"))
-          add("linux-x86_64-rpm", first("*.rpm"))
+          nsis_arm = first("*-setup.exe", any_of=ARM)
+          add("windows-aarch64", nsis_arm)
+          add("windows-aarch64-nsis", nsis_arm)
+          add("windows-aarch64-msi", first("*.msi", any_of=ARM))
+
+          appimage_x64 = (
+              first("*.AppImage.tar.gz", any_of=X86)
+              or first("*.AppImage", any_of=X86)
+          )
+          add("linux-x86_64", appimage_x64)
+          add("linux-x86_64-appimage", appimage_x64)
+          add("linux-x86_64-deb", first("*.deb", any_of=X86))
+          add("linux-x86_64-rpm", first("*.rpm", any_of=X86))
+
+          appimage_arm = (
+              first("*.AppImage.tar.gz", any_of=ARM)
+              or first("*.AppImage", any_of=ARM)
+          )
+          add("linux-aarch64", appimage_arm)
+          add("linux-aarch64-appimage", appimage_arm)
+          add("linux-aarch64-deb", first("*.deb", any_of=ARM))
+          add("linux-aarch64-rpm", first("*.rpm", any_of=ARM))
 
           if not platforms:
               raise SystemExit("No signed updater artifacts were produced")

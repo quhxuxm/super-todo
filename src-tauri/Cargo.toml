@@ -19,9 +19,10 @@ serde_json = "1"
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 base64 = "0.22"
 tempfile = "3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
-# Enables SOCKS5 on the reqwest 0.13 instance used by tauri-plugin-updater.
-reqwest-updater = { package = "reqwest", version = "0.13", default-features = false, features = ["socks"] }
+reqwest = { version = "0.13.6", default-features = false, features = ["json", "rustls-no-provider", "socks"] }
+octocrab = { version = "0.55.7", default-features = false, features = ["reqwest"] }
+rustls = { version = "0.23.49", features = ["ring"] }
+http = "1.6.0"
 tokio = { version = "1", features = ["sync", "time"] }
 tauri-plugin-notification = "=2.8.1"
 tauri-plugin-updater = "2"

@@ -3062,7 +3062,7 @@ fn App() -> Element {
                 if settings_open_value {
                     div { class: "modal-overlay settings-overlay", role: "presentation",
                         div { class: "modal-backdrop", onclick: move |_| settings_open.set(false) }
-                        div { class: "modal-card settings-card", role: "dialog", aria_modal: "true", aria_label: {t("settings.title")},
+                        div { class: "modal-card settings-card", role: "dialog", aria_modal: "true", aria_label: t("settings.title"),
                             div { class: "settings-head",
                                 div { class: "settings-head-copy",
                                     div { class: "modal-eyebrow", "SETTINGS" }
@@ -3070,14 +3070,14 @@ fn App() -> Element {
                                 }
                                 button {
                                     class: "icon-btn modal-close",
-                                    title: {t("settings.close")},
-                                    aria_label: {t("settings.close")},
+                                    title: t("settings.close"),
+                                    aria_label: t("settings.close"),
                                     onclick: move |_| settings_open.set(false),
                                     Icon { name: "close", size: 18 }
                                 }
                             }
                             div { class: "settings-body",
-                                nav { class: "settings-nav", aria_label: {t("settings.title")},
+                                nav { class: "settings-nav", aria_label: t("settings.title"),
                                     for (tab_id, icon_name, label) in settings_tabs.iter() {
                                         {
                                             let tab_id = *tab_id;
