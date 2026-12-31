@@ -395,7 +395,7 @@ fn App() -> Element {
     let mut proxy_test_ok = use_signal(|| false);
     let mut sync_modal_error = use_signal(|| None::<String>);
     let mut sync_saving = use_signal(|| false);
-    let sync_running = use_signal(|| false);
+    let mut sync_running = use_signal(|| false);
     let mut sync_dirty = use_signal(|| false);
     let mut settings_drafts = use_signal(|| {
         SettingsDrafts::from_applied(
@@ -506,6 +506,7 @@ fn App() -> Element {
                     sync_dirty,
                     toast,
                     snapshot,
+                    Some(modal),
                 );
             }
         }
@@ -638,7 +639,40 @@ fn App() -> Element {
             sync_dirty,
             toast,
             snapshot,
+            Some(modal),
         );
+    };
+
+    let resolve_sync_conflict = move |choice: String| {
+        if sync_running() {
+            return;
+        }
+        sync_running.set(true);
+        spawn(async move {
+            match api::github_sync_resolve(&choice).await {
+                Ok(result) => {
+                    modal.set(None);
+                    let mut view = sync_config();
+                    view.last_sync_at = Some(result.synced_at);
+                    view.last_sync_url = Some(result.url.clone());
+                    view.last_sync_error = None;
+                    sync_config.set(view);
+                    if let Some(restored) = result.restored_snapshot {
+                        snapshot.set(Some(restored));
+                    }
+                    let message = if result.direction == SyncDirection::Pulled {
+                        t("sync.conflict.toast_github")
+                    } else {
+                        t("sync.conflict.toast_local")
+                    };
+                    toast_now(toast, message, ToastTone::Success);
+                }
+                Err(message) => {
+                    toast_now(toast, message, ToastTone::Error);
+                }
+            }
+            sync_running.set(false);
+        });
     };
 
     // Poll for writes made by the MCP server (or another process) and refresh
@@ -2351,6 +2385,7 @@ fn App() -> Element {
                                     sync_dirty,
                                     toast,
                                     snapshot,
+                                    Some(modal),
                                 );
                             } else {
                                 sync_modal_error.set(None);
@@ -2403,6 +2438,7 @@ fn App() -> Element {
                                 sync_dirty,
                                 toast,
                                 snapshot,
+                                Some(modal),
                             );
                         } else {
                             sync_modal_error.set(None);
@@ -2925,6 +2961,7 @@ fn App() -> Element {
                         on_save_progress: save_progress,
                         rerunning_ai_run_id: rerunning_ai_runs().first().copied(),
                         on_rerun_ai: rerun_ai_run,
+                        on_resolve_sync_conflict: resolve_sync_conflict,
                         on_created_todo: move |new_id| {
                             modal.set(None);
                             modal_error.set(None);
@@ -3470,6 +3507,7 @@ fn sync_after_mutation(
             sync_dirty,
             toast,
             snapshot,
+            None,
         );
     }
 }
@@ -4244,6 +4282,7 @@ fn run_sync_worker(
     mut sync_dirty: Signal<bool>,
     toast: Signal<Option<Toast>>,
     mut snapshot: Signal<Option<AppSnapshot>>,
+    modal: Option<Signal<Option<ModalState>>>,
 ) {
     if sync_running() {
         sync_dirty.set(true);
@@ -4274,6 +4313,17 @@ fn run_sync_worker(
                             "本机与 GitHub 数据一致，无需更新",
                             "Local and GitHub data already match; nothing to update",
                         ),
+                        SyncDirection::Conflict => {
+                            if let Some(conflict) = result.conflict {
+                                if let Some(mut modal) = modal {
+                                    modal.set(Some(ModalState::GithubSyncConflict(conflict)));
+                                } else {
+                                    toast_now(toast, t("sync.direction.conflict"), ToastTone::Info);
+                                }
+                            }
+                            sync_dirty.set(false);
+                            break;
+                        }
                     };
                     if let Some(restored) = result.restored_snapshot {
                         snapshot.set(Some(restored));

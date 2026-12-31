@@ -3105,6 +3105,7 @@ mod tests {
                 port: 0,
                 cancel: None,
             }),
+            sync_conflict: Mutex::new(None),
         };
         let (todo_id, run_id) = {
             let mut db = state.db.lock().unwrap();

@@ -25,7 +25,7 @@ mod storage;
 #[cfg(desktop)]
 mod tray;
 mod updater;
-use super_todo_store::{Database, SyncDecision};
+use super_todo_store::Database;
 use github::GithubSyncStore;
 use notifications::NotificationScheduler;
 
@@ -52,6 +52,29 @@ struct AppState {
     app_handle: Option<AppHandle>,
     /// Runtime state of the embedded MCP HTTP server, started on demand.
     mcp: Mutex<McpRuntime>,
+    /// Downloaded versions held while the user decides which side wins.
+    sync_conflict: Mutex<Option<PendingSyncConflict>>,
+}
+
+#[derive(Clone)]
+struct PendingSyncConflict {
+    target: github::SyncTarget,
+    outcome: github::SyncOutcome,
+    sha: String,
+    remote_bytes: Vec<u8>,
+}
+
+enum SyncTransfer {
+    Done {
+        outcome: github::SyncOutcome,
+        size_bytes: u64,
+        restored_snapshot: Option<AppSnapshot>,
+        direction: SyncDirection,
+    },
+    Conflict {
+        pending: PendingSyncConflict,
+        info: super_todo_core::GithubSyncConflict,
+    },
 }
 
 fn with_sync<T>(
@@ -637,29 +660,48 @@ fn github_sync_save_settings(
 }
 
 /// Compares the local and GitHub revisions before replacing either snapshot.
+fn conflict_info(target: &github::SyncTarget, local_revision: i64, remote_revision: i64) -> super_todo_core::GithubSyncConflict {
+    super_todo_core::GithubSyncConflict {
+        repository: target.repository.clone(),
+        file_name: target.path.clone(),
+        local_revision,
+        remote_revision,
+    }
+}
+
 #[tauri::command]
 async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult, String> {
+    if let Ok(mut pending) = state.sync_conflict.lock() {
+        *pending = None;
+    }
     let _gate = state.sync_gate.lock().await;
     let target = with_sync(&state, |sync| sync.sync_target())?;
     let bound = with_sync(&state, |sync| Ok(sync.is_target_bound(&target)))?;
     let transfer = async {
         let client = github::client()?;
         if !bound {
-            // First sync with this target, or the user switched repositories.
-            // An existing backup belongs to a separate dataset: adopt it so
-            // data from another repository can never overwrite this file.
             if let Some(sha) = github::remote_sha(&client, &target).await? {
                 let (outcome, remote_bytes) =
                     github::download_snapshot(&client, &target, &sha).await?;
-                let restored = with_db(&state, |db| {
-                    db.restore_backup(&state.data_dir, &remote_bytes)
-                })?;
-                return Ok((
+                let (differs, local_revision, remote_revision) =
+                    with_db(&state, |db| db.compare_backup(&state.data_dir, &remote_bytes))?;
+                if differs {
+                    return Ok(SyncTransfer::Conflict {
+                        pending: PendingSyncConflict {
+                            target: target.clone(),
+                            outcome,
+                            sha,
+                            remote_bytes,
+                        },
+                        info: conflict_info(&target, local_revision, remote_revision),
+                    });
+                }
+                return Ok(SyncTransfer::Done {
                     outcome,
-                    remote_bytes.len() as u64,
-                    Some(restored),
-                    SyncDirection::Pulled,
-                ));
+                    size_bytes: remote_bytes.len() as u64,
+                    restored_snapshot: None,
+                    direction: SyncDirection::Unchanged,
+                });
             }
         }
         let bytes = snapshot_for_sync(&state)?;
@@ -668,28 +710,38 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
         // A concurrent writer can win between GET and PUT. Recompare with
         // that version before another attempt instead of reusing its new SHA.
         for attempt in 0..3 {
-            if let Some(sha) = remote.as_ref() {
-                let (outcome, bytes) = github::download_snapshot(&client, &target, sha).await?;
-                let decision = with_db(&state, |db| db.reconcile_backup(&state.data_dir, &bytes))?;
-                match decision {
-                    SyncDecision::Pull(snapshot) => {
-                        return Ok((
+            if let Some(sha) = remote.clone() {
+                let (outcome, remote_bytes) =
+                    github::download_snapshot(&client, &target, &sha).await?;
+                let (differs, local_revision, remote_revision) =
+                    with_db(&state, |db| db.compare_backup(&state.data_dir, &remote_bytes))?;
+                if differs {
+                    return Ok(SyncTransfer::Conflict {
+                        pending: PendingSyncConflict {
+                            target: target.clone(),
                             outcome,
-                            bytes.len() as u64,
-                            Some(snapshot),
-                            SyncDirection::Pulled,
-                        ))
-                    }
-                    SyncDecision::Unchanged => {
-                        return Ok((outcome, bytes.len() as u64, None, SyncDirection::Unchanged))
-                    }
-                    SyncDecision::Upload => {}
+                            sha,
+                            remote_bytes,
+                        },
+                        info: conflict_info(&target, local_revision, remote_revision),
+                    });
                 }
+                return Ok(SyncTransfer::Done {
+                    outcome,
+                    size_bytes: remote_bytes.len() as u64,
+                    restored_snapshot: None,
+                    direction: SyncDirection::Unchanged,
+                });
             }
 
             match github::upload_snapshot(&client, &target, &bytes, remote.as_deref()).await {
                 Ok(outcome) => {
-                    return Ok((outcome, bytes.len() as u64, None, SyncDirection::Uploaded))
+                    return Ok(SyncTransfer::Done {
+                        outcome,
+                        size_bytes: bytes.len() as u64,
+                        restored_snapshot: None,
+                        direction: SyncDirection::Uploaded,
+                    })
                 }
                 Err(error) if attempt < 2 => match github::remote_sha(&client, &target).await {
                     Ok(current) if current != remote => remote = current,
@@ -703,12 +755,16 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
     .await;
 
     match transfer {
-        Ok((outcome, size_bytes, restored_snapshot, direction)) => {
+        Ok(SyncTransfer::Done {
+            outcome,
+            size_bytes,
+            restored_snapshot,
+            direction,
+        }) => {
             let synced_at = now_ms();
             let _ = with_sync(&state, |sync| {
                 sync.record_sync_success(&target, &outcome, synced_at)
             });
-            // A pull may have replaced the whole database; rebuild reminders.
             if restored_snapshot.is_some() {
                 reschedule(&state);
             }
@@ -720,6 +776,26 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
                 file_name: outcome.file_name,
                 direction,
                 restored_snapshot,
+                conflict: None,
+            })
+        }
+        Ok(SyncTransfer::Conflict { pending, info }) => {
+            let _ = with_sync(&state, |sync| {
+                sync.record_sync_failure(&super_todo_core::t("sync.direction.conflict"));
+                Ok(())
+            });
+            if let Ok(mut slot) = state.sync_conflict.lock() {
+                *slot = Some(pending);
+            }
+            Ok(GithubSyncResult {
+                repository: info.repository.clone(),
+                url: String::new(),
+                synced_at: now_ms(),
+                size_bytes: 0,
+                file_name: info.file_name.clone(),
+                direction: SyncDirection::Conflict,
+                restored_snapshot: None,
+                conflict: Some(info),
             })
         }
         Err(message) => {
@@ -730,6 +806,72 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
             Err(message)
         }
     }
+}
+
+/// Resolves a detected local/GitHub divergence according to the user's choice:
+/// `github` replaces the local database, `local` overwrites the GitHub backup.
+#[tauri::command]
+async fn github_sync_resolve(
+    state: State<'_, AppState>,
+    choice: String,
+) -> Result<GithubSyncResult, String> {
+    let pending = state
+        .sync_conflict
+        .lock()
+        .map_err(|_| super_todo_core::t("error.sync.unavailable").to_string())?
+        .take()
+        .ok_or_else(|| super_todo_core::t("sync.conflict.expired").to_string())?;
+    let _gate = state.sync_gate.lock().await;
+    let choice = choice.trim().to_ascii_lowercase();
+    let (outcome, size_bytes, restored_snapshot, direction) = match choice.as_str() {
+        "github" => {
+            let restored = with_db(&state, |db| {
+                db.restore_backup(&state.data_dir, &pending.remote_bytes)
+            })?;
+            (
+                pending.outcome,
+                pending.remote_bytes.len() as u64,
+                Some(restored),
+                SyncDirection::Pulled,
+            )
+        }
+        "local" => {
+            let bytes = snapshot_for_sync(&state)?;
+            let client = github::client()?;
+            let outcome = github::upload_snapshot(&client, &pending.target, &bytes, Some(&pending.sha))
+                .await
+                .map_err(|error| {
+                    if let Ok(mut slot) = state.sync_conflict.lock() {
+                        *slot = Some(pending.clone());
+                    }
+                    error
+                })?;
+            (outcome, bytes.len() as u64, None, SyncDirection::Uploaded)
+        }
+        _ => {
+            if let Ok(mut slot) = state.sync_conflict.lock() {
+                *slot = Some(pending);
+            }
+            return Err(super_todo_core::t("sync.conflict.invalid_choice").to_string());
+        }
+    };
+    let synced_at = now_ms();
+    let _ = with_sync(&state, |sync| {
+        sync.record_sync_success(&pending.target, &outcome, synced_at)
+    });
+    if restored_snapshot.is_some() {
+        reschedule(&state);
+    }
+    Ok(GithubSyncResult {
+        repository: outcome.repository,
+        url: outcome.url,
+        synced_at,
+        size_bytes,
+        file_name: outcome.file_name,
+        direction,
+        restored_snapshot,
+        conflict: None,
+    })
 }
 
 // -------------------------------------------------------------- AI actions
@@ -1073,6 +1215,7 @@ pub fn run() {
                 default_data_dir,
                 default_update_download_dir,
                 settings: Mutex::new(settings),
+                sync_conflict: Mutex::new(None),
                 app_handle: Some(app.handle().clone()),
                 mcp: Mutex::new(McpRuntime {
                     port: 0,
@@ -1139,6 +1282,7 @@ pub fn run() {
             github_sync_get_settings,
             github_sync_save_settings,
             github_sync_now,
+            github_sync_resolve,
             export_graph_image,
             set_ui_language,
             set_graph_arrow_direction,

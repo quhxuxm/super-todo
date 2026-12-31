@@ -132,6 +132,7 @@ fn tauri_ipc_smoke_test() {
             github_sync_get_settings,
             github_sync_save_settings,
             github_sync_now,
+            github_sync_resolve,
             set_graph_arrow_direction,
             sqlite_get_location,
             sqlite_save_location,
@@ -163,6 +164,7 @@ fn tauri_ipc_smoke_test() {
         default_data_dir: setup_dir.clone(),
         default_update_download_dir: setup_dir.join("default-update-packages"),
         settings: Mutex::new(storage::AppSettings::load(settings_path)),
+        sync_conflict: Mutex::new(None),
         app_handle: None,
         mcp: Mutex::new(McpRuntime {
             port: 0,

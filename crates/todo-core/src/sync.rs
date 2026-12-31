@@ -61,6 +61,18 @@ pub enum SyncDirection {
     Uploaded,
     /// Both sides already hold the same database.
     Unchanged,
+    /// Local and GitHub hold different versions; the user must choose which
+    /// side wins before anything is overwritten.
+    Conflict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubSyncConflict {
+    pub repository: String,
+    pub file_name: String,
+    pub local_revision: i64,
+    pub remote_revision: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,4 +86,6 @@ pub struct GithubSyncResult {
     pub direction: SyncDirection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_snapshot: Option<crate::AppSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<GithubSyncConflict>,
 }

@@ -249,6 +249,10 @@ pub async fn github_sync_now() -> Result<GithubSyncResult, String> {
     call("github_sync_now", json!({})).await
 }
 
+pub async fn github_sync_resolve(choice: &str) -> Result<GithubSyncResult, String> {
+    call("github_sync_resolve", json!({ "choice": choice })).await
+}
+
 /// Tells the backend which language to use for its messages.
 pub async fn set_ui_language(lang: String) -> Result<String, String> {
     call("set_ui_language", json!({ "lang": lang })).await

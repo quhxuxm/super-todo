@@ -19,7 +19,7 @@ use crate::components::flow::{records_for, FlowEditorModal, FlowGroup, FlowProgr
 use crate::components::graph::DependencyChange;
 use crate::components::icons::Icon;
 use crate::components::project_menu::{ProjectField, ProjectFilter};
-use crate::i18n::{priority_label, t, tf, tr};
+use crate::i18n::{priority_label, t, t_args, tf, tr};
 use crate::{date, focus_selector, focus_selector_if_desktop, shorten};
 
 const PALETTE: [&str; 7] = [
@@ -33,6 +33,8 @@ pub enum ModalState {
     ViewNotes(Todo),
     /// Full Markdown AI execution result opened from a task row.
     ViewAiResult(AiResultDetail),
+    /// Local and GitHub backups differ; ask which version should win.
+    GithubSyncConflict(super_todo_core::GithubSyncConflict),
     /// Graph-only dialog showing a task's title, notes and both dates.
     TaskOverview(Todo),
     CreateList,
@@ -159,6 +161,7 @@ pub fn ModalHost(
     on_save_progress: EventHandler<(i64, i64)>,
     rerunning_ai_run_id: Option<i64>,
     on_rerun_ai: EventHandler<i64>,
+    on_resolve_sync_conflict: EventHandler<String>,
 ) -> Element {
     match modal {
         ModalState::EditTodo { todo, ai_tab } => {
@@ -227,6 +230,13 @@ pub fn ModalHost(
                 }
             }
         }
+        ModalState::GithubSyncConflict(conflict) => rsx! {
+            GithubSyncConflictModal {
+                conflict,
+                on_close: on_close,
+                on_resolve: on_resolve_sync_conflict,
+            }
+        },
         ModalState::TaskOverview(todo) => {
             let key = "task-overview";
             let todo_for_edit = todo.clone();
@@ -2754,6 +2764,57 @@ fn ConfirmClearCompletedModal(
                         if busy { {tr("清理中…", "Clearing…")} } else { {tr("全部清除", "Clear all")} }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[component]
+fn GithubSyncConflictModal(
+    conflict: super_todo_core::GithubSyncConflict,
+    on_close: EventHandler<()>,
+    on_resolve: EventHandler<String>,
+) -> Element {
+    let repository = conflict.repository.clone();
+    let file_name = conflict.file_name.clone();
+    let local_revision = conflict.local_revision;
+    let remote_revision = conflict.remote_revision;
+    rsx! {
+        div {
+            class: "modal-overlay",
+            div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
+            div { class: "modal-card confirm-modal", role: "dialog",
+                aria_label: t("sync.conflict.title"),
+                div { class: "confirm-art warn", Icon { name: "repeat", size: 26 } }
+                div { class: "modal-eyebrow", "SYNC CONFLICT" }
+                h2 { class: "confirm-title", {t("sync.conflict.title")} }
+                p { class: "confirm-body",
+                    {t_args("sync.conflict.desc", &[repository])}
+                }
+                p { class: "confirm-body",
+                    {t_args("sync.conflict.revisions", &[local_revision.to_string(), remote_revision.to_string()])}
+                }
+                div { class: "confirm-actions",
+                    button {
+                        r#type: "button",
+                        class: "btn-secondary",
+                        onclick: move |_| on_close.call(()),
+                        {t("sync.conflict.cancel")}
+                    }
+                    button {
+                        r#type: "button",
+                        class: "btn-secondary",
+                        onclick: move |_| on_resolve.call("local".to_string()),
+                        {t("sync.conflict.use_local")}
+                    }
+                    button {
+                        r#type: "button",
+                        class: "btn-primary",
+                        onclick: move |_| on_resolve.call("github".to_string()),
+                        {t("sync.conflict.use_github")}
+                    }
+                }
+                p { class: "field-note", "{file_name}" }
             }
         }
     }

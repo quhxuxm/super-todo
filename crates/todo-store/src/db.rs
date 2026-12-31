@@ -1427,6 +1427,20 @@ impl Database {
         Ok((staging, path, source, snapshot))
     }
 
+    /// Compares a validated remote backup with the local database without
+    /// modifying either side, so the UI can ask which version to keep.
+    pub fn compare_backup(
+        &self,
+        directory: &Path,
+        bytes: &[u8],
+    ) -> Result<(bool, i64, i64), String> {
+        let (_staging, _path, source, snapshot) = Self::stage_backup(directory, bytes)?;
+        let local_revision = self.revision()?;
+        let remote_revision = source.revision()?;
+        let differs = local_revision != remote_revision || self.snapshot()? != snapshot;
+        Ok((differs, local_revision, remote_revision))
+    }
+
     /// Compare under the write mutex, using any local edits committed while
     /// the backup was downloading. SQLite's backup API replaces the local
     /// database atomically only after the remote copy passes validation.
@@ -2821,6 +2835,26 @@ mod tests {
         };
         assert!(snapshot.todos.is_empty());
         assert_eq!(remote.revision().unwrap(), local.revision().unwrap());
+    }
+
+    #[test]
+    fn compare_backup_detects_divergence_without_modifying_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote.db");
+        let mut remote = Database::open_in_memory().unwrap();
+        create_task(&mut remote, "GitHub 任务");
+        remote.export_snapshot(&path).unwrap();
+        let remote_bytes = std::fs::read(&path).unwrap();
+
+        let mut local = Database::open_in_memory().unwrap();
+        create_task(&mut local, "本机任务");
+        let local_before = local.snapshot().unwrap();
+        let (differs, local_revision, remote_revision) =
+            local.compare_backup(dir.path(), &remote_bytes).unwrap();
+        assert!(differs);
+        assert!(local_revision > 0 && remote_revision > 0);
+        assert_eq!(local.snapshot().unwrap(), local_before);
+        assert_eq!(local.compare_backup(dir.path(), &remote_bytes).unwrap().0, differs);
     }
 
     #[test]
