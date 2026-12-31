@@ -2809,4 +2809,21 @@
       event.preventDefault();
     });
   }
+
+  // Native WebViews do not follow target="_blank" links (docs, AI results,
+  // notes previews), so route external links through the desktop opener.
+  document.addEventListener("click", (event) => {
+    if (!hasTauri() || event.defaultPrevented) return;
+    const target = event.target;
+    const anchor = target && target.closest ? target.closest("a[href]") : null;
+    if (!anchor) return;
+    const editable = anchor.closest('[contenteditable="true"]');
+    if (editable && !(event.metaKey || event.ctrlKey)) return;
+    const href = anchor.href || anchor.getAttribute("href") || "";
+    if (!/^(https?:|mailto:)/i.test(href)) return;
+    event.preventDefault();
+    window.__TAURI_INTERNALS__.invoke("open_external_url", { url: href }).catch(
+      (error) => console.error("open external link failed", error)
+    );
+  });
 })();

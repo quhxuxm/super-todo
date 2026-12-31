@@ -225,6 +225,25 @@ fn bootstrap(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     with_db(&state, |db| db.snapshot())
 }
 
+/// Opens documentation and AI-result links in the system browser instead of
+/// letting the WebView swallow `target="_blank"` navigation.
+#[tauri::command]
+fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:"))
+    {
+        return Err("unsupported link".to_string());
+    }
+    app.opener()
+        .open_url(trimmed, None::<&str>)
+        .map_err(|error| error.to_string())
+}
+
 /// Starts the embedded Streamable HTTP MCP endpoint on a background thread.
 /// Returns the chosen port, or `None` when no loopback port was available.
 fn start_mcp_http(
@@ -1270,6 +1289,7 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_dialog::init());
     builder
+        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
@@ -1358,6 +1378,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            open_external_url,
             external_change_stamp,
             agent_mcp_status,
             agent_mcp_start_and_configure,
