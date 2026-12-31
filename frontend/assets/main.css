@@ -14522,6 +14522,7 @@ button.relation-chip:focus-visible {
     padding: 0 32px 0 32px;
     border-radius: 10px;
     font-size: 12.5px;
+    line-height: 34px;
 }
 .mcp-agent-toolbar .agent-search-icon {
     left: 11px;
@@ -14712,7 +14713,21 @@ button.relation-chip:focus-visible {
     border: 0;
     border-radius: 0;
     background: var(--t-surface, #fff);
-    overflow: hidden;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--t-border-strong, #c9baa6) transparent;
+}
+.mcp-agent-details > * {
+    flex: none;
+}
+.mcp-agent-details::-webkit-scrollbar {
+    width: 6px;
+}
+.mcp-agent-details::-webkit-scrollbar-thumb {
+    border-radius: 999px;
+    background: var(--t-border-strong, #c9baa6);
 }
 .mcp-agent-details-head {
     display: flex;
@@ -14847,6 +14862,12 @@ button.relation-chip:focus-visible {
     color: var(--muted, #8a7d6e);
     font-size: 11px;
     font-weight: 600;
+}
+.mcp-agent-info-row-command {
+    align-items: center;
+}
+.mcp-agent-info-row-command .mcp-agent-info-key {
+    padding-top: 0;
 }
 .mcp-agent-command {
     display: flex;

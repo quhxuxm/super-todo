@@ -6,11 +6,13 @@
 //! over stdio JSON-RPC instead of agent-specific CLI flags.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
@@ -22,7 +24,7 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client};
-use super_todo_core::t_args;
+use super_todo_core::{t, t_args};
 
 use crate::storage::{AgentInfo, ModelOption};
 
@@ -376,6 +378,11 @@ fn is_system_cmd_shell(exec: &str, candidate: &Path) -> bool {
 /// added to the Windows user PATH).
 fn extra_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    if let Some(node_bin) = portable_node_bin_dir() {
+        if node_bin.is_dir() {
+            dirs.push(node_bin);
+        }
+    }
     if cfg!(windows) {
         if let Some(appdata) = std::env::var_os("APPDATA") {
             dirs.push(PathBuf::from(appdata).join("npm"));
@@ -622,34 +629,9 @@ fn agent_path(exec: &Path) -> Option<String> {
 /// Environment overrides required by the app's proxy settings, passed to the
 /// ACP child process via `AcpAgentConfig::envs`.
 fn agent_env(exec: &Path) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
+    let mut env = proxy_env_vars();
     if let Some(path) = agent_path(exec) {
         env.insert("PATH".to_string(), path);
-    }
-    let proxy_vars = [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ];
-    let no_proxy_vars = ["NO_PROXY", "no_proxy"];
-    if crate::proxy::enabled() {
-        if let Some(url) = crate::proxy::url() {
-            for name in proxy_vars {
-                env.insert(name.to_string(), url.clone());
-            }
-            for name in no_proxy_vars {
-                env.insert(name.to_string(), "localhost,127.0.0.1,::1".to_string());
-            }
-        }
-    } else {
-        // ACP's process config only sets env vars; empty values bypass any
-        // system proxy inherited from the host environment.
-        for name in proxy_vars.iter().chain(no_proxy_vars.iter()) {
-            env.insert((*name).to_string(), String::new());
-        }
     }
     env
 }
@@ -1044,6 +1026,565 @@ fn model_option_from_entry(
     }
 }
 
+// ------------------------------------------------------------- agent install
+
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const NODE_INDEX_URL: &str = "https://nodejs.org/dist/index.json";
+
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
+
+/// Private Node.js runtime used when npm is missing on the machine. Keeping it
+/// under the user's home avoids requiring administrator privileges and makes
+/// globally installed ACP adapters discoverable by `extra_search_dirs`.
+fn portable_node_dir() -> Option<PathBuf> {
+    home_dir().map(|home| home.join(".super-todo").join("node"))
+}
+
+fn portable_node_bin_dir() -> Option<PathBuf> {
+    portable_node_dir().map(|dir| {
+        if cfg!(windows) {
+            dir
+        } else {
+            dir.join("bin")
+        }
+    })
+}
+
+fn has_portable_npm(dir: &Path) -> bool {
+    let bin = if cfg!(windows) { dir.to_path_buf() } else { dir.join("bin") };
+    if cfg!(windows) {
+        bin.join("npm.cmd").is_file() || bin.join("npm.exe").is_file()
+    } else {
+        bin.join("npm").is_file()
+    }
+}
+
+#[cfg(not(windows))]
+fn login_shell() -> PathBuf {
+    std::env::var_os("SHELL")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| !matches!(name, "fish" | "csh" | "tcsh"))
+        })
+        .unwrap_or_else(|| PathBuf::from("sh"))
+}
+
+fn login_shell_which(name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut command = Command::new("cmd.exe");
+        command.args(["/D", "/C", &format!("where {name}")]);
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+        let output = command.output().ok()?;
+        return String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .find(|path| path.is_file());
+    }
+    #[cfg(not(windows))]
+    {
+        let script = format!("command -v {name} 2>/dev/null || true");
+        let output = Command::new(login_shell())
+            .args(["-lc", script.as_str()])
+            .output()
+            .ok()?;
+        return String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .find(|path| path.is_file());
+    }
+}
+
+fn find_tool(name: &str) -> Option<PathBuf> {
+    let names: Vec<String> = if cfg!(windows) {
+        vec![format!("{name}.cmd"), format!("{name}.exe"), name.to_string()]
+    } else {
+        vec![name.to_string()]
+    };
+    names
+        .into_iter()
+        .find_map(|candidate| find_in_path(&candidate))
+        .or_else(|| login_shell_which(name))
+}
+
+fn has_npm() -> bool {
+    find_tool("npm").is_some()
+}
+
+fn install_node_error(detail: impl AsRef<str>) -> String {
+    t_args("mcp.agent.install_node_failed", &[detail.as_ref()])
+}
+
+fn node_platform() -> Result<(&'static str, &'static str), String> {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        other => return Err(install_node_error(format!("unsupported architecture: {other}"))),
+    };
+    let os = if cfg!(windows) {
+        "win"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        return Err(install_node_error("unsupported operating system"));
+    };
+    Ok((os, arch))
+}
+
+fn install_http_client() -> Result<reqwest::blocking::Client, String> {
+    #[allow(deprecated)]
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+    let mut builder = reqwest::blocking::Client::builder()
+        .user_agent(format!("SuperTodo/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(INSTALL_TIMEOUT);
+    if crate::proxy::enabled() {
+        let url = crate::proxy::url()
+            .ok_or_else(|| install_node_error(t("proxy.error.invalid_url").to_string()))?;
+        let proxy = reqwest::Proxy::all(url)
+            .map_err(|error| install_node_error(error.to_string()))?;
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|error| install_node_error(error.to_string()))
+}
+
+fn latest_lts_node_version(client: &reqwest::blocking::Client, platform_token: &str) -> Result<String, String> {
+    let index: Vec<serde_json::Value> = client
+        .get(NODE_INDEX_URL)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .and_then(|response| response.json())
+        .map_err(|error| install_node_error(format!("could not query Node.js releases: {error}")))?;
+    let is_lts = |entry: &&serde_json::Value| {
+        entry
+            .get("lts")
+            .is_some_and(|value| !value.is_null() && value != &serde_json::Value::Bool(false))
+    };
+    let has_platform = |entry: &&serde_json::Value| {
+        entry
+            .get("files")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|files| files.iter().any(|file| file.as_str() == Some(platform_token)))
+    };
+    index
+        .iter()
+        .filter(is_lts)
+        .find(|entry| has_platform(entry))
+        .or_else(|| index.iter().find(is_lts))
+        .or_else(|| index.first())
+        .and_then(|entry| entry.get("version").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+        .ok_or_else(|| install_node_error("no Node.js release available"))
+}
+
+fn strip_first_component(path: &Path) -> Option<PathBuf> {
+    let mut components = path.components();
+    components.next()?;
+    let rest: PathBuf = components.as_path().to_path_buf();
+    if rest.as_os_str().is_empty() {
+        None
+    } else {
+        Some(rest)
+    }
+}
+
+fn extract_tar_gz(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    let decoder = flate2::read::GzDecoder::new(bytes);
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|error| install_node_error(error.to_string()))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|error| install_node_error(error.to_string()))?;
+        let path = entry
+            .path()
+            .map_err(|error| install_node_error(error.to_string()))?
+            .into_owned();
+        let Some(relative) = strip_first_component(&path) else {
+            continue;
+        };
+        let target = dest.join(relative);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|error| install_node_error(error.to_string()))?;
+        }
+        entry
+            .unpack(&target)
+            .map_err(|error| install_node_error(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|error| install_node_error(error.to_string()))?;
+    for index in 0..archive.len() {
+        let mut file = archive
+            .by_index(index)
+            .map_err(|error| install_node_error(error.to_string()))?;
+        let Some(enclosed) = file.enclosed_name() else {
+            continue;
+        };
+        let Some(relative) = strip_first_component(&enclosed) else {
+            continue;
+        };
+        let target = dest.join(relative);
+        if file.is_dir() {
+            fs::create_dir_all(&target).map_err(|error| install_node_error(error.to_string()))?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|error| install_node_error(error.to_string()))?;
+        }
+        let mut out = fs::File::create(&target)
+            .map_err(|error| install_node_error(error.to_string()))?;
+        std::io::copy(&mut file, &mut out)
+            .map_err(|error| install_node_error(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn install_portable_node() -> Result<(), String> {
+    let target_dir = portable_node_dir()
+        .ok_or_else(|| install_node_error("could not resolve home directory"))?;
+    if has_portable_npm(&target_dir) {
+        return Ok(());
+    }
+    let (os, arch) = node_platform()?;
+    let client = install_http_client()?;
+    let platform_token = if cfg!(windows) {
+        format!("win-{arch}-zip")
+    } else if os == "darwin" {
+        format!("osx-{arch}-tar")
+    } else {
+        format!("{os}-{arch}")
+    };
+    let version = latest_lts_node_version(&client, &platform_token)?;
+    let file_name = if cfg!(windows) {
+        format!("node-{version}-win-{arch}.zip")
+    } else {
+        format!("node-{version}-{os}-{arch}.tar.gz")
+    };
+    let url = format!("https://nodejs.org/dist/{version}/{file_name}");
+    let bytes = client
+        .get(&url)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .and_then(|response| response.bytes())
+        .map_err(|error| install_node_error(format!("could not download {url}: {error}")))?;
+
+    let parent = target_dir
+        .parent()
+        .ok_or_else(|| install_node_error("invalid Node.js runtime path"))?;
+    fs::create_dir_all(parent).map_err(|error| install_node_error(error.to_string()))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let staging = parent.join(format!(".node-install-{nanos}"));
+    fs::create_dir_all(&staging).map_err(|error| install_node_error(error.to_string()))?;
+    let extract_result = if cfg!(windows) {
+        extract_zip(&bytes, &staging)
+    } else {
+        extract_tar_gz(&bytes, &staging)
+    };
+    if let Err(error) = extract_result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if target_dir.exists() {
+        let _ = fs::remove_dir_all(&target_dir);
+    }
+    if let Err(error) = fs::rename(&staging, &target_dir) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(install_node_error(error.to_string()));
+    }
+    if !has_portable_npm(&target_dir) {
+        let _ = fs::remove_dir_all(&target_dir);
+        return Err(install_node_error("npm was not found after extracting Node.js"));
+    }
+    Ok(())
+}
+
+fn ensure_npm() -> Result<(), String> {
+    if has_npm() {
+        return Ok(());
+    }
+    // reqwest's blocking client creates its own runtime, so keep it off any
+    // async runtime thread owned by Tauri.
+    std::thread::spawn(install_portable_node)
+        .join()
+        .map_err(|_| install_node_error("Node.js installer thread panicked"))?
+}
+
+fn install_command_needs_npm(command: &str) -> bool {
+    command
+        .split_whitespace()
+        .any(|token| matches!(token.trim_matches(['"', '\'', '(', ')']), "npm" | "npm.cmd" | "npm.exe"))
+}
+
+fn proxy_env_vars() -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let proxy_vars = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ];
+    let no_proxy_vars = ["NO_PROXY", "no_proxy"];
+    if crate::proxy::enabled() {
+        if let Some(url) = crate::proxy::url() {
+            for name in proxy_vars {
+                env.insert(name.to_string(), url.clone());
+            }
+            for name in no_proxy_vars {
+                env.insert(name.to_string(), "localhost,127.0.0.1,::1".to_string());
+            }
+        }
+    } else {
+        for name in proxy_vars.iter().chain(no_proxy_vars.iter()) {
+            env.insert((*name).to_string(), String::new());
+        }
+    }
+    env
+}
+
+fn install_path_env() -> String {
+    let mut entries = Vec::new();
+    if let Some(node_bin) = portable_node_bin_dir() {
+        entries.push(node_bin);
+    }
+    if let Some(parent) = find_tool("npm").and_then(|path| path.parent().map(Path::to_path_buf)) {
+        entries.push(parent);
+    }
+    entries.extend(extra_search_dirs());
+    entries.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let mut seen = std::collections::HashSet::new();
+    entries.retain(|path| !path.as_os_str().is_empty() && seen.insert(path.clone()));
+    std::env::join_paths(entries)
+        .map(|joined| joined.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+struct InstallOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn decode_output(bytes: &[u8]) -> String {
+    #[cfg(windows)]
+    {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return text.to_string();
+        }
+        use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+        let len = bytes.len().min(i32::MAX as usize) as i32;
+        if len > 0 {
+            unsafe {
+                let wide_len = MultiByteToWideChar(
+                    CP_OEMCP,
+                    0,
+                    bytes.as_ptr(),
+                    len,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                if wide_len > 0 {
+                    let mut wide = vec![0u16; wide_len as usize];
+                    let written = MultiByteToWideChar(
+                        CP_OEMCP,
+                        0,
+                        bytes.as_ptr(),
+                        len,
+                        wide.as_mut_ptr(),
+                        wide_len,
+                    );
+                    if written > 0 {
+                        return String::from_utf16_lossy(&wide[..written as usize]);
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn run_install_command(install: &str) -> Result<InstallOutput, String> {
+    let path_env = install_path_env();
+    let mut command;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command = Command::new("cmd.exe");
+        command.args(["/D", "/C", install]);
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let script = format!(
+            "export PATH={}:$PATH; {}",
+            shell_quote(&path_env),
+            install
+        );
+        command = Command::new(login_shell());
+        command.args(["-lc", script.as_str()]);
+    }
+    command.env("PATH", &path_env);
+    command.envs(proxy_env_vars());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| t_args("mcp.agent.install_spawn_failed", &[error.to_string()]))?;
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
+        })
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < INSTALL_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(t("mcp.agent.install_timeout").to_string());
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(t_args("mcp.agent.install_failed", &[error.to_string()]));
+            }
+        }
+    };
+    let stdout = stdout_reader
+        .and_then(|reader| reader.join().ok())
+        .map(|bytes| decode_output(&bytes))
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|reader| reader.join().ok())
+        .map(|bytes| decode_output(&bytes))
+        .unwrap_or_default();
+    Ok(InstallOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
+/// Builds the setup guidance message shown for agents without an automatic
+/// installer.
+fn install_guidance(spec: &AcpSpec) -> String {
+    let setup = if super_todo_core::current_language().starts_with("zh") {
+        spec.setup_zh
+    } else {
+        spec.setup_en
+    };
+    let command = launch_command(spec);
+    t_args(
+        "mcp.agent.install_guidance",
+        &[spec.name, command.as_str(), setup, spec.docs],
+    )
+}
+
+/// Installs an ACP agent or adapter from the catalog. When the install command
+/// needs npm and the machine has no npm, a private Node.js LTS runtime is
+/// downloaded first so the install can proceed without manual setup.
+pub fn install_agent(spec_id: &str) -> Result<String, String> {
+    let Some(spec) = spec(spec_id) else {
+        return Err(t("mcp.agent.install_unsupported").to_string());
+    };
+    let Some(install) = spec.install else {
+        return Ok(install_guidance(spec));
+    };
+    if executable_path(spec).is_some() {
+        return Ok(t("mcp.agent.install_already").to_string());
+    }
+    let _guard = INSTALL_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    if executable_path(spec).is_some() {
+        return Ok(t("mcp.agent.install_already").to_string());
+    }
+    if install_command_needs_npm(install) {
+        ensure_npm()?;
+    }
+    let output = run_install_command(install)?;
+    if !output.success {
+        let detail = [output.stderr.trim(), output.stdout.trim()]
+            .into_iter()
+            .find(|text| !text.is_empty())
+            .unwrap_or("installer exited with an error");
+        let tail: String = detail
+            .chars()
+            .rev()
+            .take(600)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        return Err(t_args("mcp.agent.install_failed", &[tail]));
+    }
+    detect();
+    if executable_path(spec).is_none() {
+        return Err(t("mcp.agent.install_not_detected").to_string());
+    }
+    Ok(t_args("mcp.agent.install_ok", &[spec.name]))
+}
+
 /// Queries the agent's available models through ACP `session/new` config options.
 pub async fn fetch_models(
     spec_id: &str,
@@ -1178,6 +1719,23 @@ mod tests {
     #[test]
     fn unknown_spec_returns_none() {
         assert!(spec("nonexistent-agent").is_none());
+    }
+
+    #[test]
+    fn detects_npm_install_commands() {
+        assert!(install_command_needs_npm("npm i -g @agentclientprotocol/codex-acp"));
+        assert!(install_command_needs_npm("npm install -g foo"));
+        assert!(!install_command_needs_npm("pip install foo"));
+        assert!(!install_command_needs_npm("curl -fsSL https://example.com | sh"));
+    }
+
+    #[test]
+    fn strips_archive_root_component() {
+        assert_eq!(
+            strip_first_component(Path::new("node-v22.0.0/bin/node")),
+            Some(PathBuf::from("bin/node"))
+        );
+        assert_eq!(strip_first_component(Path::new("node-v22.0.0")), None);
     }
 
     #[test]

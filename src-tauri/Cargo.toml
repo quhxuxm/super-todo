@@ -19,7 +19,7 @@ serde_json = "1"
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 base64 = "0.22"
 tempfile = "3"
-reqwest = { version = "0.13.6", default-features = false, features = ["json", "rustls-no-provider", "socks"] }
+reqwest = { version = "0.13.6", default-features = false, features = ["json", "rustls-no-provider", "socks", "blocking"] }
 octocrab = { version = "0.55.7", default-features = false, features = ["reqwest"] }
 rustls = { version = "0.23.49", features = ["ring"] }
 http = "1.6.0"
@@ -36,6 +36,9 @@ tokio-util = "0.7"
 tauri-plugin-single-instance = "2"
 tauri-plugin-dialog = "2"
 agent-client-protocol = { version = "5.10.0", features = ["process"] }
+flate2 = "1"
+tar = "0.4"
+zip = "9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

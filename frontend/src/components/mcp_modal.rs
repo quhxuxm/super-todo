@@ -306,8 +306,8 @@ pub fn McpModal(
                                     "从 ACP 官方清单中选择任意 Agent，即可查看对应的启动命令、安装命令与配置方法。",
                                     "Pick any agent from the official ACP directory to see its launch command, install command and setup steps."
                                 )} }
-                                if let Some(agent_installing) = agent_installing.as_ref() {
-                                    p { class: "field-note", "{agent_installing}" }
+                                if agent_installing.is_some() {
+                                    p { class: "field-note", {t("mcp.agent.installing")} }
                                 }
                             }
                         }
@@ -452,6 +452,7 @@ pub fn McpModal(
                                         let setup = tf(agent.setup_zh.clone(), agent.setup_en.clone());
                                         let command = agent.launch_command.clone();
                                         let install = agent.install_command.clone().unwrap_or_default();
+                                        let has_install = !install.is_empty();
                                         let docs = agent.docs_url.clone();
                                         let is_active = agent.id == effective_selected;
                                         let copy_cmd = command.clone();
@@ -511,7 +512,7 @@ pub fn McpModal(
 
                                             div { class: "mcp-agent-info-list",
                                                 if !command.is_empty() {
-                                                    div { class: "mcp-agent-info-row",
+                                                    div { class: "mcp-agent-info-row mcp-agent-info-row-command",
                                                         div { class: "mcp-agent-info-key", {tr("启动命令", "Launch")} }
                                                         div { class: "mcp-agent-command",
                                                             code { "{command}" }
@@ -531,7 +532,7 @@ pub fn McpModal(
                                                     }
                                                 }
                                                 if !install.is_empty() {
-                                                    div { class: "mcp-agent-info-row",
+                                                    div { class: "mcp-agent-info-row mcp-agent-info-row-command",
                                                         div { class: "mcp-agent-info-key", {tr("安装命令", "Install")} }
                                                         div { class: "mcp-agent-command",
                                                             code { "{install}" }
@@ -572,16 +573,31 @@ pub fn McpModal(
                                                         div { class: "mcp-agent-info-key", {tr("安装指引", "Guides")} }
                                                         div { class: "mcp-agent-guide",
                                                             p { class: "field-note",
-                                                                {tr("安装并按上述命令启动后，点击「重新检测」即可选用。", "Install and start it with the command above, then click Re-detect to enable it.")}
+                                                                if has_install {
+                                                                    {t("mcp.agent.install_auto_hint")}
+                                                                } else {
+                                                                    {tr("安装并按上述命令启动后，点击「重新检测」即可选用。", "Install and start it with the command above, then click Re-detect to enable it.")}
+                                                                }
                                                             }
                                                             {
                                                                 let install_id = agent.id.clone();
+                                                                let installing_this = agent_installing.as_deref() == Some(install_id.as_str());
+                                                                let click_id = install_id.clone();
+                                                                let label = if installing_this {
+                                                                    t("mcp.agent.installing").to_string()
+                                                                } else if has_install {
+                                                                    t("mcp.agent.install").to_string()
+                                                                } else {
+                                                                    tr("查看安装指引", "Show setup guidance").to_string()
+                                                                };
+                                                                let class = if has_install { "mcp-agent-install-btn" } else { "ai-link-btn" };
                                                                 rsx! {
                                                                     button {
                                                                         r#type: "button",
-                                                                        class: "ai-link-btn",
-                                                                        onclick: move |_| on_install_agent.call(install_id.clone()),
-                                                                        {tr("查看安装指引", "Show setup guidance")}
+                                                                        class: "{class}",
+                                                                        disabled: has_install && agent_installing.is_some(),
+                                                                        onclick: move |_| on_install_agent.call(click_id.clone()),
+                                                                        "{label}"
                                                                     }
                                                                 }
                                                             }

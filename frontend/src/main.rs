@@ -367,9 +367,9 @@ fn App() -> Element {
     let mut ai_agents = use_signal(Vec::<api::AiAgentInfo>::new);
     let ai_agents_detecting = use_signal(|| false);
     let mut ai_agent_installing = use_signal(|| None::<String>);
-    let mut agent_models =
+    let agent_models =
         use_signal(std::collections::HashMap::<String, Vec<crate::api::AiModelOption>>::new);
-    let mut agent_models_loading = use_signal(|| false);
+    let agent_models_loading = use_signal(|| false);
     // Desktop auto-update state. The settings dialog opens on the update tab
     // when a startup check finds a newer release.
     let mut update_info = use_signal(|| None::<api::UpdateInfo>);
@@ -1511,6 +1511,7 @@ fn App() -> Element {
                     if let Ok(list) = api::ai_detect_agents().await {
                         ai_agents.set(list);
                     }
+                    refresh_agent_models(agent_models, agent_models_loading);
                     toast_now(toast, message, ToastTone::Success);
                 }
                 Err(message) => {
@@ -1687,24 +1688,13 @@ fn App() -> Element {
         settings_notice.set(true);
     };
 
-    let mut load_agent_models = move |_: ()| {
-        // Peek instead of tracking: this runs inside a `use_effect` and must
-        // not subscribe the effect to the loading/model signals it updates.
-        if *agent_models_loading.peek() || !agent_models.peek().is_empty() {
-            return;
-        }
-        agent_models_loading.set(true);
-        spawn(async move {
-            let result = api::ai_list_all_models().await;
-            agent_models.set(result.unwrap_or_default());
-            agent_models_loading.set(false);
-        });
-    };
-
     use_effect(move || {
         if settings_open() && settings_tab() == 5 && !api::is_mobile() {
             refresh_ai_agents(ai_agents, ai_agents_detecting);
-            load_agent_models(());
+            // Load lazily on first open; later re-detects refresh the models.
+            if agent_models.peek().is_empty() {
+                refresh_agent_models(agent_models, agent_models_loading);
+            }
         }
     });
 
@@ -3203,7 +3193,10 @@ fn App() -> Element {
                                                 drafts: settings_drafts,
                                                 on_start: move |_| start_mcp(()),
                                                 on_stop: move |_| stop_mcp(()),
-                                                on_detect_agents: move |_| refresh_ai_agents(ai_agents, ai_agents_detecting),
+                                                on_detect_agents: move |_| {
+                                                    refresh_ai_agents(ai_agents, ai_agents_detecting);
+                                                    refresh_agent_models(agent_models, agent_models_loading);
+                                                },
                                                 on_install_agent: move |id| install_ai_agent(id),
                                                 on_edit: mark_settings_edited,
                                             }
@@ -3375,6 +3368,24 @@ pub(crate) fn blur_active_element() {
     });
 }
 
+fn refresh_agent_models(
+    mut models: Signal<std::collections::HashMap<String, Vec<api::AiModelOption>>>,
+    mut loading: Signal<bool>,
+) {
+    // Peek instead of tracking so callers inside `use_effect` do not subscribe
+    // to the loading/model signals they update.
+    if *loading.peek() {
+        return;
+    }
+    loading.set(true);
+    spawn(async move {
+        if let Ok(result) = api::ai_list_all_models().await {
+            models.set(result);
+        }
+        loading.set(false);
+    });
+}
+
 fn focus_selector(selector: &str) {
     let selector = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
     spawn(async move {
@@ -3385,9 +3396,6 @@ fn focus_selector(selector: &str) {
     });
 }
 
-/// Focus helper used for automatic view switches and status dialogs: keeps
-/// keyboard-first desktop behaviour but avoids summoning the soft keyboard on
-/// narrow mobile screens until the user taps an input explicitly.
 fn refresh_ai_agents(
     mut agents: Signal<Vec<api::AiAgentInfo>>,
     mut detecting: Signal<bool>,

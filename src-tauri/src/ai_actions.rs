@@ -94,21 +94,10 @@ pub fn detect_agents() -> Vec<crate::storage::AgentInfo> {
     acp::detect()
 }
 
-/// ACP agents are installed by their own official installers/adapters; return
-/// the exact setup guidance instead of silently guessing an installer.
+/// Installs an ACP agent or adapter from the catalog, or returns setup
+/// guidance when the catalog has no automatic installer for it.
 pub fn install_agent(agent_id: &str) -> Result<String, String> {
-    let spec = acp::spec(agent_id)
-        .ok_or_else(|| t("mcp.agent.install_unsupported").to_string())?;
-    let setup = if super_todo_core::current_language().starts_with("zh") {
-        spec.setup_zh
-    } else {
-        spec.setup_en
-    };
-    let command = acp::launch_command(spec);
-    Ok(t_args(
-        "mcp.agent.install_guidance",
-        &[spec.name, command.as_str(), setup, spec.docs],
-    ))
+    acp::install_agent(agent_id)
 }
 
 /// Model ids offered by the selected ACP agent.
