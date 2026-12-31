@@ -1,6 +1,6 @@
 use super_todo_core::GithubSyncConfigView;
 
-use crate::api::{AiAgentSettings, ProxySettings, SqliteLocation, UpdateDownloadLocation};
+use crate::api::{AiAgentSettings, ProxySettings, StorageRootLocation};
 use crate::components::theme_modal::Theme;
 use crate::i18n::Lang;
 
@@ -62,8 +62,7 @@ pub struct SettingsDrafts {
     pub sync: SyncDraft,
     pub proxy: ProxyDraft,
     pub agent: AiAgentSettings,
-    pub storage_dir: String,
-    pub update_dir: String,
+    pub storage_root: String,
 }
 
 impl SettingsDrafts {
@@ -78,8 +77,7 @@ impl SettingsDrafts {
         sync_config: &GithubSyncConfigView,
         proxy: &ProxySettings,
         agent: &AiAgentSettings,
-        storage_location: Option<&SqliteLocation>,
-        update_location: Option<&UpdateDownloadLocation>,
+        storage_root: Option<&StorageRootLocation>,
     ) -> Self {
         Self {
             theme,
@@ -91,11 +89,8 @@ impl SettingsDrafts {
             sync: SyncDraft::from_config(sync_config),
             proxy: ProxyDraft::from_settings(proxy),
             agent: agent.clone(),
-            storage_dir: storage_location
-                .map(|location| location.dir.clone())
-                .unwrap_or_default(),
-            update_dir: update_location
-                .map(|location| location.dir.clone())
+            storage_root: storage_root
+                .map(|location| location.root.clone())
                 .unwrap_or_default(),
         }
     }

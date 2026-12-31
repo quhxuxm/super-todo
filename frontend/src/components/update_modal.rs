@@ -1,8 +1,7 @@
 use dioxus::prelude::*;
 
-use crate::api::{self, DownloadProgress, UpdateDownloadLocation, UpdateInfo};
+use crate::api::{DownloadProgress, UpdateInfo};
 use crate::components::icons::Icon;
-use crate::components::settings_draft::SettingsDrafts;
 use crate::i18n::{t, t_args};
 
 #[component]
@@ -14,22 +13,13 @@ pub fn UpdateModal(
     checked: bool,
     progress: DownloadProgress,
     error: Option<String>,
-    download_location: Option<UpdateDownloadLocation>,
-    location_busy: bool,
-    location_error: Option<String>,
+    updates_dir: Option<String>,
     saved_path: Option<String>,
-    mut drafts: Signal<SettingsDrafts>,
     on_check: EventHandler<()>,
-    on_install: EventHandler<Option<String>>,
+    on_install: EventHandler<()>,
     on_relaunch: EventHandler<()>,
-    on_edit: EventHandler<()>,
+    on_open_storage: EventHandler<()>,
 ) -> Element {
-    let mut picking = use_signal(|| false);
-    let mut local_error = use_signal(|| None::<String>);
-    let default_dir = download_location
-        .as_ref()
-        .map(|location| location.default_dir.clone())
-        .unwrap_or_default();
 
     let percent = match progress.total {
         Some(total) if total > 0 => {
@@ -46,9 +36,7 @@ pub fn UpdateModal(
     } else {
         human_bytes(progress.downloaded)
     };
-    let draft = drafts().update_dir;
-    let controls_busy = busy || location_busy || picking();
-    let location_message = local_error().or(location_error);
+    let controls_busy = busy;
 
     rsx! {
         div { class: "settings-tab-content update-modal",
@@ -59,83 +47,26 @@ pub fn UpdateModal(
                     {t_args("update.current_version", &[current_version.as_str()])}
                 }
 
-                if download_location.is_some() {
+                if let Some(dir) = updates_dir.as_ref() {
                     div {
                         class: "update-location",
                         div { class: "update-location-head",
-                            label { class: "field-label", r#for: "update-download-dir", {t("update.download_dir.label")} }
+                            label { class: "field-label", {t("update.location.unified")} }
                             span { class: "update-location-hint",
-                                {t_args("update.download_dir.default_hint", &[default_dir.as_str()])}
+                                {t("update.location.hint")}
                             }
                         }
-                        div { class: "storage-input-row",
-                            input {
-                                id: "update-download-dir",
-                                class: "text-input",
-                                r#type: "text",
-                                autocomplete: "off",
-                                spellcheck: "false",
-                                placeholder: t("update.download_dir.placeholder"),
-                                value: "{draft}",
-                                disabled: controls_busy,
-                                oninput: move |event| {
-                                    let mut next = drafts();
-                                    next.update_dir = event.value();
-                                    drafts.set(next);
-                                    local_error.set(None);
-                                    on_edit.call(());
-                                },
-                            }
-                            button {
-                                r#type: "button",
-                                class: "btn-secondary btn-small",
-                                disabled: controls_busy,
-                                onclick: move |_| {
-                                    if controls_busy {
-                                        return;
-                                    }
-                                    picking.set(true);
-                                    local_error.set(None);
-                                    spawn(async move {
-                                        match api::update_choose_download_directory().await {
-                                            Ok(Some(selected)) => {
-                                                let mut next = drafts();
-                                                next.update_dir = selected;
-                                                drafts.set(next);
-                                                on_edit.call(());
-                                            }
-                                            Ok(None) => {}
-                                            Err(message) => local_error.set(Some(message)),
-                                        }
-                                        picking.set(false);
-                                    });
-                                },
-                                {t("update.download_dir.choose")}
-                            }
-                        }
+                        code { class: "storage-path-value", "{dir}" }
                         div { class: "update-location-actions",
                             button {
                                 r#type: "button",
                                 class: "btn-secondary btn-small",
                                 disabled: controls_busy,
-                                onclick: {
-                                    let default_dir = default_dir.clone();
-                                    move |_| {
-                                        let mut next = drafts();
-                                        next.update_dir = default_dir.clone();
-                                        drafts.set(next);
-                                        local_error.set(None);
-                                        on_edit.call(());
-                                    }
-                                },
-                                {t("update.download_dir.use_default")}
+                                onclick: move |_| on_open_storage.call(()),
+                                {t("update.location.open")}
                             }
                         }
                     }
-                }
-
-                if let Some(message) = location_message.as_ref() {
-                    p { class: "update-error update-location-error", role: "alert", "{message}" }
                 }
 
                 if let Some(message) = error.as_ref() {
@@ -219,7 +150,7 @@ pub fn UpdateModal(
                             r#type: "button",
                             class: "btn-primary",
                             disabled: controls_busy,
-                            onclick: move |_| on_install.call(dir_choice(drafts().update_dir)),
+                            onclick: move |_| on_install.call(()),
                             if busy {
                                 {t("update.installing")}
                             } else {
@@ -241,15 +172,6 @@ pub fn UpdateModal(
                     }
                 }
         }
-    }
-}
-
-fn dir_choice(dir: String) -> Option<String> {
-    let dir = dir.trim().to_string();
-    if dir.is_empty() {
-        None
-    } else {
-        Some(dir)
     }
 }
 

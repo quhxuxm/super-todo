@@ -378,13 +378,10 @@ fn App() -> Element {
     let mut update_checked = use_signal(|| false);
     let mut update_progress = use_signal(api::DownloadProgress::default);
     let mut update_error = use_signal(|| None::<String>);
-    let mut update_download_location = use_signal(|| None::<api::UpdateDownloadLocation>);
-    let mut update_location_busy = use_signal(|| false);
-    let mut update_location_error = use_signal(|| None::<String>);
     let mut update_saved_path = use_signal(|| None::<String>);
     let mut app_version = use_signal(String::new);
-    // Desktop SQLite storage location settings.
-    let mut storage_location = use_signal(|| None::<api::SqliteLocation>);
+    // Desktop unified storage root settings.
+    let mut storage_root_location = use_signal(|| None::<api::StorageRootLocation>);
     let mut storage_busy = use_signal(|| false);
     let mut storage_error = use_signal(|| None::<String>);
     // HTTP / SOCKS5 proxy for all outbound connections.
@@ -409,7 +406,6 @@ fn App() -> Element {
             &api::ProxySettings::default(),
             &api::AiAgentSettings::default(),
             None,
-            None,
         )
     });
     let mut settings_notice = use_signal(|| false);
@@ -427,7 +423,6 @@ fn App() -> Element {
         proxy_error.set(None);
         proxy_test_ok.set(false);
         storage_error.set(None);
-        update_location_error.set(None);
         ai_agent_error.set(None);
     });
     let open_settings = EventHandler::new(move |tab: usize| {
@@ -441,8 +436,7 @@ fn App() -> Element {
             &sync_config(),
             &proxy_settings(),
             &ai_agent_settings(),
-            storage_location().as_ref(),
-            update_download_location().as_ref(),
+            storage_root_location().as_ref(),
         );
         settings_drafts.set(drafts);
         settings_notice.set(false);
@@ -454,7 +448,6 @@ fn App() -> Element {
         proxy_error.set(None);
         proxy_test_ok.set(false);
         storage_error.set(None);
-        update_location_error.set(None);
         ai_agent_error.set(None);
         settings_tab.set(tab);
         settings_open.set(true);
@@ -517,17 +510,14 @@ fn App() -> Element {
             if let Ok(agents) = api::ai_detect_agents().await {
                 ai_agents.set(agents);
             }
-            if let Ok(location) = api::sqlite_get_location().await {
-                storage_location.set(Some(location));
+            if let Ok(location) = api::storage_get_root().await {
+                storage_root_location.set(Some(location));
             }
             if let Ok(settings) = api::proxy_get_settings().await {
                 proxy_settings.set(settings);
             }
             if let Ok(version) = api::app_version().await {
                 app_version.set(version);
-            }
-            if let Ok(location) = api::update_get_download_location().await {
-                update_download_location.set(Some(location));
             }
             // Silent startup check: mark the settings entry instead of
             // interrupting the user with a dialog. Network failures are ignored.
@@ -757,56 +747,20 @@ fn App() -> Element {
         });
     };
 
-    let mut save_update_location = move |dir: Option<String>| {
-        if update_location_busy() || update_busy() {
-            return;
-        }
-        update_location_busy.set(true);
-        update_location_error.set(None);
-        spawn(async move {
-            let dir = dir
-                .map(|dir| dir.trim().to_string())
-                .filter(|dir| !dir.is_empty());
-            match api::update_save_download_location(dir).await {
-                Ok(location) => {
-                    update_download_location.set(Some(location));
-                    toast_now(toast, t("update.download_dir.saved"), ToastTone::Success);
-                }
-                Err(message) => {
-                    update_location_error.set(Some(message));
-                    settings_notice.set(false);
-                }
-            }
-            update_location_busy.set(false);
-        });
-    };
-
-    let run_update_install = move |dir: Option<String>| {
-        if update_busy() || update_location_busy() {
+    let run_update_install = move |_: ()| {
+        if update_busy() {
             return;
         }
         update_busy.set(true);
         update_error.set(None);
-        update_location_error.set(None);
         update_saved_path.set(None);
         spawn(async move {
-            let dir = dir
-                .map(|dir| dir.trim().to_string())
-                .filter(|dir| !dir.is_empty());
-            // Persist the folder shown in the dialog first, so an edited path
-            // applies to this download even if the user did not click Save.
-            match api::update_save_download_location(dir).await {
-                Ok(location) => {
-                    update_download_location.set(Some(location));
-                    match api::install_update().await {
-                        Ok(result) => {
-                            update_saved_path.set(result.saved_path);
-                            update_installed.set(true);
-                        }
-                        Err(message) => update_error.set(Some(message)),
-                    }
+            match api::install_update().await {
+                Ok(result) => {
+                    update_saved_path.set(result.saved_path);
+                    update_installed.set(true);
                 }
-                Err(message) => update_location_error.set(Some(message)),
+                Err(message) => update_error.set(Some(message)),
             }
             update_busy.set(false);
         });
@@ -820,19 +774,19 @@ fn App() -> Element {
         });
     };
 
-    let mut save_storage_location = move |dir: String| {
+    let mut save_storage_root = move |root: String| {
         if storage_busy() {
             return;
         }
         storage_busy.set(true);
         storage_error.set(None);
         spawn(async move {
-            let dir = dir.trim().to_string();
-            let dir = if dir.is_empty() { None } else { Some(dir) };
-            match api::sqlite_save_location(dir).await {
+            let root = root.trim().to_string();
+            let root = if root.is_empty() { None } else { Some(root) };
+            match api::storage_save_root(root).await {
                 Ok(location) => {
                     let needs_restart = location.restart_required;
-                    storage_location.set(Some(location));
+                    storage_root_location.set(Some(location));
                     if !needs_restart {
                         toast_now(toast, t("storage.saved_no_restart"), ToastTone::Success);
                     }
@@ -1668,20 +1622,9 @@ fn App() -> Element {
             }
         }
 
-        if let Some(location) = storage_location() {
-            if drafts.storage_dir.trim() != location.dir.trim() {
-                save_storage_location(drafts.storage_dir.clone());
-            }
-        }
-        if let Some(location) = update_download_location() {
-            if drafts.update_dir.trim() != location.dir.trim() {
-                let dir = drafts.update_dir.trim();
-                let dir = if dir.is_empty() {
-                    None
-                } else {
-                    Some(dir.to_string())
-                };
-                save_update_location(dir);
+        if let Some(location) = storage_root_location() {
+            if drafts.storage_root.trim() != location.root.trim() {
+                save_storage_root(drafts.storage_root.clone());
             }
         }
 
@@ -3202,7 +3145,7 @@ fn App() -> Element {
                                             }
                                         },
                                         6 => rsx! {
-                                            if let Some(location) = storage_location() {
+                                            if let Some(location) = storage_root_location() {
                                                 StorageModal {
                                                     location,
                                                     busy: storage_busy(),
@@ -3223,15 +3166,12 @@ fn App() -> Element {
                                                 checked: update_checked(),
                                                 progress: update_progress(),
                                                 error: update_error(),
-                                                download_location: update_download_location(),
-                                                location_busy: update_location_busy(),
-                                                location_error: update_location_error(),
+                                                updates_dir: storage_root_location().map(|location| location.updates_dir),
                                                 saved_path: update_saved_path(),
-                                                drafts: settings_drafts,
                                                 on_check: run_update_check,
                                                 on_install: run_update_install,
                                                 on_relaunch: relaunch_app,
-                                                on_edit: mark_settings_edited,
+                                                on_open_storage: move |_| settings_tab.set(6),
                                             }
                                         },
                                     }}

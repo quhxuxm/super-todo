@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
@@ -380,15 +380,28 @@ fn extra_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(node_bin) = portable_node_bin_dir() {
         if node_bin.is_dir() {
-            dirs.push(node_bin);
+            dirs.push(node_bin.clone());
+        }
+        if let Some(legacy) = legacy_portable_node_dir().map(node_bin_dir) {
+            if legacy.is_dir() && legacy != node_bin {
+                dirs.push(legacy);
+            }
         }
     }
     if cfg!(windows) {
         if let Some(appdata) = std::env::var_os("APPDATA") {
             dirs.push(PathBuf::from(appdata).join("npm"));
         }
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            dirs.push(PathBuf::from(program_files).join("nodejs"));
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles(x86)") {
+            dirs.push(PathBuf::from(program_files).join("nodejs"));
+        }
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             let local = PathBuf::from(local);
+            dirs.push(local.join("Programs").join("nodejs"));
+            dirs.push(local.join("super-todo").join("node"));
             dirs.push(local.join("pnpm"));
             dirs.push(local.join("Yarn").join("bin"));
             dirs.push(local.join("Programs").join("bun").join("bin"));
@@ -396,6 +409,7 @@ fn extra_search_dirs() -> Vec<PathBuf> {
         }
         if let Some(profile) = std::env::var_os("USERPROFILE") {
             let profile = PathBuf::from(profile);
+            dirs.push(profile.join(".super-todo").join("node"));
             dirs.push(profile.join(".bun").join("bin"));
             dirs.push(profile.join(".cargo").join("bin"));
             dirs.push(profile.join(".local").join("bin"));
@@ -1046,21 +1060,46 @@ fn home_dir() -> Option<PathBuf> {
     }
 }
 
-/// Private Node.js runtime used when npm is missing on the machine. Keeping it
-/// under the user's home avoids requiring administrator privileges and makes
-/// globally installed ACP adapters discoverable by `extra_search_dirs`.
+/// Legacy location used by earlier builds. Kept for discovery and for unit
+/// tests that run without an active app storage root.
+fn legacy_portable_node_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let legacy = home_dir().map(|home| home.join(".super-todo").join("node"));
+        if legacy.as_deref().is_some_and(has_portable_npm) {
+            return legacy;
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+            return Some(PathBuf::from(local).join("super-todo").join("node"));
+        }
+        legacy
+    }
+    #[cfg(not(windows))]
+    {
+        home_dir().map(|home| home.join(".super-todo").join("node"))
+    }
+}
+
+/// Private Node.js runtime used when npm is missing on the machine. It lives
+/// under the unified storage root (`<root>/node`) so the user can move all
+/// app-managed data together.
 fn portable_node_dir() -> Option<PathBuf> {
-    home_dir().map(|home| home.join(".super-todo").join("node"))
+    if let Some(root) = crate::storage::active_runtime_root() {
+        return Some(crate::storage::node_dir(&root));
+    }
+    legacy_portable_node_dir()
+}
+
+fn node_bin_dir(dir: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        dir
+    } else {
+        dir.join("bin")
+    }
 }
 
 fn portable_node_bin_dir() -> Option<PathBuf> {
-    portable_node_dir().map(|dir| {
-        if cfg!(windows) {
-            dir
-        } else {
-            dir.join("bin")
-        }
-    })
+    portable_node_dir().map(node_bin_dir)
 }
 
 fn has_portable_npm(dir: &Path) -> bool {
@@ -1238,9 +1277,9 @@ fn extract_tar_gz(bytes: &[u8], dest: &Path) -> Result<(), String> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|error| install_node_error(error.to_string()))?;
         }
-        entry
-            .unpack(&target)
-            .map_err(|error| install_node_error(error.to_string()))?;
+        entry.unpack(&target).map_err(|error| {
+            install_node_error(format!("could not extract {}: {error}", target.display()))
+        })?;
     }
     Ok(())
 }
@@ -1266,17 +1305,36 @@ fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|error| install_node_error(error.to_string()))?;
         }
-        let mut out = fs::File::create(&target)
-            .map_err(|error| install_node_error(error.to_string()))?;
-        std::io::copy(&mut file, &mut out)
-            .map_err(|error| install_node_error(error.to_string()))?;
+        let mut out = fs::File::create(&target).map_err(|error| {
+            install_node_error(format!("could not create {}: {error}", target.display()))
+        })?;
+        std::io::copy(&mut file, &mut out).map_err(|error| {
+            install_node_error(format!("could not extract {}: {error}", target.display()))
+        })?;
     }
     Ok(())
 }
 
+fn clear_readonly_tree(path: &Path) {
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        let mut permissions = metadata.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+        }
+    }
+    if path.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                clear_readonly_tree(&entry.path());
+            }
+        }
+    }
+}
+
 fn install_portable_node() -> Result<(), String> {
     let target_dir = portable_node_dir()
-        .ok_or_else(|| install_node_error("could not resolve home directory"))?;
+        .ok_or_else(|| install_node_error("could not resolve user data directory"))?;
     if has_portable_npm(&target_dir) {
         return Ok(());
     }
@@ -1303,33 +1361,33 @@ fn install_portable_node() -> Result<(), String> {
         .and_then(|response| response.bytes())
         .map_err(|error| install_node_error(format!("could not download {url}: {error}")))?;
 
-    let parent = target_dir
-        .parent()
-        .ok_or_else(|| install_node_error("invalid Node.js runtime path"))?;
-    fs::create_dir_all(parent).map_err(|error| install_node_error(error.to_string()))?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or_default();
-    let staging = parent.join(format!(".node-install-{nanos}"));
-    fs::create_dir_all(&staging).map_err(|error| install_node_error(error.to_string()))?;
+    if target_dir.exists() {
+        clear_readonly_tree(&target_dir);
+        fs::remove_dir_all(&target_dir).map_err(|error| {
+            install_node_error(format!(
+                "could not remove existing Node.js runtime at {}: {error}",
+                target_dir.display()
+            ))
+        })?;
+    }
+    fs::create_dir_all(&target_dir).map_err(|error| {
+        install_node_error(format!(
+            "could not create {}: {error}",
+            target_dir.display()
+        ))
+    })?;
     let extract_result = if cfg!(windows) {
-        extract_zip(&bytes, &staging)
+        extract_zip(&bytes, &target_dir)
     } else {
-        extract_tar_gz(&bytes, &staging)
+        extract_tar_gz(&bytes, &target_dir)
     };
     if let Err(error) = extract_result {
-        let _ = fs::remove_dir_all(&staging);
+        clear_readonly_tree(&target_dir);
+        let _ = fs::remove_dir_all(&target_dir);
         return Err(error);
     }
-    if target_dir.exists() {
-        let _ = fs::remove_dir_all(&target_dir);
-    }
-    if let Err(error) = fs::rename(&staging, &target_dir) {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(install_node_error(error.to_string()));
-    }
     if !has_portable_npm(&target_dir) {
+        clear_readonly_tree(&target_dir);
         let _ = fs::remove_dir_all(&target_dir);
         return Err(install_node_error("npm was not found after extracting Node.js"));
     }

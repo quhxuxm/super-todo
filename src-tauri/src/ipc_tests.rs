@@ -99,10 +99,8 @@ fn tauri_ipc_smoke_test() {
         "github_sync_save_settings",
         "github_sync_now",
         "set_graph_arrow_direction",
-        "sqlite_get_location",
-        "sqlite_save_location",
-        "update_get_download_location",
-        "update_save_download_location",
+        "storage_get_root",
+        "storage_save_root",
         "ai_detect_agents",
         "ai_list_models",
         "ai_list_all_models",
@@ -134,10 +132,8 @@ fn tauri_ipc_smoke_test() {
             github_sync_now,
             github_sync_resolve,
             set_graph_arrow_direction,
-            sqlite_get_location,
-            sqlite_save_location,
-            updater::update_get_download_location,
-            updater::update_save_download_location,
+            storage_get_root,
+            storage_save_root,
             save_task_flow,
             run_task_flow,
             ai_detect_agents,
@@ -153,16 +149,22 @@ fn tauri_ipc_smoke_test() {
 
     // The `setup` hook only runs when the event loop starts, so register the
     // test state directly on the built app before sending IPC requests.
-    let database = Database::open(setup_dir.join("super-todo.db")).expect("open test database");
+    let storage_root = storage::prepare_storage_root(&setup_dir.join("runtime-root"))
+        .expect("prepare test storage root");
+    let data_dir = storage::data_dir(&storage_root);
+    let database =
+        Database::open(storage::db_file(&data_dir)).expect("open test database");
     let sync = GithubSyncStore::new(GithubSyncStore::config_path(&setup_dir));
     let settings_path = storage::AppSettings::config_path(&setup_dir);
+    storage::set_active_runtime_root(storage_root.clone());
     app.manage(AppState {
         db: Arc::new(Mutex::new(database)),
         sync: Mutex::new(sync),
         sync_gate: tokio::sync::Mutex::new(()),
-        data_dir: setup_dir.clone(),
-        default_data_dir: setup_dir.clone(),
-        default_update_download_dir: setup_dir.join("default-update-packages"),
+        data_dir: data_dir.clone(),
+        storage_root: storage_root.clone(),
+        default_storage_root: storage_root.clone(),
+        fallback_data_dir: setup_dir.clone(),
         settings: Mutex::new(storage::AppSettings::load(settings_path)),
         sync_conflict: Mutex::new(None),
         app_handle: None,
@@ -593,78 +595,71 @@ fn tauri_ipc_smoke_test() {
     let sync_config_text = std::fs::read_to_string(&sync_config_path).expect("sync config file");
     assert!(sync_config_text.contains("ghp_ipc_smoke_secret"));
 
-    // 9. SQLite storage location: saving a new folder exports the database and
-    // asks for a restart instead of swapping the open connection.
-    let location = ipc(&webview, "sqlite_get_location", Value::Null).expect("get location");
+    // 9. Unified storage root: saving a new root exports the database into
+    // its data subfolder and asks for a restart instead of swapping the open
+    // connection. Node.js and update package folders derive from the same root.
+    let location = ipc(&webview, "storage_get_root", Value::Null).expect("get storage root");
     assert_eq!(location["restartRequired"], false);
-    let moved_dir = dir.join("moved-db");
+    assert_eq!(location["custom"], false);
+    assert_eq!(
+        location["root"].as_str().unwrap(),
+        storage_root.to_string_lossy()
+    );
+    assert_eq!(
+        location["dataDir"].as_str().unwrap(),
+        data_dir.to_string_lossy()
+    );
+    assert_eq!(
+        location["dbPath"].as_str().unwrap(),
+        storage::db_file(&data_dir).to_string_lossy()
+    );
+    assert_eq!(
+        location["nodeDir"].as_str().unwrap(),
+        storage::node_dir(&storage_root).to_string_lossy()
+    );
+    assert_eq!(
+        location["updatesDir"].as_str().unwrap(),
+        storage::updates_dir(&storage_root).to_string_lossy()
+    );
+    let moved_root_input = dir.join("moved-root");
     let saved_location = ipc(
         &webview,
-        "sqlite_save_location",
-        json!({ "dir": moved_dir.to_string_lossy() }),
+        "storage_save_root",
+        json!({ "root": moved_root_input.to_string_lossy() }),
     )
-    .expect("save storage location");
+    .expect("save storage root");
     assert_eq!(saved_location["restartRequired"], true);
-    assert!(moved_dir.join("super-todo.db").is_file());
+    assert_eq!(saved_location["custom"], true);
+    let moved_root = storage::normalize_dir(&moved_root_input);
+    let moved_data_dir = storage::data_dir(&moved_root);
+    assert!(storage::db_file(&moved_data_dir).is_file());
+    assert_eq!(
+        saved_location["dbPath"].as_str().unwrap(),
+        storage::db_file(&moved_data_dir).to_string_lossy()
+    );
+    assert_eq!(
+        saved_location["updatesDir"].as_str().unwrap(),
+        storage::updates_dir(&moved_root).to_string_lossy()
+    );
     let settings_text =
         std::fs::read_to_string(dir.join("app-settings.json")).expect("settings file");
-    assert!(settings_text.contains("moved-db"));
+    assert!(settings_text.contains("runtimeRoot"));
+    assert!(settings_text.contains("moved-root"));
     let reset_location = ipc(
         &webview,
-        "sqlite_save_location",
-        json!({ "dir": setup_dir.to_string_lossy() }),
+        "storage_save_root",
+        json!({ "root": null }),
     )
-    .expect("reset storage location");
+    .expect("reset storage root");
     assert_eq!(reset_location["restartRequired"], false);
+    assert_eq!(reset_location["custom"], false);
     let relative = ipc(
         &webview,
-        "sqlite_save_location",
-        json!({ "dir": "relative/folder" }),
+        "storage_save_root",
+        json!({ "root": "relative/folder" }),
     )
     .expect_err("relative path must be rejected");
     assert!(relative.to_string().contains("绝对路径"), "{relative}");
-
-    // 9b. Update installer package folder: save a custom folder, persist it,
-    // and reset back to the platform default.
-    let download_location =
-        ipc(&webview, "update_get_download_location", Value::Null).expect("get update location");
-    assert_eq!(download_location["custom"], json!(false));
-    assert_eq!(
-        download_location["dir"].as_str().unwrap(),
-        dir.join("default-update-packages").to_string_lossy()
-    );
-    let package_dir = dir.join("update-packages");
-    let saved_location = ipc(
-        &webview,
-        "update_save_download_location",
-        json!({ "dir": package_dir.to_string_lossy() }),
-    )
-    .expect("save update download location");
-    assert_eq!(saved_location["custom"], json!(true));
-    assert_eq!(
-        saved_location["dir"].as_str().unwrap(),
-        storage::normalize_dir(&package_dir).to_string_lossy()
-    );
-    let settings_text =
-        std::fs::read_to_string(dir.join("app-settings.json")).expect("settings file");
-    assert!(settings_text.contains("updateDownloadDir"));
-    let reset_location = ipc(
-        &webview,
-        "update_save_download_location",
-        json!({ "dir": null }),
-    )
-    .expect("reset update download location");
-    assert_eq!(reset_location["custom"], json!(false));
-    let relative_update_dir = ipc(
-        &webview,
-        "update_save_download_location",
-        json!({ "dir": "relative/updates" }),
-    )
-    .expect_err("relative update folder must be rejected");
-    assert!(
-        relative_update_dir.to_string().contains("绝对路径"),
-        "{relative_update_dir}"
-    );
 
     // 10. Task flow AI runs: persist a description, create a manual run, and
     // persist the optional CLI execution command setting.

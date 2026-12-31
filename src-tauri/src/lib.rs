@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -44,11 +44,13 @@ struct AppState {
     /// Serializes sync operations while allowing local edits during network requests.
     sync_gate: tokio::sync::Mutex<()>,
     data_dir: PathBuf,
-    /// Default platform data folder, kept so the storage dialog can reset.
-    default_data_dir: PathBuf,
-    /// Default folder for downloaded auto-update packages.
-    default_update_download_dir: PathBuf,
-    /// Persisted settings such as the selected SQLite folder.
+    /// Unified root used by the currently running process.
+    storage_root: PathBuf,
+    /// Default unified root (desktop: app installation directory).
+    default_storage_root: PathBuf,
+    /// Platform app-data directory used when the default root is read-only.
+    fallback_data_dir: PathBuf,
+    /// Persisted settings such as the selected unified storage root.
     settings: Mutex<storage::AppSettings>,
     /// Used to refresh OS reminders after a mutation. Absent in mock IPC tests.
     app_handle: Option<AppHandle>,
@@ -1163,52 +1165,62 @@ async fn proxy_test(input: proxy::ProxySettings) -> Result<(), String> {
 
 // --------------------------------------------------------- storage location
 
-fn sqlite_location_view(state: &AppState) -> storage::SqliteLocationView {
-    let default_dir = storage::normalize_dir(&state.default_data_dir);
+fn storage_root_view(state: &AppState) -> storage::StorageRootView {
+    let default_root = storage::normalize_dir(&state.default_storage_root);
     let configured = state
         .settings
         .lock()
         .ok()
-        .and_then(|settings| settings.sqlite_dir().map(str::to_string));
-    let selected = match configured.as_deref() {
-        Some(dir) => storage::resolve_data_dir(&state.default_data_dir, Some(dir)),
-        None => default_dir.clone(),
-    };
-    let selected = storage::normalize_dir(&selected);
-    let current_dir = storage::normalize_dir(&state.data_dir);
-    storage::SqliteLocationView {
-        dir: selected.to_string_lossy().to_string(),
-        db_path: storage::db_file(&selected).to_string_lossy().to_string(),
-        current_dir: current_dir.to_string_lossy().to_string(),
-        default_dir: default_dir.to_string_lossy().to_string(),
-        restart_required: !storage::same_dir(&selected, &current_dir),
+        .and_then(|settings| settings.runtime_root().map(str::to_string));
+    let selected = storage::resolve_storage_root(&default_root, configured.as_deref());
+    let data_dir = storage::data_dir(&selected);
+    let current_data_dir = storage::normalize_dir(&state.data_dir);
+    let current_root = storage::normalize_dir(&state.storage_root);
+    storage::StorageRootView {
+        root: selected.to_string_lossy().to_string(),
+        default_root: default_root.to_string_lossy().to_string(),
+        current_root: current_root.to_string_lossy().to_string(),
+        data_dir: data_dir.to_string_lossy().to_string(),
+        db_path: storage::db_file(&data_dir).to_string_lossy().to_string(),
+        node_dir: storage::node_dir(&selected).to_string_lossy().to_string(),
+        updates_dir: storage::updates_dir(&selected).to_string_lossy().to_string(),
+        current_data_dir: current_data_dir.to_string_lossy().to_string(),
+        restart_required: !storage::same_dir(&data_dir, &state.data_dir),
+        custom: !storage::same_dir(&selected, &default_root),
     }
 }
 
 #[tauri::command]
-fn sqlite_get_location(state: State<'_, AppState>) -> storage::SqliteLocationView {
-    sqlite_location_view(&state)
+fn storage_get_root(state: State<'_, AppState>) -> storage::StorageRootView {
+    storage_root_view(&state)
 }
 
-/// Opens the system folder picker. Returns `None` when the user cancels.
+/// Opens the system folder picker for the unified storage root. Returns
+/// `None` when the user cancels.
 ///
 /// Must be `async`: blocking dialogs cannot run on the main thread, otherwise
 /// the event loop deadlocks and the app freezes. Async commands run on the
 /// async runtime, leaving the main thread free to show the dialog.
 #[tauri::command]
 #[cfg_attr(mobile, allow(unused_variables))]
-async fn sqlite_choose_directory(app: AppHandle) -> Result<Option<String>, String> {
+async fn storage_choose_root(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
     #[cfg(mobile)]
     return Err(super_todo_core::t("storage.error.mobile").to_string());
 
     #[cfg(desktop)]
     {
-        let Some(path) = app
+        let current = storage_root_view(&state).root;
+        let mut dialog = app
             .dialog()
             .file()
-            .set_title(super_todo_core::t("storage.title"))
-            .blocking_pick_folder()
-        else {
+            .set_title(super_todo_core::t("storage.root_dialog_title"));
+        if Path::new(&current).is_dir() {
+            dialog = dialog.set_directory(&current);
+        }
+        let Some(path) = dialog.blocking_pick_folder() else {
             return Ok(None);
         };
         let path = path
@@ -1218,43 +1230,57 @@ async fn sqlite_choose_directory(app: AppHandle) -> Result<Option<String>, Strin
     }
 }
 
-/// Validates the chosen folder, copies the live database there when needed
-/// and remembers the folder for the next launch. The running database is not
-/// swapped in place; the UI asks the user to restart when needed.
+/// Validates the chosen unified root, copies the live database into its
+/// `data` subfolder when needed and remembers the root for the next launch.
+/// The running database is not swapped in place; the UI asks the user to
+/// restart when needed. Portable Node.js and update folders are moved on a
+/// best-effort basis.
 #[tauri::command]
 #[cfg_attr(mobile, allow(unused_variables))]
-fn sqlite_save_location(
+fn storage_save_root(
     state: State<'_, AppState>,
-    dir: Option<String>,
-) -> Result<storage::SqliteLocationView, String> {
+    root: Option<String>,
+) -> Result<storage::StorageRootView, String> {
     #[cfg(mobile)]
     return Err(super_todo_core::t("storage.error.mobile").to_string());
 
     #[cfg(desktop)]
     {
-        let requested = dir.unwrap_or_default().trim().to_string();
-        let target_dir = if requested.is_empty() {
-            storage::normalize_dir(&state.default_data_dir)
+        let default_root = storage::normalize_dir(&state.default_storage_root);
+        let requested = root.unwrap_or_default().trim().to_string();
+        let raw_root = if requested.is_empty() {
+            default_root.clone()
         } else {
-            let path = PathBuf::from(&requested);
-            if !path.is_absolute() {
-                return Err(super_todo_core::t("storage.error.absolute").to_string());
-            }
-            std::fs::create_dir_all(&path).map_err(|error| {
-                super_todo_core::t_args("storage.error.mkdir_failed", &[error.to_string()])
-            })?;
-            storage::normalize_dir(&path)
+            PathBuf::from(&requested)
         };
+        let prepared = storage::prepare_storage_root(&raw_root).or_else(|error| {
+            if requested.is_empty() {
+                // A read-only installation directory cannot hold runtime data;
+                // keep the app usable by falling back to the platform app-data
+                // directory as the effective root.
+                storage::prepare_storage_root(&state.fallback_data_dir)
+                    .map_err(|_| error)
+            } else {
+                Err(error)
+            }
+        })?;
 
-        if !storage::same_dir(&target_dir, &state.data_dir) {
-            let target_file = storage::db_file(&target_dir);
+        let target_data_dir = storage::data_dir(&prepared);
+        if !storage::same_dir(&target_data_dir, &state.data_dir) {
+            let target_file = storage::db_file(&target_data_dir);
+            let legacy_root_file = storage::db_file(&prepared);
             if target_file.exists() {
                 if !target_file.is_file() || !storage::is_sqlite_file(&target_file) {
                     return Err(super_todo_core::t("storage.error.invalid_target").to_string());
                 }
-            } else if let Err(error) =
-                with_db(&state, |db| db.export_snapshot(&target_file))
-            {
+            } else if legacy_root_file.is_file() && !storage::same_dir(legacy_root_file.parent().unwrap_or(Path::new("")), &target_data_dir) {
+                if !storage::is_sqlite_file(&legacy_root_file) {
+                    return Err(super_todo_core::t("storage.error.invalid_target").to_string());
+                }
+                std::fs::copy(&legacy_root_file, &target_file).map_err(|error| {
+                    super_todo_core::t_args("storage.error.copy_failed", &[error.to_string()])
+                })?;
+            } else if let Err(error) = with_db(&state, |db| db.export_snapshot(&target_file)) {
                 let _ = std::fs::remove_file(&target_file);
                 return Err(super_todo_core::t_args(
                     "storage.error.copy_failed",
@@ -1263,19 +1289,30 @@ fn sqlite_save_location(
             }
         }
 
-        let stored = if storage::same_dir(&target_dir, &state.default_data_dir) {
+        let old_root = storage::normalize_dir(&state.storage_root);
+        storage::migrate_optional_dir(
+            &storage::node_dir(&old_root),
+            &storage::node_dir(&prepared),
+        );
+        storage::migrate_optional_dir(
+            &storage::updates_dir(&old_root),
+            &storage::updates_dir(&prepared),
+        );
+
+        let stored = if storage::same_dir(&prepared, &default_root) {
             None
         } else {
-            Some(target_dir.to_string_lossy().to_string())
+            Some(prepared.to_string_lossy().to_string())
         };
         {
             let mut settings = state
                 .settings
                 .lock()
                 .map_err(|_| super_todo_core::t("storage.error.unavailable").to_string())?;
-            settings.set_sqlite_dir(stored)?;
+            settings.set_runtime_root(stored)?;
         }
-        Ok(sqlite_location_view(&state))
+        storage::set_active_runtime_root(prepared);
+        Ok(storage_root_view(&state))
     }
 }
 
@@ -1307,9 +1344,43 @@ pub fn run() {
             if let Err(error) = proxy::configure(&settings.proxy_settings()) {
                 eprintln!("[super-todo] invalid proxy settings ignored: {error}");
             }
-            let data_dir = storage::resolve_data_dir(&default_data_dir, settings.sqlite_dir());
-            std::fs::create_dir_all(&data_dir)?;
-            let default_update_download_dir = updater::default_update_download_dir(app.handle());
+            #[cfg(desktop)]
+            let (storage_root, data_dir) = {
+                let default_root = storage::default_runtime_root(&default_data_dir);
+                let configured = settings.runtime_root().map(str::to_string);
+                let desired = if configured.is_some() {
+                    storage::resolve_storage_root(&default_root, configured.as_deref())
+                } else {
+                    default_root.clone()
+                };
+                let prepared = storage::prepare_storage_root(&desired)
+                    .or_else(|error| {
+                        if !storage::same_dir(&desired, &default_root) {
+                            storage::prepare_storage_root(&default_root)
+                        } else {
+                            Err(error)
+                        }
+                    })
+                    .or_else(|_| storage::prepare_storage_root(&default_data_dir))?;
+                let data_dir = storage::data_dir(&prepared);
+                storage::migrate_legacy_database(
+                    &data_dir,
+                    &default_data_dir,
+                    configured.as_deref().map(Path::new),
+                )
+                .map_err(std::io::Error::other)?;
+                (prepared, data_dir)
+            };
+            #[cfg(mobile)]
+            let (storage_root, data_dir) = {
+                std::fs::create_dir_all(&default_data_dir)?;
+                (default_data_dir.clone(), default_data_dir.clone())
+            };
+            #[cfg(desktop)]
+            let default_storage_root = storage::default_runtime_root(&default_data_dir);
+            #[cfg(mobile)]
+            let default_storage_root = default_data_dir.clone();
+            storage::set_active_runtime_root(storage_root.clone());
             let database = Arc::new(Mutex::new(
                 Database::open(storage::db_file(&data_dir))
                     .map_err(std::io::Error::other)?,
@@ -1327,8 +1398,9 @@ pub fn run() {
                 sync: Mutex::new(sync),
                 sync_gate: tokio::sync::Mutex::new(()),
                 data_dir,
-                default_data_dir,
-                default_update_download_dir,
+                storage_root,
+                default_storage_root,
+                fallback_data_dir: default_data_dir,
                 settings: Mutex::new(settings),
                 sync_conflict: Mutex::new(None),
                 app_handle: Some(app.handle().clone()),
@@ -1408,13 +1480,10 @@ pub fn run() {
             updater::check_update,
             updater::install_update,
             updater::update_progress,
-            updater::update_get_download_location,
-            updater::update_choose_download_directory,
-            updater::update_save_download_location,
             updater::relaunch_app,
-            sqlite_get_location,
-            sqlite_save_location,
-            sqlite_choose_directory,
+            storage_get_root,
+            storage_save_root,
+            storage_choose_root,
             save_task_flow,
             delete_task_flow,
             run_task_flow,

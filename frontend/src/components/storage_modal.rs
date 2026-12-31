@@ -1,15 +1,16 @@
 use dioxus::prelude::*;
 
-use crate::api::{self, SqliteLocation};
+use crate::api::{self, StorageRootLocation};
 use crate::components::settings_draft::SettingsDrafts;
 use crate::focus_selector_if_desktop;
 use crate::i18n::t;
 
-/// Settings dialog for the folder that holds `super-todo.db`. Saving a new
-/// folder only takes effect after restarting the app.
+/// Settings dialog for the unified storage root. The SQLite database, portable
+/// Node.js runtime and update packages all live under its subfolders. Database
+/// migration takes effect after restarting the app.
 #[component]
 pub fn StorageModal(
-    location: SqliteLocation,
+    location: StorageRootLocation,
     busy: bool,
     error: Option<String>,
     mut drafts: Signal<SettingsDrafts>,
@@ -21,10 +22,14 @@ pub fn StorageModal(
 
     use_effect(move || focus_selector_if_desktop("#storage-dir"));
 
-    let draft = drafts().storage_dir;
+    let draft = drafts().storage_root;
     let message = local_error().or(error);
     let busy = busy || picking();
-    let default_dir = location.default_dir.clone();
+    let default_root = location.default_root.clone();
+    let preview_root = draft.trim().to_string();
+    let db_path = join_root(&preview_root, "data/super-todo.db");
+    let node_dir = join_root(&preview_root, "node");
+    let updates_dir = join_root(&preview_root, "updates");
 
     rsx! {
         div { class: "settings-tab-content storage-modal",
@@ -37,11 +42,11 @@ pub fn StorageModal(
             div { class: "storage-info",
                 div { class: "storage-path-block",
                     span { class: "field-label", {t("storage.current")} }
-                    code { class: "storage-path-value", "{location.current_dir}" }
+                    code { class: "storage-path-value", "{location.current_root}" }
                 }
                 div { class: "storage-path-block",
                     span { class: "field-label", {t("storage.default")} }
-                    code { class: "storage-path-value", "{location.default_dir}" }
+                    code { class: "storage-path-value", "{location.default_root}" }
                 }
             }
 
@@ -61,7 +66,7 @@ pub fn StorageModal(
                             disabled: busy,
                             oninput: move |event| {
                                 let mut next = drafts();
-                                next.storage_dir = event.value();
+                                next.storage_root = event.value();
                                 drafts.set(next);
                                 local_error.set(None);
                                 on_edit.call(());
@@ -78,10 +83,10 @@ pub fn StorageModal(
                                 picking.set(true);
                                 local_error.set(None);
                                 spawn(async move {
-                                    match api::sqlite_choose_directory().await {
+                                    match api::storage_choose_root().await {
                                         Ok(Some(selected)) => {
                                             let mut next = drafts();
-                                            next.storage_dir = selected;
+                                            next.storage_root = selected;
                                             drafts.set(next);
                                             on_edit.call(());
                                         }
@@ -92,6 +97,24 @@ pub fn StorageModal(
                                 });
                             },
                             {t("storage.choose")}
+                        }
+                    }
+                }
+
+                div { class: "storage-derived",
+                    span { class: "field-label", {t("storage.derived")} }
+                    div { class: "storage-info",
+                        div { class: "storage-path-block",
+                            span { class: "field-label", {t("storage.derived.db")} }
+                            code { class: "storage-path-value", "{db_path}" }
+                        }
+                        div { class: "storage-path-block",
+                            span { class: "field-label", {t("storage.derived.node")} }
+                            code { class: "storage-path-value", "{node_dir}" }
+                        }
+                        div { class: "storage-path-block",
+                            span { class: "field-label", {t("storage.derived.updates")} }
+                            code { class: "storage-path-value", "{updates_dir}" }
                         }
                     }
                 }
@@ -115,10 +138,10 @@ pub fn StorageModal(
                         class: "btn-secondary",
                         disabled: busy,
                         onclick: {
-                            let default_dir = default_dir.clone();
+                            let default_root = default_root.clone();
                             move |_| {
                                 let mut next = drafts();
-                                next.storage_dir = default_dir.clone();
+                                next.storage_root = default_root.clone();
                                 drafts.set(next);
                                 local_error.set(None);
                                 on_edit.call(());
@@ -130,4 +153,22 @@ pub fn StorageModal(
             }
         }
     }
+}
+
+fn join_root(root: &str, tail: &str) -> String {
+    let root = root.trim().trim_end_matches(['/', '\\']);
+    if root.is_empty() {
+        return String::new();
+    }
+    let sep = if root.contains('\\') && !root.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let tail = if sep == '\\' {
+        tail.replace('/', "\\")
+    } else {
+        tail.to_string()
+    };
+    format!("{root}{sep}{tail}")
 }

@@ -11725,6 +11725,20 @@ html.graph-zen .graph-board:focus {
     gap: 14px;
 }
 
+.storage-derived {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.storage-derived .storage-info {
+    margin-bottom: 0;
+}
+
+.update-location .storage-path-value {
+    display: block;
+}
+
 .storage-input-row {
     display: flex;
     align-items: center;

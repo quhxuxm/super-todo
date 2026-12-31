@@ -3,7 +3,7 @@
 //! The plugin owns manifest parsing and signature verification. This module
 //! exposes a small, strongly typed IPC surface to the Dioxus frontend, tracks
 //! download progress in a managed state the UI can poll, and saves a verified
-//! copy of the installer package in a user-configurable folder.
+//! copy of the installer package in the unified storage root.
 
 #[cfg(desktop)]
 use std::fs;
@@ -19,8 +19,6 @@ use super_todo_core::t;
 #[cfg(desktop)]
 use super_todo_core::t_args;
 use tauri::{AppHandle, Manager, State};
-#[cfg(desktop)]
-use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_updater::UpdaterExt;
 
 #[cfg(desktop)]
@@ -62,18 +60,6 @@ pub struct DownloadProgress {
     pub total: Option<u64>,
 }
 
-/// Folder shown in the update dialog where installer packages are saved.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateDownloadLocation {
-    /// Effective folder for the next update download.
-    pub dir: String,
-    /// Platform default folder, used when no custom folder is configured.
-    pub default_dir: String,
-    /// Whether the effective folder is a custom user choice.
-    pub custom: bool,
-}
-
 /// Result of a successful update installation.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,42 +88,6 @@ fn check_failed(error: tauri_plugin_updater::Error) -> String {
     match error {
         tauri_plugin_updater::Error::ReleaseNotFound => t("update.error.no_release").to_string(),
         other => t_args("update.error.check", &[other.to_string()]),
-    }
-}
-
-#[cfg(desktop)]
-pub(crate) fn default_update_download_dir(app: &AppHandle) -> PathBuf {
-    let paths = app.path();
-    paths
-        .download_dir()
-        .ok()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .or_else(|| paths.app_data_dir().ok().map(|dir| dir.join("updates")))
-        .unwrap_or_else(|| std::env::temp_dir().join("super-todo-updates"))
-}
-
-#[cfg(mobile)]
-pub(crate) fn default_update_download_dir(app: &AppHandle) -> PathBuf {
-    app.path()
-        .app_data_dir()
-        .map(|dir| dir.join("updates"))
-        .unwrap_or_else(|_| std::env::temp_dir().join("super-todo-updates"))
-}
-
-#[cfg(desktop)]
-fn update_download_location_view(state: &AppState) -> UpdateDownloadLocation {
-    let default_dir = storage::normalize_dir(&state.default_update_download_dir);
-    let configured = state.settings.lock().ok().and_then(|settings| {
-        settings
-            .update_download_dir()
-            .map(|dir| storage::normalize_dir(Path::new(dir)))
-    });
-    let custom = configured.is_some();
-    let dir = configured.unwrap_or_else(|| default_dir.clone());
-    UpdateDownloadLocation {
-        dir: dir.to_string_lossy().to_string(),
-        default_dir: default_dir.to_string_lossy().to_string(),
-        custom,
     }
 }
 
@@ -298,88 +248,6 @@ pub async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> 
     }
 }
 
-/// Returns the folder where update packages are saved and its default.
-#[tauri::command]
-#[cfg_attr(mobile, allow(unused_variables))]
-pub fn update_get_download_location(
-    state: State<'_, AppState>,
-) -> Result<UpdateDownloadLocation, String> {
-    #[cfg(mobile)]
-    return Err(unsupported());
-
-    #[cfg(desktop)]
-    {
-        Ok(update_download_location_view(&state))
-    }
-}
-
-/// Opens the system folder picker for the update package folder. Returns
-/// `None` when the user cancels.
-#[tauri::command]
-#[cfg_attr(mobile, allow(unused_variables))]
-pub async fn update_choose_download_directory(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<Option<String>, String> {
-    #[cfg(mobile)]
-    return Err(unsupported());
-
-    #[cfg(desktop)]
-    {
-        let current = update_download_location_view(&state).dir;
-        let mut dialog = app
-            .dialog()
-            .file()
-            .set_title(t("update.download_dir.dialog_title"));
-        if Path::new(&current).is_dir() {
-            dialog = dialog.set_directory(&current);
-        }
-        let Some(path) = dialog.blocking_pick_folder() else {
-            return Ok(None);
-        };
-        let path = path
-            .into_path()
-            .map_err(|_| t("update.error.dir_absolute").to_string())?;
-        Ok(Some(path.to_string_lossy().to_string()))
-    }
-}
-
-/// Validates and persists the update package folder. An empty value resets to
-/// the platform default folder.
-#[tauri::command]
-#[cfg_attr(mobile, allow(unused_variables))]
-pub fn update_save_download_location(
-    state: State<'_, AppState>,
-    dir: Option<String>,
-) -> Result<UpdateDownloadLocation, String> {
-    #[cfg(mobile)]
-    return Err(unsupported());
-
-    #[cfg(desktop)]
-    {
-        let requested = dir.unwrap_or_default().trim().to_string();
-        let default_dir = storage::normalize_dir(&state.default_update_download_dir);
-        let stored = if requested.is_empty() {
-            None
-        } else {
-            let prepared = prepare_update_download_dir(Path::new(&requested))?;
-            if storage::same_dir(&prepared, &default_dir) {
-                None
-            } else {
-                Some(prepared.to_string_lossy().to_string())
-            }
-        };
-        {
-            let mut settings = state
-                .settings
-                .lock()
-                .map_err(|_| t("update.error.settings_unavailable").to_string())?;
-            settings.set_update_download_dir(stored)?;
-        }
-        Ok(update_download_location_view(&state))
-    }
-}
-
 /// Downloads, verifies, saves and installs the newest release. On Windows the
 /// installer exits the app itself; on macOS/Linux the caller should invoke
 /// `relaunch_app` afterwards.
@@ -401,18 +269,17 @@ pub async fn install_update(
             .map_err(check_failed)?
             .ok_or_else(|| t("update.error.already_latest").to_string())?;
         let file_name = update_package_file_name(&update);
-        let configured = {
+        let root = {
             let settings = state
                 .settings
                 .lock()
                 .map_err(|_| t("update.error.settings_unavailable").to_string())?;
-            settings.update_download_dir().map(str::to_string)
+            storage::resolve_storage_root(
+                &state.default_storage_root,
+                settings.runtime_root(),
+            )
         };
-        let target_dir = match configured {
-            Some(dir) => PathBuf::from(dir),
-            None => state.default_update_download_dir.clone(),
-        };
-        let target_dir = prepare_update_download_dir(&target_dir)?;
+        let target_dir = prepare_update_download_dir(&storage::updates_dir(&root))?;
 
         let progress = app.state::<UpdateProgressState>();
         if let Ok(mut state) = progress.0.lock() {

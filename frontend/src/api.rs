@@ -45,15 +45,6 @@ pub struct DownloadProgress {
     pub total: Option<u64>,
 }
 
-/// Folder where downloaded update installer packages are saved.
-#[derive(serde::Deserialize, Clone, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateDownloadLocation {
-    pub dir: String,
-    pub default_dir: String,
-    pub custom: bool,
-}
-
 /// Outcome of a successful update installation.
 #[derive(serde::Deserialize, Clone, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -62,15 +53,20 @@ pub struct UpdateInstallResult {
     pub saved_path: Option<String>,
 }
 
-/// Effective and configured SQLite storage locations.
+/// Unified storage root and the directories derived from it.
 #[derive(serde::Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct SqliteLocation {
-    pub dir: String,
+pub struct StorageRootLocation {
+    pub root: String,
+    pub default_root: String,
+    pub current_root: String,
+    pub data_dir: String,
     pub db_path: String,
-    pub current_dir: String,
-    pub default_dir: String,
+    pub node_dir: String,
+    pub updates_dir: String,
+    pub current_data_dir: String,
     pub restart_required: bool,
+    pub custom: bool,
 }
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -302,23 +298,6 @@ pub async fn install_update() -> Result<UpdateInstallResult, String> {
     call("install_update", json!({})).await
 }
 
-/// Returns the current update installer folder and the platform default.
-pub async fn update_get_download_location() -> Result<UpdateDownloadLocation, String> {
-    call("update_get_download_location", json!({})).await
-}
-
-/// Opens the native folder picker for update installer packages.
-pub async fn update_choose_download_directory() -> Result<Option<String>, String> {
-    call_optional("update_choose_download_directory", json!({})).await
-}
-
-/// Saves the update installer folder; `None` resets to the default location.
-pub async fn update_save_download_location(
-    dir: Option<String>,
-) -> Result<UpdateDownloadLocation, String> {
-    call("update_save_download_location", json!({ "dir": dir })).await
-}
-
 /// Polls download progress while an install is running.
 pub async fn update_progress() -> Result<DownloadProgress, String> {
     call("update_progress", json!({})).await
@@ -485,17 +464,17 @@ pub async fn proxy_test(input: ProxySettings) -> Result<(), String> {
     call_void("proxy_test", json!({ "input": input })).await
 }
 
-/// Returns the current and configured SQLite storage folders.
-pub async fn sqlite_get_location() -> Result<SqliteLocation, String> {
-    call("sqlite_get_location", json!({})).await
+/// Returns the unified storage root and its derived folders.
+pub async fn storage_get_root() -> Result<StorageRootLocation, String> {
+    call("storage_get_root", json!({})).await
 }
 
-/// Opens the native folder picker for the SQLite storage folder.
-pub async fn sqlite_choose_directory() -> Result<Option<String>, String> {
-    call_optional("sqlite_choose_directory", json!({})).await
+/// Opens the native folder picker for the unified storage root.
+pub async fn storage_choose_root() -> Result<Option<String>, String> {
+    call_optional("storage_choose_root", json!({})).await
 }
 
-/// Saves the SQLite storage folder; `None` resets to the default location.
-pub async fn sqlite_save_location(dir: Option<String>) -> Result<SqliteLocation, String> {
-    call("sqlite_save_location", json!({ "dir": dir })).await
+/// Saves the unified storage root; `None` resets to the default location.
+pub async fn storage_save_root(root: Option<String>) -> Result<StorageRootLocation, String> {
+    call("storage_save_root", json!({ "root": root })).await
 }

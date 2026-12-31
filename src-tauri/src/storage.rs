@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use super_todo_core::{t, t_args};
@@ -13,14 +14,23 @@ use super_todo_core::{t, t_args};
 use crate::proxy::{self, ProxySettings};
 
 pub const DB_FILE_NAME: &str = "super-todo.db";
+pub const DATA_DIR_NAME: &str = "data";
+pub const NODE_DIR_NAME: &str = "node";
+pub const UPDATES_DIR_NAME: &str = "updates";
 const SETTINGS_FILE_NAME: &str = "app-settings.json";
+
+static ACTIVE_RUNTIME_ROOT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredSettings {
+    /// Unified root directory for database, portable Node.js and updates.
+    #[serde(default)]
+    runtime_root: Option<String>,
+    /// Legacy standalone SQLite folder; read once and mapped to `runtime_root`.
     #[serde(default)]
     sqlite_dir: Option<String>,
-    /// Custom folder for auto-update installer packages; empty uses the default.
+    /// Legacy standalone update folder; ignored by the unified layout.
     #[serde(default)]
     update_download_dir: Option<String>,
     #[serde(default)]
@@ -121,26 +131,35 @@ fn legacy_agent_from_command(command: &str) -> String {
     }
 }
 
-/// Location returned to the settings dialog.
+/// Unified storage root returned to the settings dialog.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SqliteLocationView {
-    /// Folder the database will be loaded from on the next launch.
-    pub dir: String,
-    /// Full database file path for the selected folder.
+pub struct StorageRootView {
+    /// Root directory selected for the next launch.
+    pub root: String,
+    /// Default root: the app installation directory for desktop builds.
+    pub default_root: String,
+    /// Root directory used by the currently running process.
+    pub current_root: String,
+    /// Derived SQLite folder (`root/data`).
+    pub data_dir: String,
+    /// Full database file path inside `root/data`.
     pub db_path: String,
-    /// Folder used by the currently running process.
-    pub current_dir: String,
-    /// Default platform data folder.
-    pub default_dir: String,
-    /// Whether the selected folder differs from the running one.
+    /// Derived portable Node.js folder (`root/node`).
+    pub node_dir: String,
+    /// Derived auto-update package folder (`root/updates`).
+    pub updates_dir: String,
+    /// SQLite folder used by the currently running process.
+    pub current_data_dir: String,
+    /// Whether the selected database folder differs from the running one.
     pub restart_required: bool,
+    /// Whether the selected root differs from the default root.
+    pub custom: bool,
 }
 
 pub struct AppSettings {
     path: PathBuf,
-    sqlite_dir: Option<String>,
-    update_download_dir: Option<String>,
+    runtime_root: Option<String>,
     ai_agent_enabled: bool,
     ai_agent: String,
     ai_agent_model: String,
@@ -160,12 +179,9 @@ impl AppSettings {
             .ok()
             .and_then(|raw| serde_json::from_str::<StoredSettings>(&raw).ok())
             .unwrap_or_default();
-        let sqlite_dir = stored
-            .sqlite_dir
-            .map(|dir| dir.trim().to_string())
-            .filter(|dir| !dir.is_empty());
-        let update_download_dir = stored
-            .update_download_dir
+        let runtime_root = stored
+            .runtime_root
+            .or(stored.sqlite_dir)
             .map(|dir| dir.trim().to_string())
             .filter(|dir| !dir.is_empty());
         let legacy_agent = stored
@@ -180,8 +196,7 @@ impl AppSettings {
             .unwrap_or(legacy_agent);
         Self {
             path,
-            sqlite_dir,
-            update_download_dir,
+            runtime_root,
             ai_agent_enabled: stored.ai_agent_enabled.unwrap_or(true),
             ai_agent,
             ai_agent_model: stored
@@ -194,12 +209,8 @@ impl AppSettings {
         }
     }
 
-    pub fn sqlite_dir(&self) -> Option<&str> {
-        self.sqlite_dir.as_deref()
-    }
-
-    pub fn update_download_dir(&self) -> Option<&str> {
-        self.update_download_dir.as_deref()
+    pub fn runtime_root(&self) -> Option<&str> {
+        self.runtime_root.as_deref()
     }
 
     pub fn ai_agent_settings(&self) -> AiAgentSettings {
@@ -272,21 +283,11 @@ impl AppSettings {
         Ok(())
     }
 
-    pub fn set_sqlite_dir(&mut self, dir: Option<String>) -> Result<(), String> {
-        let previous = self.sqlite_dir.clone();
-        self.sqlite_dir = dir;
+    pub fn set_runtime_root(&mut self, root: Option<String>) -> Result<(), String> {
+        let previous = self.runtime_root.clone();
+        self.runtime_root = root;
         if let Err(error) = self.persist_with_key("storage.error.settings_write_failed") {
-            self.sqlite_dir = previous;
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    pub fn set_update_download_dir(&mut self, dir: Option<String>) -> Result<(), String> {
-        let previous = self.update_download_dir.clone();
-        self.update_download_dir = dir;
-        if let Err(error) = self.persist_with_key("update.error.settings_write_failed") {
-            self.update_download_dir = previous;
+            self.runtime_root = previous;
             return Err(error);
         }
         Ok(())
@@ -302,8 +303,9 @@ impl AppSettings {
                 .map_err(|error| t_args(error_key, &[error.to_string()]))?;
         }
         let payload = serde_json::to_vec_pretty(&StoredSettings {
-            sqlite_dir: self.sqlite_dir.clone(),
-            update_download_dir: self.update_download_dir.clone(),
+            runtime_root: self.runtime_root.clone(),
+            sqlite_dir: None,
+            update_download_dir: None,
             ai_agent_enabled: Some(self.ai_agent_enabled),
             ai_agent: Some(self.ai_agent.clone()),
             ai_agent_model: Some(self.ai_agent_model.clone()),
@@ -391,20 +393,154 @@ pub fn same_dir(left: &Path, right: &Path) -> bool {
     normalize_dir(left) == normalize_dir(right)
 }
 
-/// Resolves the folder the app should open. A configured path must be
-/// absolute and creatable; anything else falls back to the default folder.
-pub fn resolve_data_dir(default_dir: &Path, configured: Option<&str>) -> PathBuf {
+/// Default unified root: the folder containing the running executable.
+pub fn default_runtime_root(fallback: &Path) -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
+pub fn data_dir(root: &Path) -> PathBuf {
+    root.join(DATA_DIR_NAME)
+}
+
+pub fn node_dir(root: &Path) -> PathBuf {
+    root.join(NODE_DIR_NAME)
+}
+
+pub fn updates_dir(root: &Path) -> PathBuf {
+    root.join(UPDATES_DIR_NAME)
+}
+
+/// Resolves the selected unified root. Missing or relative values fall back to
+/// the default root.
+pub fn resolve_storage_root(default_root: &Path, configured: Option<&str>) -> PathBuf {
     let Some(configured) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
-        return default_dir.to_path_buf();
+        return normalize_dir(default_root);
     };
     let candidate = PathBuf::from(configured);
     if !candidate.is_absolute() {
-        return default_dir.to_path_buf();
+        return normalize_dir(default_root);
     }
     if fs::create_dir_all(&candidate).is_err() {
-        return default_dir.to_path_buf();
+        return normalize_dir(default_root);
     }
     normalize_dir(&candidate)
+}
+
+/// Validates that a root is absolute, creatable and writable, then returns its
+/// normalized path with the required `data` subfolder created.
+pub fn prepare_storage_root(root: &Path) -> Result<PathBuf, String> {
+    if !root.is_absolute() {
+        return Err(t("storage.error.absolute").to_string());
+    }
+    if root.exists() && !root.is_dir() {
+        return Err(t_args(
+            "storage.error.not_directory",
+            &[root.to_string_lossy().to_string()],
+        ));
+    }
+    let data = data_dir(root);
+    fs::create_dir_all(&data).map_err(|error| {
+        t_args("storage.error.mkdir_failed", &[error.to_string()])
+    })?;
+    tempfile::Builder::new()
+        .prefix(".super-todo-storage-")
+        .tempfile_in(&data)
+        .map(|_| ())
+        .map_err(|error| t_args("storage.error.not_writable", &[error.to_string()]))?;
+    Ok(normalize_dir(root))
+}
+
+/// Records the root used by the running process so subsystems without direct
+/// access to `AppState` (such as ACP portable Node discovery) can find it.
+pub fn set_active_runtime_root(root: PathBuf) {
+    let lock = ACTIVE_RUNTIME_ROOT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut current) = lock.lock() {
+        *current = Some(root);
+    }
+}
+
+pub fn active_runtime_root() -> Option<PathBuf> {
+    ACTIVE_RUNTIME_ROOT
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|current| current.clone())
+}
+
+/// Copies a legacy database into `target_data_dir` when the target has no
+/// database yet. The default legacy database lives directly in the old app
+/// data folder; an old custom `sqlite_dir` may also contain it at its root.
+pub fn migrate_legacy_database(
+    target_data_dir: &Path,
+    old_default_data_dir: &Path,
+    legacy_root: Option<&Path>,
+) -> Result<(), String> {
+    let target = db_file(target_data_dir);
+    if target.exists() {
+        return Ok(());
+    }
+    let candidates = [
+        legacy_root.map(db_file),
+        Some(db_file(old_default_data_dir)),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if !candidate.is_file() || !is_sqlite_file(&candidate) {
+            continue;
+        }
+        if candidate.parent().is_some_and(|parent| same_dir(parent, target_data_dir)) {
+            continue;
+        }
+        fs::create_dir_all(target_data_dir).map_err(|error| {
+            t_args("storage.error.mkdir_failed", &[error.to_string()])
+        })?;
+        fs::copy(&candidate, &target).map_err(|error| {
+            t_args("storage.error.copy_failed", &[error.to_string()])
+        })?;
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", candidate.to_string_lossy()));
+            if sidecar.is_file() {
+                let target_sidecar =
+                    PathBuf::from(format!("{}{suffix}", target.to_string_lossy()));
+                let _ = fs::copy(sidecar, target_sidecar);
+            }
+        }
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&source, &destination)?;
+        } else {
+            fs::copy(&source, &destination)?;
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort move of an existing subdirectory (portable Node.js or update
+/// packages) when the unified root changes.
+pub fn migrate_optional_dir(from: &Path, to: &Path) {
+    if same_dir(from, to) || !from.is_dir() || to.exists() {
+        return;
+    }
+    if let Some(parent) = to.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    if fs::rename(from, to).is_err() && copy_dir_recursive(from, to).is_ok() {
+        let _ = fs::remove_dir_all(from);
+    }
 }
 
 #[cfg(test)]
@@ -434,57 +570,56 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let default = dir.path().join("default");
         fs::create_dir_all(&default).unwrap();
+        assert_eq!(resolve_storage_root(&default, None), normalize_dir(&default));
         assert_eq!(
-            resolve_data_dir(&default, None),
-            default,
-        );
-        assert_eq!(
-            resolve_data_dir(&default, Some("relative/path")),
-            default,
+            resolve_storage_root(&default, Some("relative/path")),
+            normalize_dir(&default)
         );
         let custom = dir.path().join("custom");
         assert_eq!(
-            resolve_data_dir(&default, Some(custom.to_string_lossy().as_ref())),
-            normalize_dir(&custom),
+            resolve_storage_root(&default, Some(custom.to_string_lossy().as_ref())),
+            normalize_dir(&custom)
         );
         assert!(custom.is_dir());
     }
 
     #[test]
-    fn persists_and_reloads_the_sqlite_directory() {
+    fn persists_and_reloads_the_runtime_root_and_migrates_legacy_sqlite_dir() {
         let dir = tempfile::tempdir().unwrap();
         let path = AppSettings::config_path(dir.path());
         let mut settings = AppSettings::load(path.clone());
-        assert_eq!(settings.sqlite_dir(), None);
+        assert_eq!(settings.runtime_root(), None);
 
-        let custom = dir.path().join("data").to_string_lossy().to_string();
-        settings.set_sqlite_dir(Some(custom.clone())).unwrap();
+        let custom = dir.path().join("runtime").to_string_lossy().to_string();
+        settings.set_runtime_root(Some(custom.clone())).unwrap();
         let reloaded = AppSettings::load(path.clone());
-        assert_eq!(reloaded.sqlite_dir(), Some(custom.as_str()));
+        assert_eq!(reloaded.runtime_root(), Some(custom.as_str()));
 
-        settings.set_sqlite_dir(None).unwrap();
-        let reset = AppSettings::load(path);
-        assert_eq!(reset.sqlite_dir(), None);
+        settings.set_runtime_root(None).unwrap();
+        let reset = AppSettings::load(path.clone());
+        assert_eq!(reset.runtime_root(), None);
+
+        let legacy_path = dir.path().join("legacy-root.json");
+        fs::write(&legacy_path, r#"{"sqliteDir":"/tmp/legacy-data"}"#).unwrap();
+        let legacy = AppSettings::load(legacy_path);
+        assert_eq!(legacy.runtime_root(), Some("/tmp/legacy-data"));
     }
 
     #[test]
-    fn persists_and_reloads_the_update_download_directory() {
+    fn derives_unified_subdirectories_and_migrates_legacy_database() {
         let dir = tempfile::tempdir().unwrap();
-        let path = AppSettings::config_path(dir.path());
-        let mut settings = AppSettings::load(path.clone());
-        assert_eq!(settings.update_download_dir(), None);
-
-        let package_dir = dir.path().join("update-packages");
-        let custom = package_dir.to_string_lossy().to_string();
-        settings.set_update_download_dir(Some(custom.clone())).unwrap();
-        // Other settings survive writing the update folder.
-        assert_eq!(settings.ai_agent_settings(), AiAgentSettings::default());
-        let reloaded = AppSettings::load(path.clone());
-        assert_eq!(reloaded.update_download_dir(), Some(custom.as_str()));
-
-        settings.set_update_download_dir(None).unwrap();
-        let reset = AppSettings::load(path);
-        assert_eq!(reset.update_download_dir(), None);
+        let old_data = dir.path().join("old-app-data");
+        fs::create_dir_all(&old_data).unwrap();
+        fs::write(db_file(&old_data), b"SQLite format 3\0legacy").unwrap();
+        let root = prepare_storage_root(&dir.path().join("runtime")).unwrap();
+        assert!(data_dir(&root).is_dir());
+        assert_eq!(node_dir(&root), root.join("node"));
+        assert_eq!(updates_dir(&root), root.join("updates"));
+        migrate_legacy_database(&data_dir(&root), &old_data, None).unwrap();
+        assert_eq!(
+            fs::read(db_file(&data_dir(&root))).unwrap(),
+            b"SQLite format 3\0legacy"
+        );
     }
 
     #[test]
