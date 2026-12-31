@@ -32,10 +32,10 @@ fn updater_for(
     app: &AppHandle,
 ) -> Result<tauri_plugin_updater::Updater, tauri_plugin_updater::Error> {
     let mut builder = app.updater_builder();
-    if let Some(url) = proxy::url() {
-        if let Ok(parsed) = reqwest::Url::parse(&url) {
-            builder = builder.proxy(parsed);
-        }
+    if !proxy::enabled() {
+        builder = builder.no_proxy();
+    } else if let Some(url) = proxy::url() {
+        builder = builder.proxy(reqwest::Url::parse(&url)?);
     }
     builder.build()
 }

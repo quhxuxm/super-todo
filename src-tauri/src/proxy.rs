@@ -1,12 +1,13 @@
 //! Application-level HTTP / SOCKS5 proxy configuration.
 //!
-//! The proxy is stored in `app-settings.json` and applied to every outbound
-//! connection: GitHub sync requests, auto-update checks/downloads, and AI
-//! agent child processes (through the standard proxy environment variables).
+//! The proxy is stored in `app-settings.json` and applied explicitly to every
+//! outbound connection: GitHub sync requests, auto-update checks/downloads,
+//! and AI agent child processes (through command-local proxy variables).
+//! When disabled, all system and environment proxies are bypassed, so the app
+//! always connects directly.
 
-use std::collections::HashMap;
 use std::process::Command;
-use std::sync::{OnceLock, RwLock};
+use std::sync::RwLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -99,70 +100,83 @@ impl ProxySettings {
     }
 }
 
-static CURRENT_URL: RwLock<Option<String>> = RwLock::new(None);
-static ORIGINAL_ENV: OnceLock<HashMap<&'static str, Option<String>>> = OnceLock::new();
-
-fn original_env() -> &'static HashMap<&'static str, Option<String>> {
-    ORIGINAL_ENV.get_or_init(|| {
-        PROXY_ENV_VARS
-            .iter()
-            .chain(NO_PROXY_VARS.iter())
-            .map(|&name| (name, std::env::var(name).ok()))
-            .collect()
-    })
+#[derive(Debug, Clone)]
+struct ActiveProxy {
+    enabled: bool,
+    url: Option<String>,
 }
 
-/// Activates (or clears) the proxy for this process and future child processes.
-/// Called on startup and whenever the user saves the proxy settings.
+static CURRENT: RwLock<ActiveProxy> = RwLock::new(ActiveProxy {
+    enabled: false,
+    url: None,
+});
+
+/// Stores the active proxy configuration in process memory (never in
+/// environment variables). Called on startup and whenever settings are saved.
 pub fn configure(settings: &ProxySettings) -> Result<(), String> {
     let url = settings.url()?;
-    if let Ok(mut current) = CURRENT_URL.write() {
-        *current = url.clone();
-    }
-    let originals = original_env();
-    match url {
-        Some(url) => {
-            for &name in &PROXY_ENV_VARS {
-                // SAFETY-free std API in edition 2021; called from the main
-                // setup thread or a serialized settings command.
-                std::env::set_var(name, &url);
-            }
-            for &name in &NO_PROXY_VARS {
-                std::env::set_var(name, DEFAULT_NO_PROXY);
-            }
-        }
-        None => {
-            for &name in PROXY_ENV_VARS.iter().chain(NO_PROXY_VARS.iter()) {
-                match originals.get(name).and_then(|value| value.as_deref()) {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
-                }
-            }
-        }
+    if let Ok(mut current) = CURRENT.write() {
+        *current = ActiveProxy {
+            enabled: settings.enabled,
+            url,
+        };
     }
     Ok(())
 }
 
-pub fn url() -> Option<String> {
-    CURRENT_URL.read().ok().and_then(|guard| guard.clone())
+/// Whether the "Enable proxy" toggle is on. This is the single source of truth
+/// for deciding between proxied and direct connections.
+pub fn enabled() -> bool {
+    CURRENT.read().map(|guard| guard.enabled).unwrap_or(false)
 }
 
-/// Builds a reqwest 0.12 proxy matcher from the active settings.
-pub fn reqwest_proxy() -> Result<Option<reqwest::Proxy>, String> {
-    let Some(url) = url() else {
-        return Ok(None);
-    };
+pub fn url() -> Option<String> {
+    CURRENT.read().ok().and_then(|guard| guard.url.clone())
+}
+
+fn apply_proxy(
+    builder: reqwest::ClientBuilder,
+    enabled: bool,
+    url: Option<String>,
+) -> Result<reqwest::ClientBuilder, String> {
+    if !enabled {
+        return Ok(builder.no_proxy());
+    }
+    let url = url.ok_or_else(|| t("proxy.error.invalid_url").to_string())?;
     reqwest::Proxy::all(url)
-        .map(Some)
+        .map(|proxy| builder.proxy(proxy))
         .map_err(|error| t_args("proxy.error.invalid_url", &[error.to_string()]))
 }
 
+/// Applies the active proxy to a reqwest client builder. When the toggle is
+/// off, system and environment proxies are explicitly bypassed.
+pub fn apply_to_client(builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder, String> {
+    let (enabled, url) = {
+        let guard = CURRENT
+            .read()
+            .map_err(|_| super_todo_core::t("storage.error.unavailable").to_string())?;
+        (guard.enabled, guard.url.clone())
+    };
+    apply_proxy(builder, enabled, url)
+}
+
 /// Passes the active proxy to AI agent CLI processes, which read the standard
-/// `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables.
+/// `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables. When the
+/// toggle is off, those variables are removed from the child's environment so
+/// subprocesses connect directly as well.
 pub fn apply_to_command(command: &mut Command) {
-    if let Some(url) = url() {
+    let Ok(guard) = CURRENT.read() else {
+        return;
+    };
+    if !guard.enabled {
+        for &name in PROXY_ENV_VARS.iter().chain(NO_PROXY_VARS.iter()) {
+            command.env_remove(name);
+        }
+        return;
+    }
+    if let Some(url) = &guard.url {
         for &name in &PROXY_ENV_VARS {
-            command.env(name, &url);
+            command.env(name, url);
         }
         for &name in &NO_PROXY_VARS {
             command.env(name, DEFAULT_NO_PROXY);
@@ -173,17 +187,11 @@ pub fn apply_to_command(command: &mut Command) {
 /// Tests connectivity to GitHub through the given (possibly unsaved) settings.
 pub async fn test_connection(settings: &ProxySettings) -> Result<(), String> {
     let proxy_url = settings.url()?;
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .user_agent(format!("SuperTodo/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(12));
-    if let Some(proxy_url) = proxy_url {
-        builder = builder.proxy(
-            reqwest::Proxy::all(proxy_url)
-                .map_err(|error| t_args("proxy.error.invalid_url", &[error.to_string()]))?,
-        );
-    }
-    let client = builder
+    let client = apply_proxy(builder, settings.enabled, proxy_url)?
         .build()
         .map_err(|error| t_args("proxy.error.init_failed", &[error.to_string()]))?;
     let response = client
@@ -200,6 +208,17 @@ pub async fn test_connection(settings: &ProxySettings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toggle_off_ignores_proxy_url_and_forces_direct() {
+        assert!(apply_proxy(
+            reqwest::Client::builder(),
+            false,
+            Some("http://127.0.0.1:7890".into())
+        )
+        .is_ok());
+        assert!(apply_proxy(reqwest::Client::builder(), true, None).is_err());
+    }
 
     #[test]
     fn builds_http_and_socks5_urls() {
