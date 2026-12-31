@@ -402,7 +402,7 @@ impl SyncTarget {
     /// Canonical identity of the backup file this target points at. Different
     /// repositories, branches or paths are distinct datasets and never share
     /// a reconciliation baseline.
-    fn key(&self) -> String {
+    pub fn key(&self) -> String {
         format!("{}|{}|{}", self.repository, self.branch, self.path)
     }
 

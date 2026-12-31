@@ -1735,6 +1735,17 @@ button:focus-visible {
     background: rgba(255, 255, 255, 0.07);
     color: rgba(255, 249, 240, 0.86);
 }
+.config-foot-update-dot {
+    width: 7px;
+    height: 7px;
+    margin-left: auto;
+    border-radius: 50%;
+    background: var(--coral, #e07a5f);
+    box-shadow: 0 0 0 2px rgba(224, 122, 95, 0.25);
+}
+.config-foot:has(.config-foot-update-dot) {
+    color: rgba(255, 249, 240, 0.9);
+}
 
 .config-foot:disabled {
     cursor: default;
@@ -4416,6 +4427,20 @@ button:focus-visible {
 
 .confirm-actions > button {
     min-width: 116px;
+}
+.sync-conflict-revisions {
+    margin-bottom: 16px;
+    font-size: 12px;
+}
+.sync-conflict-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+}
+.sync-conflict-actions > button {
+    width: 100%;
+    min-width: 0;
+    min-height: 38px;
 }
 
 /* ==========================================================================
@@ -14006,6 +14031,14 @@ button.relation-chip:focus-visible {
 .settings-nav-item:hover {
     background: color-mix(in srgb, var(--t-accent, var(--coral)) 9%, transparent);
     color: var(--t-text, var(--ink));
+}
+.settings-nav-dot {
+    width: 7px;
+    height: 7px;
+    margin-left: auto;
+    border-radius: 50%;
+    background: var(--coral, #e07a5f);
+    flex-shrink: 0;
 }
 
 .settings-nav-item.active {

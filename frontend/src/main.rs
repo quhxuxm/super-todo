@@ -529,16 +529,29 @@ fn App() -> Element {
             if let Ok(location) = api::update_get_download_location().await {
                 update_download_location.set(Some(location));
             }
-            // Silent startup check: only surface a dialog when an update is
-            // actually available. Network failures are intentionally ignored.
+            // Silent startup check: mark the settings entry instead of
+            // interrupting the user with a dialog. Network failures are ignored.
             match api::check_update().await {
                 Ok(Some(release)) => {
                     update_info.set(Some(release));
                     update_checked.set(true);
-                    open_settings.call(7);
                 }
                 Ok(None) => update_checked.set(true),
                 Err(_) => {}
+            }
+        }
+    });
+
+    // Periodically look for new releases in long-running sessions; the result
+    // only drives the Settings badge, never an automatic dialog.
+    use_future(move || async move {
+        loop {
+            TimeoutFuture::new(30 * 60 * 1000).await;
+            if !api::is_mobile() && !update_installed() {
+                if let Ok(Some(release)) = api::check_update().await {
+                    update_info.set(Some(release));
+                    update_checked.set(true);
+                }
             }
         }
     });
@@ -2404,6 +2417,7 @@ fn App() -> Element {
                     today_label: today_text.clone(),
                     sync_config: sync_config(),
                     sync_running: sync_running(),
+                    update_available: update_info().is_some(),
                     is_collapsed: sidebar_preference && !sidebar_temporarily_open,
                     pinned_ids: pinned_projects(),
                     running_ai_open: show_running_ai,
@@ -3070,6 +3084,7 @@ fn App() -> Element {
                                             let icon_name = *icon_name;
                                             let active = settings_tab_value == tab_id;
                                             let class = if active { "settings-nav-item active" } else { "settings-nav-item" };
+                                            let update_dot = tab_id == 7 && update_info().is_some();
                                             rsx! {
                                                 button {
                                                     key: "settings-tab-{tab_id}",
@@ -3079,6 +3094,9 @@ fn App() -> Element {
                                                     onclick: move |_| settings_tab.set(tab_id),
                                                     Icon { name: icon_name, size: 15 }
                                                     span { "{label}" }
+                                                    if update_dot {
+                                                        span { class: "settings-nav-dot", aria_hidden: "true" }
+                                                    }
                                                 }
                                             }
                                         }

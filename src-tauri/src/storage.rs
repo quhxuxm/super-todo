@@ -35,6 +35,17 @@ struct StoredSettings {
     /// Application-level HTTP / SOCKS5 proxy.
     #[serde(default)]
     proxy: Option<ProxySettings>,
+    /// Per-target last synced GitHub SHA and local revision. Kept local so a
+    /// device can tell whether only one side changed without extra repo files.
+    #[serde(default)]
+    sync_baselines: std::collections::HashMap<String, SyncBaseline>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncBaseline {
+    pub sha: String,
+    pub revision: i64,
 }
 
 /// Installed AI agent discovered on this machine.
@@ -121,6 +132,7 @@ pub struct AppSettings {
     ai_agent: String,
     ai_agent_model: String,
     proxy: ProxySettings,
+    sync_baselines: std::collections::HashMap<String, SyncBaseline>,
 }
 
 impl AppSettings {
@@ -165,6 +177,7 @@ impl AppSettings {
                 .filter(|model| !model.is_empty())
                 .unwrap_or_default(),
             proxy: stored.proxy.unwrap_or_default(),
+            sync_baselines: stored.sync_baselines,
         }
     }
 
@@ -186,6 +199,21 @@ impl AppSettings {
 
     pub fn proxy_settings(&self) -> ProxySettings {
         self.proxy.clone()
+    }
+
+    pub fn sync_baseline(&self, target_key: &str) -> Option<&SyncBaseline> {
+        self.sync_baselines.get(target_key)
+    }
+
+    pub fn set_sync_baseline(
+        &mut self,
+        target_key: &str,
+        sha: String,
+        revision: i64,
+    ) -> Result<(), String> {
+        self.sync_baselines
+            .insert(target_key.to_string(), SyncBaseline { sha, revision });
+        self.persist()
     }
 
     pub fn set_proxy_settings(&mut self, settings: ProxySettings) -> Result<ProxySettings, String> {
@@ -264,6 +292,7 @@ impl AppSettings {
             ai_agent_model: Some(self.ai_agent_model.clone()),
             ai_agent_command: None,
             proxy: Some(self.proxy.clone()),
+            sync_baselines: self.sync_baselines.clone(),
         })
         .map_err(|error| t_args(error_key, &[error.to_string()]))?;
         let temp_path = self.path.with_extension("json.tmp");
@@ -481,6 +510,26 @@ mod tests {
         let legacy = AppSettings::load(legacy_path);
         assert_eq!(legacy.ai_agent_settings().agent, "codex");
         assert!(legacy.ai_agent_settings().enabled);
+    }
+
+    #[test]
+    fn persists_and_reloads_sync_baselines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = AppSettings::config_path(dir.path());
+        let mut settings = AppSettings::load(path.clone());
+        assert!(settings.sync_baseline("acme/repo|main|super-todo.db.b64").is_none());
+
+        settings
+            .set_sync_baseline("acme/repo|main|super-todo.db.b64", "abc123".into(), 42)
+            .unwrap();
+        let reloaded = AppSettings::load(path);
+        assert_eq!(
+            reloaded.sync_baseline("acme/repo|main|super-todo.db.b64"),
+            Some(&crate::storage::SyncBaseline {
+                sha: "abc123".into(),
+                revision: 42,
+            })
+        );
     }
 
     #[test]

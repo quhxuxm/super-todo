@@ -1350,7 +1350,7 @@ impl Database {
         Ok(())
     }
 
-    fn revision(&self) -> Result<i64, String> {
+    pub fn revision(&self) -> Result<i64, String> {
         self.conn
             .query_row(
                 "SELECT modified_at FROM sync_revision WHERE id = 1",
@@ -1437,7 +1437,10 @@ impl Database {
         let (_staging, _path, source, snapshot) = Self::stage_backup(directory, bytes)?;
         let local_revision = self.revision()?;
         let remote_revision = source.revision()?;
-        let differs = local_revision != remote_revision || self.snapshot()? != snapshot;
+        // `sync_revision.modified_at` is a local wall-clock counter, not user
+        // data. Two databases with the same snapshot but different counters
+        // are already in sync; only content divergence is a conflict.
+        let differs = self.snapshot()? != snapshot;
         Ok((differs, local_revision, remote_revision))
     }
 
@@ -2855,6 +2858,26 @@ mod tests {
         assert!(local_revision > 0 && remote_revision > 0);
         assert_eq!(local.snapshot().unwrap(), local_before);
         assert_eq!(local.compare_backup(dir.path(), &remote_bytes).unwrap().0, differs);
+    }
+
+    #[test]
+    fn compare_backup_ignores_revision_when_content_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote.db");
+        let mut remote = Database::open_in_memory().unwrap();
+        create_task(&mut remote, "同一份数据");
+        remote.export_snapshot(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+
+        let mut local = Database::open(&path).unwrap();
+        // Different local counter, identical user data.
+        local
+            .conn
+            .execute("UPDATE sync_revision SET modified_at = modified_at + 86400000", [])
+            .unwrap();
+        assert_ne!(local.revision().unwrap(), remote.revision().unwrap());
+        let (differs, _, _) = local.compare_backup(dir.path(), &bytes).unwrap();
+        assert!(!differs);
     }
 
     #[test]

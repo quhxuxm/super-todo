@@ -2776,9 +2776,8 @@ fn GithubSyncConflictModal(
     on_resolve: EventHandler<String>,
 ) -> Element {
     let repository = conflict.repository.clone();
-    let file_name = conflict.file_name.clone();
-    let local_revision = conflict.local_revision;
-    let remote_revision = conflict.remote_revision;
+    let local_time = crate::date::format_sync_time(conflict.local_revision);
+    let remote_time = crate::date::format_sync_time(conflict.remote_revision);
     rsx! {
         div {
             class: "modal-overlay",
@@ -2791,10 +2790,10 @@ fn GithubSyncConflictModal(
                 p { class: "confirm-body",
                     {t_args("sync.conflict.desc", &[repository])}
                 }
-                p { class: "confirm-body",
-                    {t_args("sync.conflict.revisions", &[local_revision.to_string(), remote_revision.to_string()])}
+                p { class: "confirm-body sync-conflict-revisions",
+                    {t_args("sync.conflict.revisions", &[local_time, remote_time])}
                 }
-                div { class: "confirm-actions",
+                div { class: "sync-conflict-actions",
                     button {
                         r#type: "button",
                         class: "btn-secondary",
@@ -2814,7 +2813,6 @@ fn GithubSyncConflictModal(
                         {t("sync.conflict.use_github")}
                     }
                 }
-                p { class: "field-note", "{file_name}" }
             }
         }
     }

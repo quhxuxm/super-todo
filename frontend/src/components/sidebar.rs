@@ -148,6 +148,7 @@ pub fn Sidebar(
     today_label: String,
     sync_config: GithubSyncConfigView,
     sync_running: bool,
+    update_available: bool,
     is_collapsed: bool,
     pinned_ids: Vec<i64>,
     running_ai_open: bool,
@@ -538,11 +539,14 @@ pub fn Sidebar(
                 button {
                     class: "config-foot",
                     r#type: "button",
-                    title: tr("打开设置", "Open settings"),
-                    aria_label: tr("打开设置", "Open settings"),
+                    title: if update_available { tr("设置（有新版本可用）", "Settings (update available)") } else { tr("打开设置", "Open settings") },
+                    aria_label: if update_available { tr("设置（有新版本可用）", "Settings (update available)") } else { tr("打开设置", "Open settings") },
                     onclick: move |_| on_open_settings.call(()),
                     span { class: "config-foot-icon", aria_hidden: "true", Icon { name: "settings", size: 15 } }
                     span { class: "config-foot-label", {tr("设置", "Settings")} }
+                    if update_available {
+                        span { class: "config-foot-update-dot", aria_hidden: "true" }
+                    }
                 }
             }
         }
