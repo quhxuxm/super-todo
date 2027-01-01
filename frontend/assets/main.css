@@ -620,7 +620,7 @@ button:focus-visible {
 }
 
 .ai-runs-inner {
-    max-width: 1080px;
+    max-width: clamp(1080px, 88%, 1920px);
 }
 
 .ai-runs-toolbar {
@@ -2113,7 +2113,7 @@ button:focus-visible {
 
 .main-inner {
     width: 100%;
-    max-width: 880px;
+    max-width: clamp(880px, 84%, 1760px);
     margin: 0 auto;
     padding-top: 40px;
 }
