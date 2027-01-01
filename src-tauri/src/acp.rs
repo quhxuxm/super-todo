@@ -1769,9 +1769,11 @@ fn apply_cli_env(command: &mut Command, env: &std::collections::BTreeMap<String,
 fn launch_terminal(exec: &Path, env: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
     use std::os::windows::process::CommandExt as _;
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-    let command = format!("\"{}\"", exec.display());
     let mut process = Command::new("cmd.exe");
-    process.args(["/D", "/K", command.as_str()]);
+    // Pass the command line raw: Rust would otherwise escape the quotes and
+    // cmd.exe would look for a literal `"C:\...\cli.cmd"` file name. The
+    // `""...""` form is cmd.exe's standard quoting for a quoted /K command.
+    process.raw_arg(format!("/D /K \"\"{}\"\"", exec.display()));
     apply_cli_env(&mut process, env);
     process.creation_flags(CREATE_NEW_CONSOLE);
     process

@@ -1945,6 +1945,15 @@ fn EditTodoModal(
                 todo_id,
                 record: flow_editor_record,
                 initial_selected: flow_editor_node(),
+                task_title: current_title.clone(),
+                task_notes: current_notes.clone(),
+                task_due: if current_due.trim().is_empty() { None } else { Some(current_due.clone()) },
+                task_risk: if current_risk.trim().is_empty() { None } else { Some(current_risk.clone()) },
+                project_name: lists
+                    .iter()
+                    .find(|list| list.id == current_list)
+                    .map(|list| list.name.clone())
+                    .unwrap_or_else(|| t("project.default").to_string()),
                 on_save: save_flow_local,
                 on_close: move |_| {
                     flow_editor_open.set(false);

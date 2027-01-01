@@ -261,14 +261,70 @@ impl TaskFlow {
         self.nodes.iter().filter(|node| node.node_type == FlowNodeType::Step)
     }
 
+    /// Whether `edge` is a loop (back edge). Only the explicit `loop_edge` flag
+    /// and the directed graph order decide this; node coordinates never do, so
+    /// moving or re-laying-out nodes cannot change how the flow reads.
     pub fn is_loop(&self, edge: &FlowEdge) -> bool {
         if edge.loop_edge {
             return true;
         }
-        let (Some(from), Some(to)) = (self.node(&edge.from), self.node(&edge.to)) else {
+        if edge.from == edge.to {
+            return true;
+        }
+        if self.node(&edge.from).is_none() || self.node(&edge.to).is_none() {
             return false;
-        };
-        to.port_point("in").0 < from.port_point(&edge.port).0 + 20.0
+        }
+        let mut done = std::collections::HashSet::new();
+        let mut on_stack = std::collections::HashSet::new();
+        if let Some(start) = self
+            .nodes
+            .iter()
+            .find(|node| node.node_type == FlowNodeType::Start)
+            .map(|node| node.id.as_str())
+        {
+            if let Some(result) = self.classify_edge(start, edge, &mut on_stack, &mut done) {
+                return result;
+            }
+        }
+        for node in &self.nodes {
+            if done.contains(node.id.as_str()) {
+                continue;
+            }
+            if let Some(result) = self.classify_edge(&node.id, edge, &mut on_stack, &mut done) {
+                return result;
+            }
+        }
+        false
+    }
+
+    /// DFS helper: finds `target` while walking the flow from `id` and reports
+    /// whether its destination is an ancestor on the current path (a loop).
+    fn classify_edge<'a>(
+        &'a self,
+        id: &'a str,
+        target: &FlowEdge,
+        on_stack: &mut std::collections::HashSet<&'a str>,
+        done: &mut std::collections::HashSet<&'a str>,
+    ) -> Option<bool> {
+        on_stack.insert(id);
+        for candidate in self.edges.iter().filter(|edge| edge.from == id) {
+            if candidate.id == target.id {
+                let is_loop = on_stack.contains(candidate.to.as_str());
+                on_stack.remove(id);
+                return Some(is_loop);
+            }
+            let to = candidate.to.as_str();
+            if done.contains(to) || on_stack.contains(to) || self.node(to).is_none() {
+                continue;
+            }
+            if let Some(result) = self.classify_edge(to, target, on_stack, done) {
+                on_stack.remove(id);
+                return Some(result);
+            }
+        }
+        on_stack.remove(id);
+        done.insert(id);
+        None
     }
 
     /// First forward (non-loop) edge leaving `from` through `port`.
@@ -605,28 +661,45 @@ pub enum FlowOutlineItem {
 }
 
 /// Flattens the flow graph into the ordered outline rendered in the step list.
-/// Loops are shown as notes rather than expanded so traversal always terminates.
+/// Traversal follows the directed edges (not node positions). A shared node
+/// reached by several branches is expanded under every branch; only cycles are
+/// cut, so traversal always terminates.
 pub fn build_outline(flow: &TaskFlow) -> Vec<FlowOutlineItem> {
-    use std::collections::HashSet;
-    let mut visited = HashSet::new();
+    use std::collections::{HashMap, HashSet};
+    let mut seen = HashSet::new();
+    let mut numbers: HashMap<String, usize> = HashMap::new();
     let mut root = Vec::new();
     let mut number = 0usize;
+
+    fn number_for(
+        id: &str,
+        numbers: &mut HashMap<String, usize>,
+        number: &mut usize,
+    ) -> usize {
+        *numbers.entry(id.to_string()).or_insert_with(|| {
+            *number += 1;
+            *number
+        })
+    }
 
     fn walk(
         flow: &TaskFlow,
         id: &str,
         container: &mut Vec<FlowOutlineItem>,
-        visited: &mut HashSet<String>,
+        path: &mut HashSet<String>,
+        seen: &mut HashSet<String>,
+        numbers: &mut HashMap<String, usize>,
         number: &mut usize,
     ) {
         let Some(node) = flow.node(id) else { return };
-        if !visited.insert(node.id.clone()) {
+        if !path.insert(node.id.clone()) {
             return;
         }
+        seen.insert(node.id.clone());
         match node.node_type {
             FlowNodeType::Start => {
                 if let Some(edge) = flow.main_edge(&node.id, "out") {
-                    walk(flow, &edge.to, container, visited, number);
+                    walk(flow, &edge.to, container, path, seen, numbers, number);
                 }
             }
             FlowNodeType::End => {}
@@ -637,7 +710,7 @@ pub fn build_outline(flow: &TaskFlow) -> Vec<FlowOutlineItem> {
                     .map(|branch| {
                         let mut children = Vec::new();
                         if let Some(edge) = flow.main_edge(&node.id, &branch.id) {
-                            walk(flow, &edge.to, &mut children, visited, number);
+                            walk(flow, &edge.to, &mut children, path, seen, numbers, number);
                         }
                         FlowOutlineBranch { branch: branch.clone(), children }
                     })
@@ -657,21 +730,34 @@ pub fn build_outline(flow: &TaskFlow) -> Vec<FlowOutlineItem> {
                         })
                     })
                     .collect();
-                *number += 1;
-                container.push(FlowOutlineItem::Step { node: node.clone(), number: *number, loops });
+                let step_number = number_for(&node.id, numbers, number);
+                container.push(FlowOutlineItem::Step {
+                    node: node.clone(),
+                    number: step_number,
+                    loops,
+                });
                 if let Some(edge) = flow.main_edge(&node.id, "out") {
-                    walk(flow, &edge.to, container, visited, number);
+                    walk(flow, &edge.to, container, path, seen, numbers, number);
                 }
             }
         }
+        path.remove(&node.id);
     }
 
     if let Some(start) = flow.nodes.iter().find(|node| node.node_type == FlowNodeType::Start) {
-        walk(flow, &start.id, &mut root, &mut visited, &mut number);
+        walk(
+            flow,
+            &start.id,
+            &mut root,
+            &mut HashSet::new(),
+            &mut seen,
+            &mut numbers,
+            &mut number,
+        );
     }
     // Include nodes that are not yet connected to the start (e.g. freshly added).
     for node in &flow.nodes {
-        if visited.contains(&node.id) || matches!(node.node_type, FlowNodeType::Start | FlowNodeType::End) {
+        if seen.contains(&node.id) || matches!(node.node_type, FlowNodeType::Start | FlowNodeType::End) {
             continue;
         }
         if node.node_type == FlowNodeType::Decision {
@@ -682,11 +768,11 @@ pub fn build_outline(flow: &TaskFlow) -> Vec<FlowOutlineItem> {
                     children: Vec::new(),
                 }).collect(),
             });
-            visited.insert(node.id.clone());
+            seen.insert(node.id.clone());
         } else {
-            number += 1;
-            root.push(FlowOutlineItem::Step { node: node.clone(), number, loops: Vec::new() });
-            visited.insert(node.id.clone());
+            let step_number = number_for(&node.id, &mut numbers, &mut number);
+            root.push(FlowOutlineItem::Step { node: node.clone(), number: step_number, loops: Vec::new() });
+            seen.insert(node.id.clone());
         }
     }
     root
@@ -935,6 +1021,126 @@ mod tests {
         let FlowOutlineItem::Step { loops, .. } = &branches[1].children[0] else { panic!("expected step") };
         assert_eq!(loops.len(), 1);
         assert_eq!(loops[0].label, "retry");
+    }
+
+    #[test]
+    fn flow_order_ignores_node_positions() {
+        let edge = |id: &str, from: &str, to: &str| FlowEdge {
+            id: id.into(),
+            from: from.into(),
+            port: "out".into(),
+            to: to.into(),
+            label: String::new(),
+            loop_edge: false,
+            bends: Vec::new(),
+            auto_routed: false,
+        };
+        // Vertical/leftward placement: every successor sits left of its source.
+        let flow = TaskFlow {
+            nodes: vec![
+                FlowNode::new("start", FlowNodeType::Start, "start", 600.0, 0.0),
+                FlowNode::new("s1", FlowNodeType::Step, "first", 400.0, 200.0),
+                FlowNode::new("s2", FlowNodeType::Step, "second", 100.0, 400.0),
+                FlowNode::new("end", FlowNodeType::End, "end", 80.0, 600.0),
+            ],
+            edges: vec![
+                edge("e1", "start", "s1"),
+                edge("e2", "s1", "s2"),
+                edge("e3", "s2", "end"),
+            ],
+        };
+        assert!(flow.edges.iter().all(|edge| !flow.is_loop(edge)));
+        let text = describe_flow(&flow);
+        let first = text.find("first").expect("first step");
+        let second = text.find("second").expect("second step");
+        assert!(first < second);
+    }
+
+    #[test]
+    fn loop_edges_are_detected_from_flow_direction() {
+        let edge = |id: &str, from: &str, to: &str| FlowEdge {
+            id: id.into(),
+            from: from.into(),
+            port: "out".into(),
+            to: to.into(),
+            label: "retry".into(),
+            loop_edge: false,
+            bends: Vec::new(),
+            auto_routed: false,
+        };
+        let flow = TaskFlow {
+            nodes: vec![
+                FlowNode::new("start", FlowNodeType::Start, "start", 0.0, 0.0),
+                FlowNode::new("s1", FlowNodeType::Step, "first", 200.0, 0.0),
+                FlowNode::new("s2", FlowNodeType::Step, "second", 400.0, 0.0),
+                FlowNode::new("end", FlowNodeType::End, "end", 600.0, 0.0),
+            ],
+            edges: vec![
+                edge("e1", "start", "s1"),
+                edge("e2", "s1", "s2"),
+                edge("e3", "s2", "s1"),
+                edge("e4", "s2", "end"),
+            ],
+        };
+        assert!(!flow.is_loop(&flow.edges[1]));
+        assert!(flow.is_loop(&flow.edges[2]));
+        let text = describe_flow(&flow);
+        assert!(text.contains("first"));
+        assert!(text.contains("second"));
+        assert!(text.contains("retry"));
+    }
+
+    #[test]
+    fn shared_downstream_step_appears_under_every_branch() {
+        let edge = |id: &str, from: &str, port: &str, to: &str| FlowEdge {
+            id: id.into(),
+            from: from.into(),
+            port: port.into(),
+            to: to.into(),
+            label: String::new(),
+            loop_edge: false,
+            bends: Vec::new(),
+            auto_routed: false,
+        };
+        let mut decision = FlowNode::new("d1", FlowNodeType::Decision, "compare dates", 0.0, 0.0);
+        decision.name = "compare dates".into();
+        decision.description.clear();
+        decision.branches = vec![
+            FlowBranch { id: "b1".into(), name: "<=3天".into(), description: String::new() },
+            FlowBranch { id: "b2".into(), name: ">3天".into(), description: String::new() },
+        ];
+        let flow = TaskFlow {
+            nodes: vec![
+                FlowNode::new("start", FlowNodeType::Start, "start", 0.0, 0.0),
+                decision,
+                FlowNode::new("mark", FlowNodeType::Step, "add marker", 200.0, 100.0),
+                FlowNode::new("list", FlowNodeType::Step, "list bugs per person", 200.0, 200.0),
+                FlowNode::new("end", FlowNodeType::End, "end", 400.0, 200.0),
+            ],
+            edges: vec![
+                edge("e1", "start", "out", "d1"),
+                edge("e2", "d1", "b1", "list"),
+                edge("e3", "d1", "b2", "mark"),
+                edge("e4", "mark", "out", "list"),
+                edge("e5", "list", "out", "end"),
+            ],
+        };
+        let outline = build_outline(&flow);
+        let FlowOutlineItem::Decision { branches, .. } = &outline[0] else {
+            panic!("expected decision");
+        };
+        for branch in branches {
+            assert!(
+                branch.children.iter().any(|item| matches!(
+                    item,
+                    FlowOutlineItem::Step { node, .. } if node.id == "list"
+                )),
+                "branch {} should include shared step",
+                branch.branch.name
+            );
+        }
+        let text = describe_flow(&flow);
+        assert_eq!(text.matches("list bugs per person").count(), 2);
     }
 
     #[test]

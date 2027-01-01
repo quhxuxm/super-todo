@@ -11,8 +11,9 @@ use dioxus::html::Modifiers;
 use dioxus::web::WebEventExt;
 use wasm_bindgen::JsCast;
 use super_todo_core::{
-    next_flow_trigger_slot, FlowBranch, FlowEdge, FlowMode, FlowNode, FlowNodeType, FlowRepeat,
-    TaskFlow, TaskFlowInput, TaskFlowRecord, FLOW_COORD_MAX, FLOW_COORD_MIN,
+    build_agent_prompt, next_flow_trigger_slot, AgentPromptInput, AiTrigger, FlowBranch, FlowEdge,
+    FlowMode, FlowNode, FlowNodeType, FlowRepeat, TaskFlow, TaskFlowInput, TaskFlowRecord,
+    FLOW_COORD_MAX, FLOW_COORD_MIN,
     FLOW_DESCRIPTION_MAX_CHARS, FLOW_DETAIL_MAX_CHARS, FLOW_MAX_BRANCHES, FLOW_NAME_MAX_CHARS,
     FLOW_TEXT_MAX_CHARS,
     FLOW_TRIGGER_INTERVAL_MAX_MINUTES, FLOW_TRIGGER_INTERVAL_MIN_MINUTES,
@@ -2431,10 +2432,16 @@ pub fn FlowEditorModal(
     todo_id: i64,
     record: Signal<TaskFlowRecord>,
     initial_selected: Option<String>,
+    task_title: String,
+    task_notes: String,
+    task_due: Option<String>,
+    task_risk: Option<String>,
+    project_name: String,
     on_save: EventHandler<TaskFlowInput>,
     on_close: EventHandler<()>,
 ) -> Element {
     let mut draft = record;
+    let mut prompt_preview_open = use_signal(|| false);
     let initial_nodes: HashSet<String> = initial_selected.iter().cloned().collect();
     let mut selected_node = use_signal(|| initial_selected);
     let mut selected_edge = use_signal(|| None::<String>);
@@ -2479,6 +2486,15 @@ pub fn FlowEditorModal(
 
     let current = draft();
     let flow = current.flow.clone();
+    let preview_prompt = build_agent_prompt(&AgentPromptInput {
+        trigger: AiTrigger::Flow,
+        title: &task_title,
+        project: &project_name,
+        due: task_due.as_deref(),
+        risk: task_risk.as_deref(),
+        notes_html: &task_notes,
+        instructions: &current.ai_prompt(),
+    });
     let (vx, vy, vz) = view();
     let sel_node = selected_node();
     let sel_edge = selected_edge();
@@ -2849,6 +2865,13 @@ pub fn FlowEditorModal(
                         }
                         button {
                             r#type: "button",
+                            class: "flow-topbar-btn",
+                            onclick: move |_| prompt_preview_open.set(true),
+                            Icon { name: "sparkle", size: 14 }
+                            span { {tr("查看 AI 任务描述", "View AI prompt")} }
+                        }
+                        button {
+                            r#type: "button",
                             class: "flow-close-btn",
                             title: t("flow.tool.close"),
                             aria_label: t("flow.tool.close"),
@@ -3057,14 +3080,14 @@ pub fn FlowEditorModal(
                                         );
                                         let marker = if is_loop || !from_decision { "ft-arrow" }
                                             else { "ft-arrow-branch" };
-                                        let branch_condition = flow
+                                        let branch_label = flow
                                             .node(&edge.from)
                                             .filter(|n| n.node_type == FlowNodeType::Decision)
                                             .and_then(|n| n.branches.iter().find(|b| b.id == edge.port))
-                                            .map(|b| b.description.clone());
-                                        let label = branch_condition
-                                            .filter(|text| !text.trim().is_empty())
-                                            .unwrap_or_else(|| edge.label.clone());
+                                            .map(|b| b.title().trim().to_string())
+                                            .filter(|text| !text.is_empty());
+                                        let label = branch_label
+                                            .unwrap_or_else(|| edge.label.trim().to_string());
                                         let eid = edge.id.clone();
                                         let eid_dbl = edge.id.clone();
                                         let eid_ctx = edge.id.clone();
@@ -3641,6 +3664,51 @@ pub fn FlowEditorModal(
             if let Some((kind, px, py)) = palette_state {
                 div { class: "flow-palette-ghost", style: "left:{px}px;top:{py}px;",
                     {palette_ghost_preview(kind)}
+                }
+            }
+            if prompt_preview_open() {
+                div { class: "flow-prompt-overlay", role: "dialog", aria_label: tr("AI 任务描述", "AI prompt"),
+                    div { class: "modal-backdrop", onclick: move |_| prompt_preview_open.set(false) }
+                    div { class: "modal-card notes-viewer-card flow-prompt-card",
+                        div { class: "modal-head",
+                            div {
+                                div { class: "modal-eyebrow", "AI PROMPT" }
+                                h2 { class: "modal-title", {tr("AI 任务描述", "AI prompt")} }
+                            }
+                            button {
+                                class: "icon-btn modal-close",
+                                title: tr("关闭", "Close"),
+                                aria_label: tr("关闭", "Close"),
+                                onclick: move |_| prompt_preview_open.set(false),
+                                Icon { name: "close", size: 18 }
+                            }
+                        }
+                        div { class: "flow-prompt-body",
+                            pre { class: "flow-prompt-text", "{preview_prompt}" }
+                        }
+                        div { class: "rich-footer",
+                            span { class: "rich-count-wrap", {tr("实时根据当前流程生成", "Generated live from the current flow")} }
+                            div { class: "rich-footer-actions",
+                                button {
+                                    r#type: "button",
+                                    class: "btn-secondary",
+                                    onclick: move |_| {
+                                        let literal = serde_json::to_string(&preview_prompt).unwrap_or_default();
+                                        let _ = document::eval(&format!(
+                                            "navigator.clipboard?.writeText({literal});"
+                                        ));
+                                    },
+                                    {tr("复制", "Copy")}
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "btn-primary",
+                                    onclick: move |_| prompt_preview_open.set(false),
+                                    {tr("关闭", "Close")}
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

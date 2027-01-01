@@ -9,11 +9,13 @@ mod ai;
 mod flow;
 mod graph;
 mod i18n;
+mod prompt;
 mod sync;
 pub use ai::*;
 pub use flow::*;
 pub use graph::*;
 pub use i18n::*;
+pub use prompt::*;
 pub use sync::*;
 
 /// The default project. It always exists, every task falls back to it when no

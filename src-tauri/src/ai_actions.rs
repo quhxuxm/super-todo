@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super_todo_core::{
-    due_flow_triggers, t, t_args, AiRunSource, AiRunStatus, AiRunTarget, AiTrigger, AppSnapshot,
-    TaskAiRun,
+    build_agent_prompt_for_run, due_flow_triggers, t, t_args, AiRunSource, AiRunStatus,
+    AiRunTarget, AiTrigger, AppSnapshot, TaskAiRun,
 };
 use super_todo_store::Database;
 use tauri::{AppHandle, Manager};
@@ -242,7 +242,7 @@ pub fn tick_state(state: &AppState) -> bool {
             {
                 if let Ok(claimed) = db.claim_ai_run(run.id, agent.id) {
                     changed = true;
-                    let prompt = build_agent_prompt(&snapshot, &claimed);
+                    let prompt = build_agent_prompt_for_run(&snapshot, &claimed);
                     jobs.push((claimed.id, claimed.todo_id, agent, prompt));
                 }
             }
@@ -436,75 +436,6 @@ fn spawn_worker(
             stamp_changes(&data_dir);
         })
         .ok();
-}
-
-fn build_agent_prompt(snapshot: &AppSnapshot, run: &TaskAiRun) -> String {
-    let task = snapshot.todos.iter().find(|todo| todo.id == run.todo_id);
-    let title = task.map(|todo| todo.title.clone()).unwrap_or_default();
-    let notes = task
-        .map(|todo| plain_text_from_html(&todo.notes))
-        .unwrap_or_default();
-    let due = task
-        .and_then(|todo| todo.due_date.clone())
-        .unwrap_or_else(|| t("ai.prompt.unset").to_string());
-    let risk = task
-        .and_then(|todo| todo.risk_date.clone())
-        .unwrap_or_else(|| t("ai.prompt.unset").to_string());
-    let project = task
-        .and_then(|todo| {
-            snapshot
-                .lists
-                .iter()
-                .find(|list| list.id == todo.list_id)
-                .map(|list| list.name.clone())
-        })
-        .unwrap_or_else(|| t("project.default").to_string());
-    let trigger = match run.trigger {
-        AiTrigger::Risk => t("ai.trigger.risk"),
-        AiTrigger::Due => t("ai.trigger.due"),
-        AiTrigger::Repeat => t("ai.trigger.repeat"),
-        AiTrigger::Step => t("ai.trigger.step"),
-        AiTrigger::Enter => t("ai.trigger.enter"),
-        AiTrigger::Complete => t("ai.trigger.complete"),
-        AiTrigger::Fail => t("ai.trigger.fail"),
-        AiTrigger::Manual => t("ai.trigger.manual"),
-        AiTrigger::Flow => t("ai.trigger.flow"),
-    };
-    t_args(
-        "ai.prompt.context",
-        &[
-            trigger.to_string(),
-            title,
-            project,
-            due,
-            risk,
-            notes,
-            run.prompt.clone(),
-        ],
-    )
-}
-
-fn plain_text_from_html(html: &str) -> String {
-    let mut output = String::new();
-    let mut in_tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => {
-                if in_tag {
-                    in_tag = false;
-                    output.push(' ');
-                }
-            }
-            _ if !in_tag => output.push(ch),
-            _ => {}
-        }
-    }
-    output
-        .replace("&nbsp;", " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn stale_running_run_ids(snapshot: &AppSnapshot, cutoff_ms: i64) -> Vec<i64> {
@@ -802,11 +733,6 @@ mod tests {
         assert!(output_failure_reason("authentication required").is_some());
         assert!(output_failure_reason("无法核实结果").is_some());
         assert!(output_failure_reason("任务已正常完成").is_none());
-    }
-
-    #[test]
-    fn plain_text_from_html_strips_tags() {
-        assert_eq!(plain_text_from_html("<p>Hello&nbsp;<b>world</b></p>"), "Hello world");
     }
 
     #[test]
