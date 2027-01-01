@@ -967,6 +967,17 @@ fn App() -> Element {
     let open_ai_task = move |todo: Todo| {
         let todo_id = todo.id;
         let list_id = todo.list_id;
+        let today_now = date::today_iso();
+        let is_overdue = !todo.completed
+            && view_anchor_date(&todo)
+                .is_some_and(|anchor| date_part(anchor) < date_part(&today_now));
+        let target_tab = if todo.completed {
+            TaskListTab::Completed
+        } else if is_overdue {
+            TaskListTab::Overdue
+        } else {
+            TaskListTab::Open
+        };
         running_ai_open.set(false);
         graph_projects_open.set(false);
         search.set(String::new());
@@ -980,6 +991,42 @@ fn App() -> Element {
         collapsed_groups
             .write()
             .retain(|key| !key.starts_with(&group_prefix));
+        task_list_tab.set(target_tab);
+        task_page.set(0);
+        completed_task_page.set(0);
+        overdue_task_page.set(0);
+        let page_size = task_page_size().max(1);
+        let target_page = snapshot
+            .peek()
+            .as_ref()
+            .map(|data| {
+                filter_todos(&data.todos, &View::List(list_id), "", &today_now)
+                    .into_iter()
+                    .filter(|task| match target_tab {
+                        TaskListTab::Completed => task.completed,
+                        TaskListTab::Overdue => {
+                            !task.completed
+                                && view_anchor_date(task).is_some_and(|anchor| {
+                                    date_part(anchor) < date_part(&today_now)
+                                })
+                        }
+                        TaskListTab::Open => {
+                            !task.completed
+                                && !view_anchor_date(task).is_some_and(|anchor| {
+                                    date_part(anchor) < date_part(&today_now)
+                                })
+                        }
+                    })
+                    .position(|task| task.id == todo_id)
+                    .map(|index| index / page_size)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        match target_tab {
+            TaskListTab::Open => task_page.set(target_page),
+            TaskListTab::Overdue => overdue_task_page.set(target_page),
+            TaskListTab::Completed => completed_task_page.set(target_page),
+        }
         active_view.set(View::List(list_id));
         spawn(async move {
             TimeoutFuture::new(80).await;
