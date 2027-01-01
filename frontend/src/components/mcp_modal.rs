@@ -26,6 +26,7 @@ pub fn McpModal(
     on_install_agent: EventHandler<String>,
     on_uninstall_agent: EventHandler<String>,
     on_open_cli: EventHandler<String>,
+    on_save_agent: EventHandler<crate::api::AiAgentSettings>,
     on_edit: EventHandler<()>,
 ) -> Element {
     let mut active_tab = use_signal(|| 0usize);
@@ -438,12 +439,14 @@ pub fn McpModal(
                                                 disabled: agent_saving,
                                                 onclick: move |_| {
                                                     details_agent.set(select_id.clone());
-                                                    if available {
+                                                      if available {
                                                         let mut next = drafts();
                                                         next.agent.agent = select_id.clone();
                                                         next.agent.model = String::new();
+                                                        let saved = next.agent.clone();
                                                         drafts.set(next);
                                                         on_edit.call(());
+                                                        on_save_agent.call(saved);
                                                         model_open.set(false);
                                                     }
                                                 },
@@ -756,8 +759,10 @@ pub fn McpModal(
                                 let mut next = drafts();
                                 next.agent.agent = effective_selected.clone();
                                 next.agent.model = String::new();
+                                let saved = next.agent.clone();
                                 drafts.set(next);
                                 on_edit.call(());
+                                on_save_agent.call(saved);
                                 model_open.set(false);
                             }
                         },
@@ -787,8 +792,10 @@ pub fn McpModal(
                                             let mut next = drafts();
                                             next.agent.agent = effective_selected.clone();
                                             next.agent.model = model_id.clone();
+                                            let saved = next.agent.clone();
                                             drafts.set(next);
                                             on_edit.call(());
+                                            on_save_agent.call(saved);
                                             model_open.set(false);
                                         }
                                     },

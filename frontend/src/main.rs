@@ -362,6 +362,7 @@ fn App() -> Element {
     let mut mcp_busy = use_signal(|| false);
     // Optional CLI execution settings.
     let mut ai_agent_settings = use_signal(api::AiAgentSettings::default);
+    let mut ai_agent_settings_loaded = use_signal(|| false);
     let mut ai_agent_saving = use_signal(|| false);
     let mut ai_agent_error = use_signal(|| None::<String>);
     let mut ai_agents = use_signal(Vec::<api::AiAgentInfo>::new);
@@ -473,6 +474,26 @@ fn App() -> Element {
         });
     });
 
+    // Load persisted AI agent selection eagerly so the settings dialog always
+    // opens with the saved agent and model.
+    use_future(move || async move {
+        if api::is_mobile() {
+            return;
+        }
+        if let Ok(settings) = api::ai_get_agent_settings().await {
+            ai_agent_settings.set(settings.clone());
+            ai_agent_settings_loaded.set(true);
+            if settings_open() {
+                let mut next = settings_drafts();
+                next.agent = settings;
+                settings_drafts.set(next);
+            }
+        }
+        if let Ok(agents) = api::ai_detect_agents().await {
+            ai_agents.set(agents);
+        }
+    });
+
     use_future(move || async move {
         match api::bootstrap().await {
             Ok(data) => {
@@ -505,12 +526,6 @@ fn App() -> Element {
             }
         }
         if !api::is_mobile() {
-            if let Ok(settings) = api::ai_get_agent_settings().await {
-                ai_agent_settings.set(settings);
-            }
-            if let Ok(agents) = api::ai_detect_agents().await {
-                ai_agents.set(agents);
-            }
             if let Ok(location) = api::storage_get_root().await {
                 storage_root_location.set(Some(location));
             }
@@ -3194,6 +3209,7 @@ fn App() -> Element {
                                                         }
                                                     });
                                                 },
+                                                on_save_agent: EventHandler::new(move |input| save_ai_agent_settings(input)),
                                                 on_edit: mark_settings_edited,
                                             }
                                         },
