@@ -7,7 +7,7 @@
 //! without OpenSSL, a local git binary or other platform TLS libraries.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -17,7 +17,9 @@ use octocrab::params::repos::Reference;
 use octocrab::{Error as OctocrabError, Octocrab, OctocrabBuilder};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use super_todo_core::{t, t_args, GithubSyncConfigView, GithubSyncSettingsInput};
+use super_todo_core::{
+    t, t_args, GithubSyncConfigView, GithubSyncProfileView, GithubSyncSettingsInput,
+};
 
 pub const BACKUP_FILE_NAME: &str = "super-todo.db.b64";
 pub const DEFAULT_BRANCH: &str = "main";
@@ -25,9 +27,10 @@ const COMMIT_MESSAGE: &str = "Update Super Todo backup";
 const CONFIG_FILE_NAME: &str = "github-sync.json";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct StoredConfig {
+struct StoredProfile {
+    id: String,
     #[serde(default)]
-    enabled: bool,
+    name: String,
     #[serde(default)]
     token: Option<String>,
     #[serde(default)]
@@ -47,6 +50,96 @@ struct StoredConfig {
     /// must be adopted instead of overwritten by data from another repository.
     #[serde(default)]
     bound_target: Option<String>,
+    #[serde(default)]
+    pinned: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoredConfig {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    profiles: Vec<StoredProfile>,
+    /// Legacy single-repository fields, migrated into `profiles` on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_sync_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_sync_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_sync_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bound_target: Option<String>,
+}
+
+impl StoredConfig {
+    fn active_index(&self) -> Option<usize> {
+        let id = self.active_id.as_deref()?;
+        self.profiles.iter().position(|profile| profile.id == id)
+    }
+
+    fn active_profile(&self) -> Option<&StoredProfile> {
+        self.active_index().map(|index| &self.profiles[index])
+    }
+
+    fn active_profile_mut(&mut self) -> Option<&mut StoredProfile> {
+        let index = self.active_index()?;
+        self.profiles.get_mut(index)
+    }
+
+    /// Moves the legacy single-repository fields into the profile list.
+    fn migrate_legacy(&mut self) -> bool {
+        if !self.profiles.is_empty() || (self.repository.is_none() && self.token.is_none()) {
+            return false;
+        }
+        let id = next_profile_id(&self.profiles);
+        let name = self
+            .repository
+            .clone()
+            .unwrap_or_else(|| t("github.profile.default_name").to_string());
+        self.profiles.push(StoredProfile {
+            id: id.clone(),
+            name,
+            token: self.token.take(),
+            repository: self.repository.take(),
+            branch: self.branch.take(),
+            path: self.path.take(),
+            last_sync_at: self.last_sync_at.take(),
+            last_sync_url: self.last_sync_url.take(),
+            last_sync_error: self.last_sync_error.take(),
+            bound_target: self.bound_target.take(),
+            pinned: false,
+        });
+        self.active_id = Some(id);
+        true
+    }
+
+    fn ensure_active(&mut self) -> bool {
+        if self.profiles.is_empty() {
+            return self.active_id.take().is_some();
+        }
+        if self.active_index().is_some() {
+            return false;
+        }
+        let id = self
+            .profiles
+            .iter()
+            .find(|profile| profile.pinned)
+            .unwrap_or(&self.profiles[0])
+            .id
+            .clone();
+        self.active_id = Some(id);
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,12 +177,22 @@ impl GithubSyncStore {
             .map_err(|error| t_args("github.settings.read_failed", &[error.to_string()]))?;
         let mut config: StoredConfig = serde_json::from_str(&raw)
             .map_err(|error| t_args("github.settings.invalid", &[error.to_string()]))?;
+        let migrated = config.migrate_legacy();
+        let active_changed = config.ensure_active();
         // Configs from the removed Gist mode have no repository; keep them from
         // launching automatic uploads that can never succeed.
-        if config.enabled && config.repository.is_none() {
+        if config.enabled
+            && config
+                .active_profile()
+                .map_or(true, |profile| profile.repository.is_none())
+        {
             config.enabled = false;
         }
-        Ok(Self { path, config })
+        let store = Self { path, config };
+        if migrated || active_changed {
+            let _ = store.persist();
+        }
+        Ok(store)
     }
 
     /// Load an existing config, falling back to defaults when the file is
@@ -103,19 +206,20 @@ impl GithubSyncStore {
     }
 
     pub fn view(&self) -> GithubSyncConfigView {
+        let active = self.config.active_profile();
         GithubSyncConfigView {
             enabled: self.config.enabled,
-            token_configured: self
-                .config
-                .token
-                .as_ref()
+            token_configured: active
+                .and_then(|profile| profile.token.as_deref())
                 .is_some_and(|token| !token.trim().is_empty()),
-            repository: self.config.repository.clone(),
-            branch: self.config.branch.clone(),
-            path: self.config.path.clone(),
-            last_sync_at: self.config.last_sync_at,
-            last_sync_url: self.config.last_sync_url.clone(),
-            last_sync_error: self.config.last_sync_error.clone(),
+            repository: active.and_then(|profile| profile.repository.clone()),
+            branch: active.and_then(|profile| profile.branch.clone()),
+            path: active.and_then(|profile| profile.path.clone()),
+            last_sync_at: active.and_then(|profile| profile.last_sync_at),
+            last_sync_url: active.and_then(|profile| profile.last_sync_url.clone()),
+            last_sync_error: active.and_then(|profile| profile.last_sync_error.clone()),
+            active_id: active.map(|profile| profile.id.clone()),
+            profiles: self.config.profiles.iter().map(profile_view).collect(),
         }
     }
 
@@ -125,7 +229,9 @@ impl GithubSyncStore {
     ) -> Result<GithubSyncConfigView, String> {
         let token_input = input.token.trim();
         let token = if token_input.is_empty() {
-            self.config.token.clone()
+            self.config
+                .active_profile()
+                .and_then(|profile| profile.token.clone())
         } else {
             Some(token_input.to_string())
         };
@@ -143,25 +249,186 @@ impl GithubSyncStore {
             return Err(t("github.repo.required").to_string());
         }
 
-        let changed = repository != self.config.repository
-            || branch != self.config.branch
-            || path != self.config.path;
+        if self.config.active_index().is_none() {
+            let id = next_profile_id(&self.config.profiles);
+            let name = match input.name.trim() {
+                "" => repository
+                    .clone()
+                    .unwrap_or_else(|| t("github.profile.default_name").to_string()),
+                name => name.to_string(),
+            };
+            self.config.profiles.push(StoredProfile {
+                id: id.clone(),
+                name,
+                ..StoredProfile::default()
+            });
+            self.config.active_id = Some(id);
+        }
+
         let was_enabled = self.config.enabled;
         self.config.enabled = input.enabled;
-        self.config.token = token;
-        self.config.repository = repository;
-        self.config.branch = branch;
-        self.config.path = path;
+        let Some(active) = self.config.active_profile_mut() else {
+            return Err(t("github.profile.missing").to_string());
+        };
+        let changed = repository != active.repository
+            || branch != active.branch
+            || path != active.path;
+        active.token = token;
+        active.repository = repository;
+        active.branch = branch;
+        active.path = path;
         if changed {
-            self.config.last_sync_at = None;
-            self.config.last_sync_url = None;
-            self.config.last_sync_error = None;
+            active.last_sync_at = None;
+            active.last_sync_url = None;
+            active.last_sync_error = None;
         }
         if !input.enabled || !was_enabled {
-            self.config.last_sync_error = None;
+            active.last_sync_error = None;
         }
         self.persist()?;
         Ok(self.view())
+    }
+
+    pub fn select_profile(&mut self, id: &str) -> Result<GithubSyncConfigView, String> {
+        if !self.config.profiles.iter().any(|profile| profile.id == id) {
+            return Err(t("github.profile.missing").to_string());
+        }
+        self.config.active_id = Some(id.to_string());
+        self.persist()?;
+        Ok(self.view())
+    }
+
+    pub fn create_profile(
+        &mut self,
+        input: GithubSyncSettingsInput,
+    ) -> Result<GithubSyncConfigView, String> {
+        let token = input.token.trim();
+        if token.is_empty() {
+            return Err(t("github.token.required").to_string());
+        }
+        let Some(repository) = normalize_repository(&input.repository)? else {
+            return Err(t("github.repo.required").to_string());
+        };
+        let branch = normalize_branch(&input.branch)?;
+        let path = normalize_path(&input.path)?;
+        let id = next_profile_id(&self.config.profiles);
+        let name = match input.name.trim() {
+            "" => repository.clone(),
+            name => name.to_string(),
+        };
+        self.config.profiles.push(StoredProfile {
+            id: id.clone(),
+            name,
+            token: Some(token.to_string()),
+            repository: Some(repository),
+            branch,
+            path,
+            ..StoredProfile::default()
+        });
+        self.config.active_id = Some(id);
+        self.persist()?;
+        Ok(self.view())
+    }
+
+    pub fn delete_profile(&mut self, id: &str) -> Result<GithubSyncConfigView, String> {
+        let Some(index) = self
+            .config
+            .profiles
+            .iter()
+            .position(|profile| profile.id == id)
+        else {
+            return Err(t("github.profile.missing").to_string());
+        };
+        if self.config.profiles.len() <= 1 {
+            return Err(t("github.profile.last").to_string());
+        }
+        self.config.profiles.remove(index);
+        if self.config.active_id.as_deref() == Some(id) {
+            let next = self
+                .config
+                .profiles
+                .iter()
+                .find(|profile| profile.pinned)
+                .or_else(|| self.config.profiles.get(index.min(self.config.profiles.len() - 1)))
+                .map(|profile| profile.id.clone());
+            self.config.active_id = next;
+        }
+        self.config.ensure_active();
+        self.persist()?;
+        Ok(self.view())
+    }
+
+    pub fn set_profile_pinned(
+        &mut self,
+        id: &str,
+        pinned: bool,
+    ) -> Result<GithubSyncConfigView, String> {
+        let Some(profile) = self
+            .config
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == id)
+        else {
+            return Err(t("github.profile.missing").to_string());
+        };
+        profile.pinned = pinned;
+        self.persist()?;
+        Ok(self.view())
+    }
+
+    /// Removes the binding between a profile and the current local database.
+    /// The next sync then adopts that target's existing remote backup instead
+    /// of treating the current local data as its content.
+    pub fn clear_profile_binding(&mut self, id: &str) -> Result<(), String> {
+        let Some(profile) = self
+            .config
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == id)
+        else {
+            return Err(t("github.profile.missing").to_string());
+        };
+        if profile.bound_target.take().is_some() {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    pub fn active_id(&self) -> Option<String> {
+        self.config.active_id.clone()
+    }
+
+    pub fn active_target_key(&self) -> Option<String> {
+        self.config.active_profile().and_then(profile_target_key)
+    }
+
+    pub fn target_key_for(&self, id: &str) -> Option<String> {
+        self.config
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .and_then(profile_target_key)
+    }
+
+    /// Legacy per-profile snapshot file used by earlier multi-profile builds.
+    /// It is only read once to migrate local data into target-specific folders.
+    pub fn legacy_profile_cache_path(&self, id: &str) -> PathBuf {
+        let safe: String = id
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let base = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        base.join("sync-profiles").join(format!("{safe}.db"))
     }
 
     /// Returns the token and destination for an upload, or a human-readable
@@ -170,8 +437,10 @@ impl GithubSyncStore {
         if !self.config.enabled {
             return Err(t("github.disabled").to_string());
         }
-        let Some(token) = self
-            .config
+        let Some(active) = self.config.active_profile() else {
+            return Err(t("github.repo.missing").to_string());
+        };
+        let Some(token) = active
             .token
             .as_ref()
             .map(|value| value.trim())
@@ -179,19 +448,17 @@ impl GithubSyncStore {
         else {
             return Err(t("github.token.missing").to_string());
         };
-        let Some(repository) = self.config.repository.clone() else {
+        let Some(repository) = active.repository.clone() else {
             return Err(t("github.repo.missing").to_string());
         };
         Ok(SyncTarget {
             token: token.to_string(),
             repository,
-            branch: self
-                .config
+            branch: active
                 .branch
                 .clone()
                 .unwrap_or_else(|| DEFAULT_BRANCH.to_string()),
-            path: self
-                .config
+            path: active
                 .path
                 .clone()
                 .unwrap_or_else(|| BACKUP_FILE_NAME.to_string()),
@@ -201,7 +468,10 @@ impl GithubSyncStore {
     /// True when the local database has already been synced with this exact
     /// target, so normal revision-based reconciliation is safe.
     pub fn is_target_bound(&self, target: &SyncTarget) -> bool {
-        self.config.bound_target.as_deref() == Some(target.key().as_str())
+        self.config
+            .active_profile()
+            .and_then(|profile| profile.bound_target.as_deref())
+            == Some(target.key().as_str())
     }
 
     pub fn record_sync_success(
@@ -210,17 +480,28 @@ impl GithubSyncStore {
         outcome: &SyncOutcome,
         synced_at: i64,
     ) -> Result<(), String> {
-        self.config.last_sync_at = Some(synced_at);
-        self.config.last_sync_url = Some(outcome.url.clone());
-        self.config.last_sync_error = None;
-        self.config.bound_target = Some(target.key());
+        let key = target.key();
+        let index = self
+            .config
+            .profiles
+            .iter()
+            .position(|profile| profile_target_key(profile).as_deref() == Some(key.as_str()))
+            .or_else(|| self.config.active_index());
+        if let Some(profile) = index.and_then(|index| self.config.profiles.get_mut(index)) {
+            profile.last_sync_at = Some(synced_at);
+            profile.last_sync_url = Some(outcome.url.clone());
+            profile.last_sync_error = None;
+            profile.bound_target = Some(key);
+        }
         self.persist()
     }
 
     /// Best-effort persistence of the latest error so the UI can display it
     /// after reopening the app. The original sync error is still returned.
     pub fn record_sync_failure(&mut self, message: &str) {
-        self.config.last_sync_error = Some(message.to_string());
+        if let Some(active) = self.config.active_profile_mut() {
+            active.last_sync_error = Some(message.to_string());
+        }
         let _ = self.persist();
     }
 
@@ -258,6 +539,73 @@ impl GithubSyncStore {
                 }
             }
         }
+    }
+}
+
+fn next_profile_id(profiles: &[StoredProfile]) -> String {
+    let max = profiles
+        .iter()
+        .filter_map(|profile| profile.id.strip_prefix('p')?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("p{}", max + 1)
+}
+
+fn profile_target_key(profile: &StoredProfile) -> Option<String> {
+    let repository = profile.repository.as_deref()?;
+    let branch = profile.branch.as_deref().unwrap_or(DEFAULT_BRANCH);
+    let path = profile.path.as_deref().unwrap_or(BACKUP_FILE_NAME);
+    Some(format!("{repository}|{branch}|{path}"))
+}
+
+fn target_folder_name(target_key: &str) -> String {
+    let repository = target_key.split('|').next().unwrap_or_default();
+    let mut safe: String = repository
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if safe.trim_matches('-').is_empty() {
+        safe = "repo".to_string();
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in target_key.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{safe}-{hash:016x}")
+}
+
+/// Each repository target owns its own folder and SQLite file so switching a
+/// profile never copies one repository's data into another repository's file.
+pub fn target_data_dir(data_dir: &Path, target_key: &str) -> PathBuf {
+    data_dir.join("repos").join(target_folder_name(target_key))
+}
+
+pub fn target_db_path(data_dir: &Path, target_key: &str) -> PathBuf {
+    target_data_dir(data_dir, target_key).join("super-todo.db")
+}
+
+fn profile_view(profile: &StoredProfile) -> GithubSyncProfileView {
+    GithubSyncProfileView {
+        id: profile.id.clone(),
+        name: profile.name.clone(),
+        token_configured: profile
+            .token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty()),
+        repository: profile.repository.clone(),
+        branch: profile.branch.clone(),
+        path: profile.path.clone(),
+        last_sync_at: profile.last_sync_at,
+        last_sync_url: profile.last_sync_url.clone(),
+        last_sync_error: profile.last_sync_error.clone(),
+        pinned: profile.pinned,
     }
 }
 
@@ -840,6 +1188,7 @@ mod tests {
                 repository: "https://github.com/acme/super-todo.git".into(),
                 branch: "release".into(),
                 path: "/backups/todo.db.b64".into(),
+                ..GithubSyncSettingsInput::default()
             })
             .unwrap();
         assert!(view.enabled);
@@ -1066,6 +1415,127 @@ mod tests {
             "Resource not accessible"
         )
         .contains("Contents"));
+    }
+
+    #[test]
+    fn legacy_single_repository_config_is_migrated() {
+        let path = temp_config_path("migrate");
+        fs::write(
+            &path,
+            r#"{
+                "enabled": true,
+                "token": "ghp_legacy",
+                "repository": "acme/legacy",
+                "branch": "release",
+                "path": "backups/todo.db.b64",
+                "last_sync_at": 1800000000000,
+                "last_sync_url": "https://github.com/acme/legacy/blob/release/backups/todo.db.b64",
+                "bound_target": "acme/legacy|release|backups/todo.db.b64"
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = GithubSyncStore::load(path.clone()).unwrap();
+        let view = loaded.view();
+        assert_eq!(view.active_id.as_deref(), Some("p1"));
+        assert_eq!(view.profiles.len(), 1);
+        assert_eq!(view.profiles[0].name, "acme/legacy");
+        assert!(view.profiles[0].token_configured);
+        assert_eq!(view.repository.as_deref(), Some("acme/legacy"));
+        assert_eq!(view.branch.as_deref(), Some("release"));
+        assert_eq!(view.last_sync_at, Some(1_800_000_000_000));
+        assert_eq!(loaded.sync_target().unwrap().token, "ghp_legacy");
+
+        let persisted: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(persisted["active_id"], "p1");
+        assert_eq!(persisted["profiles"].as_array().unwrap().len(), 1);
+        assert!(persisted.get("repository").is_none());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn repository_targets_use_separate_data_files() {
+        let data_dir = Path::new("/tmp/super-todo-data");
+        let first = target_db_path(data_dir, "acme/one|main|super-todo.db.b64");
+        let again = target_db_path(data_dir, "acme/one|main|super-todo.db.b64");
+        let second = target_db_path(data_dir, "acme/two|main|super-todo.db.b64");
+        let other_branch = target_db_path(data_dir, "acme/one|dev|super-todo.db.b64");
+        assert_eq!(first, again);
+        assert_ne!(first, second);
+        assert_ne!(first, other_branch);
+        assert_ne!(first.parent(), second.parent());
+        assert_ne!(first.parent(), other_branch.parent());
+        assert!(first.starts_with(data_dir.join("repos")));
+        assert_eq!(first.file_name().unwrap(), "super-todo.db");
+    }
+
+    #[test]
+    fn multiple_profiles_can_be_created_selected_pinned_and_deleted() {
+        let path = temp_config_path("profiles");
+        let mut store = GithubSyncStore::new(path.clone());
+        let view = store
+            .save_settings(settings(true, "ghp_one", "acme/one"))
+            .unwrap();
+        assert_eq!(view.active_id.as_deref(), Some("p1"));
+        assert_eq!(view.profiles.len(), 1);
+
+        let view = store
+            .create_profile(GithubSyncSettingsInput {
+                enabled: true,
+                token: "ghp_two".into(),
+                repository: "acme/two".into(),
+                branch: "dev".into(),
+                path: "two.db.b64".into(),
+                name: "Work".into(),
+            })
+            .unwrap();
+        assert!(view.enabled);
+        assert_eq!(view.active_id.as_deref(), Some("p2"));
+        assert_eq!(view.profiles.len(), 2);
+        assert_eq!(view.repository.as_deref(), Some("acme/two"));
+        assert_eq!(view.profiles[1].name, "Work");
+        assert_eq!(store.sync_target().unwrap().token, "ghp_two");
+
+        let first = store.view().profiles[0].id.clone();
+        let view = store.select_profile(&first).unwrap();
+        assert_eq!(view.active_id.as_deref(), Some(first.as_str()));
+        assert_eq!(view.repository.as_deref(), Some("acme/one"));
+        let target = store.sync_target().unwrap();
+        assert_eq!(target.token, "ghp_one");
+
+        let outcome = SyncOutcome {
+            repository: "acme/one".into(),
+            url: "https://github.com/acme/one/blob/main/super-todo.db.b64".into(),
+            file_name: BACKUP_FILE_NAME.into(),
+        };
+        store
+            .record_sync_success(&target, &outcome, 1_800_000_000_000)
+            .unwrap();
+        assert!(store.is_target_bound(&target));
+        store.clear_profile_binding(&first).unwrap();
+        assert!(!store.is_target_bound(&target));
+
+        let second = store.view().profiles[1].id.clone();
+        store.select_profile(&second).unwrap();
+        assert!(!store.is_target_bound(&target));
+        let view = store.set_profile_pinned(&second, true).unwrap();
+        assert!(view.profiles.iter().any(|p| p.id == second && p.pinned));
+
+        // A late result for another target updates that profile, not the active one.
+        store.record_sync_success(&target, &outcome, 1_800_000_200_000).unwrap();
+        assert_eq!(store.view().last_sync_at, None);
+
+        let view = store.delete_profile(&second).unwrap();
+        assert_eq!(view.active_id.as_deref(), Some("p1"));
+        assert_eq!(view.profiles.len(), 1);
+        let err = store.delete_profile("p1").unwrap_err();
+        assert!(err.contains("至少保留"), "{err}");
+
+        let reloaded = GithubSyncStore::load(path.clone()).unwrap().view();
+        assert_eq!(reloaded.profiles.len(), 1);
+        assert_eq!(reloaded.repository.as_deref(), Some("acme/one"));
+        cleanup(&path);
     }
 
     #[test]

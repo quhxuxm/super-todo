@@ -13,7 +13,8 @@ use super_todo_core::{
     clean_todo_fields, date_part, direct_dependencies, direct_dependents, external_project_links,
     filter_todos, graph_stats, list_open_count, project_graph_scope, view_anchor_date,
     view_counts, would_create_cycle, AiRunStatus, AppSnapshot, CreateListInput, CreateTodoInput,
-    GithubSyncConfigView, GithubSyncSettingsInput, Priority, RestoreCompletionInput,
+    GithubSyncConfigView, GithubSyncProfileView, GithubSyncSettingsInput, Priority,
+    RestoreCompletionInput,
     RestoreTodoInput, SyncDirection, TaskFlowInput, Todo, TodoCompletionState,
     TodoDependency, TodoList, UpdateListInput, UpdateTodoInput, View, ViewCounts, INBOX_LIST_ID,
 };
@@ -672,9 +673,15 @@ fn App() -> Element {
                 Ok(result) => {
                     modal.set(None);
                     let mut view = sync_config();
+                    let url = result.url.clone();
                     view.last_sync_at = Some(result.synced_at);
-                    view.last_sync_url = Some(result.url.clone());
+                    view.last_sync_url = Some(url.clone());
                     view.last_sync_error = None;
+                    update_active_profile(&mut view, |profile| {
+                        profile.last_sync_at = Some(result.synced_at);
+                        profile.last_sync_url = Some(url);
+                        profile.last_sync_error = None;
+                    });
                     sync_config.set(view);
                     if let Some(restored) = result.restored_snapshot {
                         snapshot.set(Some(restored));
@@ -870,12 +877,27 @@ fn App() -> Element {
             return;
         }
         let submitted_token = input.token.trim().to_string();
+        let previous_target = {
+            let current = sync_config.peek();
+            (
+                current.repository.clone(),
+                current.branch.clone(),
+                current.path.clone(),
+            )
+        };
         sync_saving.set(true);
         sync_modal_error.set(None);
         spawn(async move {
             match api::github_sync_save_settings(input).await {
                 Ok(view) => {
                     sync_saving.set(false);
+                    let target_changed = previous_target
+                        != (
+                            view.repository.clone(),
+                            view.branch.clone(),
+                            view.path.clone(),
+                        );
+                    let should_sync = view.enabled;
                     sync_config.set(view);
                     sync_modal_error.set(None);
                     sync_dirty.set(false);
@@ -886,11 +908,177 @@ fn App() -> Element {
                             settings_drafts.set(next);
                         }
                     }
+                    if target_changed {
+                        if let Ok(data) = api::bootstrap().await {
+                            snapshot.set(Some(data));
+                        }
+                        if should_sync {
+                            auto_sync();
+                        }
+                    }
                     toast_now(
                         toast,
-                        tr("GitHub 配置已保存", "GitHub settings saved"),
+                        t("github.ui.settings_saved"),
                         ToastTone::Success,
                     );
+                }
+                Err(message) => {
+                    sync_saving.set(false);
+                    sync_modal_error.set(Some(message));
+                    settings_notice.set(false);
+                }
+            }
+        });
+    };
+
+    let select_sync_profile = move |id: String| {
+        if sync_saving() {
+            return;
+        }
+        if sync_running() {
+            sync_modal_error.set(Some(
+                t("github.ui.syncing_switch")
+                .to_string(),
+            ));
+            settings_notice.set(false);
+            return;
+        }
+        sync_saving.set(true);
+        sync_modal_error.set(None);
+        spawn(async move {
+            match api::github_sync_select_profile(&id).await {
+                Ok(view) => {
+                    sync_saving.set(false);
+                    sync_config.set(view.clone());
+                    let mut next = settings_drafts();
+                    next.sync = SyncDraft::from_config(&view);
+                    settings_drafts.set(next);
+                    if let Ok(data) = api::bootstrap().await {
+                        snapshot.set(Some(data));
+                    }
+                    sync_modal_error.set(None);
+                    settings_notice.set(false);
+                    auto_sync();
+                }
+                Err(message) => {
+                    sync_saving.set(false);
+                    sync_modal_error.set(Some(message));
+                    settings_notice.set(false);
+                }
+            }
+        });
+    };
+
+    let create_sync_profile = move |input: GithubSyncSettingsInput| {
+        if sync_saving() {
+            return;
+        }
+        if sync_running() {
+            sync_modal_error.set(Some(
+                t("github.ui.syncing_add")
+                .to_string(),
+            ));
+            settings_notice.set(false);
+            return;
+        }
+        sync_saving.set(true);
+        sync_modal_error.set(None);
+        spawn(async move {
+            match api::github_sync_create_profile(input).await {
+                Ok(view) => {
+                    sync_saving.set(false);
+                    sync_config.set(view.clone());
+                    let mut next = settings_drafts();
+                    next.sync = SyncDraft::from_config(&view);
+                    settings_drafts.set(next);
+                    sync_modal_error.set(None);
+                    settings_notice.set(false);
+                    if let Ok(data) = api::bootstrap().await {
+                        snapshot.set(Some(data));
+                    }
+                    toast_now(
+                        toast,
+                        t("github.ui.profile_added"),
+                        ToastTone::Success,
+                    );
+                    auto_sync();
+                }
+                Err(message) => {
+                    sync_saving.set(false);
+                    sync_modal_error.set(Some(message));
+                    settings_notice.set(false);
+                }
+            }
+        });
+    };
+
+    let delete_sync_profile = move |id: String| {
+        if sync_saving() {
+            return;
+        }
+        if sync_running() {
+            sync_modal_error.set(Some(
+                t("github.ui.syncing_delete")
+                .to_string(),
+            ));
+            settings_notice.set(false);
+            return;
+        }
+        let previous_active = sync_config().active_id;
+        sync_saving.set(true);
+        sync_modal_error.set(None);
+        spawn(async move {
+            match api::github_sync_delete_profile(&id).await {
+                Ok(view) => {
+                    sync_saving.set(false);
+                    let active_changed = view.active_id != previous_active;
+                    sync_config.set(view.clone());
+                    if active_changed {
+                        let mut next = settings_drafts();
+                        next.sync = SyncDraft::from_config(&view);
+                        settings_drafts.set(next);
+                        if let Ok(data) = api::bootstrap().await {
+                            snapshot.set(Some(data));
+                        }
+                        auto_sync();
+                    }
+                    sync_modal_error.set(None);
+                    settings_notice.set(false);
+                    toast_now(
+                        toast,
+                        t("github.ui.profile_deleted"),
+                        ToastTone::Success,
+                    );
+                }
+                Err(message) => {
+                    sync_saving.set(false);
+                    sync_modal_error.set(Some(message));
+                    settings_notice.set(false);
+                }
+            }
+        });
+    };
+
+    let pin_sync_profile = move |(id, pinned): (String, bool)| {
+        if sync_saving() {
+            return;
+        }
+        if sync_running() {
+            sync_modal_error.set(Some(
+                t("github.ui.syncing_pin")
+                .to_string(),
+            ));
+            settings_notice.set(false);
+            return;
+        }
+        sync_saving.set(true);
+        sync_modal_error.set(None);
+        spawn(async move {
+            match api::github_sync_set_profile_pinned(&id, pinned).await {
+                Ok(view) => {
+                    sync_saving.set(false);
+                    sync_config.set(view);
+                    sync_modal_error.set(None);
                 }
                 Err(message) => {
                     sync_saving.set(false);
@@ -3213,6 +3401,10 @@ fn App() -> Element {
                                                 error: sync_modal_error(),
                                                 drafts: settings_drafts,
                                                 on_edit: mark_settings_edited,
+                                                on_select_profile: select_sync_profile,
+                                                on_create_profile: create_sync_profile,
+                                                on_delete_profile: delete_sync_profile,
+                                                on_pin_profile: pin_sync_profile,
                                             }
                                         },
                                         4 => rsx! {
@@ -4357,6 +4549,18 @@ fn push_toast(
 
 /// Coalesces edits during a sync into one follow-up run. Automatic failures
 /// update the sync status, while manual attempts also show a toast.
+fn update_active_profile(
+    view: &mut GithubSyncConfigView,
+    apply: impl FnOnce(&mut GithubSyncProfileView),
+) {
+    let Some(active_id) = view.active_id.clone() else {
+        return;
+    };
+    if let Some(profile) = view.profiles.iter_mut().find(|p| p.id == active_id) {
+        apply(profile);
+    }
+}
+
 fn run_sync_worker(
     manual: bool,
     mut sync_config: Signal<GithubSyncConfigView>,
@@ -4378,9 +4582,15 @@ fn run_sync_worker(
             match api::github_sync_now().await {
                 Ok(result) => {
                     let mut view = sync_config();
+                    let url = result.url.clone();
                     view.last_sync_at = Some(result.synced_at);
-                    view.last_sync_url = Some(result.url.clone());
+                    view.last_sync_url = Some(url.clone());
                     view.last_sync_error = None;
+                    update_active_profile(&mut view, |profile| {
+                        profile.last_sync_at = Some(result.synced_at);
+                        profile.last_sync_url = Some(url);
+                        profile.last_sync_error = None;
+                    });
                     sync_config.set(view);
                     let message = match result.direction {
                         SyncDirection::Pulled => tr(
@@ -4416,7 +4626,11 @@ fn run_sync_worker(
                 }
                 Err(message) => {
                     let mut view = sync_config();
+                    let error_text = message.clone();
                     view.last_sync_error = Some(message.clone());
+                    update_active_profile(&mut view, |profile| {
+                        profile.last_sync_error = Some(error_text);
+                    });
                     sync_config.set(view);
                     if report_toast {
                         toast_now(

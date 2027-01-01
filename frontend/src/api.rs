@@ -241,6 +241,31 @@ pub async fn github_sync_save_settings(
     call("github_sync_save_settings", json!({ "input": input })).await
 }
 
+pub async fn github_sync_select_profile(id: &str) -> Result<GithubSyncConfigView, String> {
+    call("github_sync_select_profile", json!({ "id": id })).await
+}
+
+pub async fn github_sync_create_profile(
+    input: GithubSyncSettingsInput,
+) -> Result<GithubSyncConfigView, String> {
+    call("github_sync_create_profile", json!({ "input": input })).await
+}
+
+pub async fn github_sync_delete_profile(id: &str) -> Result<GithubSyncConfigView, String> {
+    call("github_sync_delete_profile", json!({ "id": id })).await
+}
+
+pub async fn github_sync_set_profile_pinned(
+    id: &str,
+    pinned: bool,
+) -> Result<GithubSyncConfigView, String> {
+    call(
+        "github_sync_set_profile_pinned",
+        json!({ "id": id, "pinned": pinned }),
+    )
+    .await
+}
+
 pub async fn github_sync_now() -> Result<GithubSyncResult, String> {
     call("github_sync_now", json!({})).await
 }

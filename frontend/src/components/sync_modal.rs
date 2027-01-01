@@ -3,7 +3,7 @@ use super_todo_core::{GithubSyncConfigView, GithubSyncSettingsInput};
 
 use crate::components::icons::Icon;
 use crate::components::settings_draft::{SettingsDrafts, SyncDraft};
-use crate::i18n::{t, tf, tr};
+use crate::i18n::{t, t_args};
 use crate::date;
 use crate::focus_selector_if_desktop;
 
@@ -12,11 +12,7 @@ pub fn sync_form_input(
     token_configured: bool,
 ) -> Result<GithubSyncSettingsInput, String> {
     if draft.enabled && !(token_configured || !draft.token.trim().is_empty()) {
-        return Err(tr(
-            "启用 GitHub 同步前，请先填写访问令牌",
-            "Enter an access token before enabling GitHub sync",
-        )
-        .to_string());
+        return Err(t("github.token.required").to_string());
     }
 
     let mut repo = draft.repository.trim().to_string();
@@ -48,20 +44,16 @@ pub fn sync_form_input(
                 .chars()
                 .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
         {
-            return Err(tr(
-                "请填写仓库，例如 owner/repo",
-                "Enter a repository such as owner/repo",
-            )
-            .to_string());
+            return Err(t("github.validation.repo_required").to_string());
         }
     }
     let branch = draft.branch.trim().to_string();
     if branch.contains("..") || branch.contains("//") {
-        return Err(tr("分支名称格式不正确", "Invalid branch name").to_string());
+        return Err(t("github.branch.invalid").to_string());
     }
     let path = draft.path.trim().trim_matches('/').to_string();
     if path.contains("..") {
-        return Err(tr("文件路径格式不正确", "Invalid file path").to_string());
+        return Err(t("github.validation.path_invalid").to_string());
     }
     Ok(GithubSyncSettingsInput {
         enabled: draft.enabled,
@@ -69,6 +61,7 @@ pub fn sync_form_input(
         repository: repo,
         branch,
         path,
+        name: String::new(),
     })
 }
 
@@ -82,6 +75,10 @@ pub fn SyncSettingsModal(
     error: Option<String>,
     mut drafts: Signal<SettingsDrafts>,
     on_edit: EventHandler<()>,
+    on_select_profile: EventHandler<String>,
+    on_create_profile: EventHandler<GithubSyncSettingsInput>,
+    on_delete_profile: EventHandler<String>,
+    on_pin_profile: EventHandler<(String, bool)>,
 ) -> Element {
     let saved_enabled = config.enabled;
     let token_configured = config.token_configured;
@@ -94,6 +91,71 @@ pub fn SyncSettingsModal(
     let last_sync_at = config.last_sync_at;
     let last_sync_error = config.last_sync_error.clone();
 
+    let mut picker_open = use_signal(|| false);
+    let mut picker_query = use_signal(String::new);
+    let mut add_open = use_signal(|| false);
+    let mut add_name = use_signal(String::new);
+    let mut add_token = use_signal(String::new);
+    let mut add_repository = use_signal(String::new);
+    let mut add_branch = use_signal(String::new);
+    let mut add_path = use_signal(String::new);
+    let mut add_error = use_signal(|| None::<String>);
+
+    let active_profile = config
+        .profiles
+        .iter()
+        .find(|profile| Some(&profile.id) == config.active_id.as_ref())
+        .cloned();
+    let profile_count = config.profiles.len();
+    let mut sorted_profiles = config.profiles.clone();
+    sorted_profiles.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    let query = picker_query().trim().to_lowercase();
+    let visible_profiles: Vec<_> = sorted_profiles
+        .into_iter()
+        .filter(|profile| {
+            query.is_empty()
+                || profile.name.to_lowercase().contains(&query)
+                || profile
+                    .repository
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&query)
+        })
+        .collect();
+
+    let active_title = match active_profile.as_ref() {
+        Some(profile) if !profile.name.trim().is_empty() => profile.name.clone(),
+        Some(profile) => profile
+            .repository
+            .clone()
+            .unwrap_or_else(|| t("github.ui.no_repository").to_string()),
+        None => t("github.ui.no_repository").to_string(),
+    };
+    let active_detail = match active_profile.as_ref() {
+        Some(profile) => {
+            let repository = profile
+                .repository
+                .clone()
+                .unwrap_or_else(|| t("github.ui.enter_repository_details").to_string());
+            let branch = profile.branch.clone().unwrap_or_else(|| "main".to_string());
+            let path = profile
+                .path
+                .clone()
+                .unwrap_or_else(|| "super-todo.db.b64".to_string());
+            if profile.name.trim() != repository {
+                format!("{repository} · {branch} · {path}")
+            } else {
+                format!("{branch} · {path}")
+            }
+        }
+        None => t("github.ui.first_profile_hint").to_string(),
+    };
+
     use_effect(move || focus_selector_if_desktop("#sync-token"));
 
     let draft = drafts().sync;
@@ -103,23 +165,20 @@ pub fn SyncSettingsModal(
     let current_branch = draft.branch;
     let current_path = draft.path;
     let locked = busy || running;
+    let chevron_icon = if picker_open() { "chevron-up" } else { "chevron-down" };
 
     let (status_kind, status_icon, status_title, status_detail) = if running {
         (
             "running",
             "cloud",
-            tr("正在同步数据库…", "Syncing database…").to_string(),
-            tr(
-                "正在比较本机与 GitHub 的版本，请保持应用开启。",
-                "Comparing the local and GitHub versions. Keep the app open.",
-            )
-            .to_string(),
+            t("github.ui.syncing").to_string(),
+            t("github.ui.syncing_detail").to_string(),
         )
     } else if let Some(message) = last_sync_error.clone() {
         (
             "error",
             "alert",
-            tr("上次同步失败", "Last sync failed").to_string(),
+            t("github.ui.last_sync_failed").to_string(),
             message,
         )
     } else if saved_enabled && last_sync_at.is_some() {
@@ -127,57 +186,37 @@ pub fn SyncSettingsModal(
         (
             "ok",
             "check",
-            tf(format!("上次同步：{when}"), format!("Last synced: {when}")),
-            tf(
-                format!("同步文件位于 {}/{}。", saved_repository, saved_path),
-                format!("The backup lives at {}/{}.", saved_repository, saved_path),
+            t_args("github.ui.last_synced", &[when.as_str()]),
+            t_args(
+                "github.ui.backup_location",
+                &[saved_repository.as_str(), saved_path.as_str()],
             ),
         )
     } else if saved_enabled {
         (
             "idle",
             "cloud",
-            tr("已启用，尚未同步", "Enabled, not synced yet").to_string(),
-            tr(
-                "点击侧栏的「GitHub 同步」按钮比较版本：GitHub 较新时获取最新数据，本机较新时更新到 GitHub。",
-                "Use the \"GitHub sync\" button in the sidebar to compare versions: newer GitHub data is pulled, newer local data is pushed.",
-            )
-            .to_string(),
+            t("github.ui.enabled_not_synced").to_string(),
+            t("github.ui.enabled_not_synced_detail").to_string(),
         )
     } else {
         (
             "idle",
             "shield",
-            tr("当前仅保存在本机", "Stored on this device only").to_string(),
-            tr(
-                "开启并保存后，应用启动和本地数据变更时都会自动比较版本，也可用侧栏的「GitHub 同步」按钮手动同步。",
-                "When enabled and saved, versions are compared at launch and after local changes, or manually with the \"GitHub sync\" button in the sidebar.",
-            )
-            .to_string(),
+            t("github.ui.local_only_title").to_string(),
+            t("github.ui.local_only_detail").to_string(),
         )
     };
 
     let token_placeholder = if token_configured {
-        tr(
-            "已保存在本机，留空表示不修改",
-            "Saved on this device; leave empty to keep it",
-        )
+        t("github.ui.token_placeholder_saved")
     } else {
-        tr(
-            "ghp_…（需 repo 或 Contents 读写权限）",
-            "ghp_… (needs repo or Contents read/write access)",
-        )
+        t("github.ui.token_placeholder_new")
     };
     let toggle_desc = if current_enabled {
-        tr(
-            "本机与 GitHub 仓库自动保持同步，以较新的一方为准",
-            "Keeps this device and the GitHub repo in sync, newer side wins",
-        )
+        t("github.ui.sync_toggle_desc_on")
     } else {
-        tr(
-            "仅使用本地 SQLite，不上传任何数据",
-            "Uses local SQLite only; nothing is uploaded",
-        )
+        t("github.ui.sync_toggle_desc_off")
     };
     let aria_checked = if current_enabled { "true" } else { "false" };
 
@@ -186,7 +225,7 @@ pub fn SyncSettingsModal(
             div { class: "modal-form",
                 div { class: "sync-toggle-row",
                     div { class: "sync-toggle-copy",
-                        div { class: "sync-toggle-title", {tr("使用 GitHub 仓库同步", "Sync with a GitHub repository")} }
+                        div { class: "sync-toggle-title", {t("github.ui.sync_toggle_title")} }
                         div { class: "sync-toggle-desc", "{toggle_desc}" }
                     }
                     button {
@@ -194,7 +233,7 @@ pub fn SyncSettingsModal(
                         class: if current_enabled { "sync-switch on" } else { "sync-switch" },
                         role: "switch",
                         aria_checked: "{aria_checked}",
-                        aria_label: tr("使用 GitHub 仓库同步", "Sync with a GitHub repository"),
+                        aria_label: t("github.ui.sync_toggle_title"),
                         disabled: locked,
                         onclick: move |_| {
                             let mut next = drafts();
@@ -205,8 +244,300 @@ pub fn SyncSettingsModal(
                     }
                 }
 
+                div { class: "field sync-profile-field",
+                    label { class: "field-label", {t("github.ui.current_repository")} }
+                    button {
+                        r#type: "button",
+                        class: if picker_open() { "sync-picker-trigger open" } else { "sync-picker-trigger" },
+                        aria_expanded: if picker_open() { "true" } else { "false" },
+                        aria_haspopup: "listbox",
+                        disabled: locked,
+                        onclick: move |_| {
+                            picker_open.set(!picker_open());
+                            picker_query.set(String::new());
+                        },
+                        span { class: "sync-picker-trigger-icon", Icon { name: "git-branch", size: 16 } }
+                        span { class: "sync-picker-trigger-copy",
+                            span { class: "sync-picker-trigger-title", "{active_title}" }
+                            span { class: "sync-picker-trigger-detail", "{active_detail}" }
+                        }
+                        if profile_count > 0 {
+                            span { class: "sync-picker-trigger-count", "{profile_count}" }
+                        }
+                        Icon {
+                            name: chevron_icon,
+                            size: 16,
+                        }
+                    }
+                    if picker_open() {
+                        div {
+                            class: "sync-picker-backdrop",
+                            onclick: move |_| {
+                                picker_open.set(false);
+                                add_open.set(false);
+                                add_error.set(None);
+                            },
+                        }
+                        div { class: "sync-picker-panel",
+                            div { class: "sync-picker-toolbar",
+                                div { class: "sync-picker-search",
+                                    Icon { name: "search", size: 14 }
+                                    input {
+                                        r#type: "text",
+                                        autocomplete: "off",
+                                        spellcheck: "false",
+                                        placeholder: t("github.ui.search_profiles_placeholder"),
+                                        value: "{picker_query()}",
+                                        oninput: move |event| picker_query.set(event.value()),
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: if add_open() { "sync-picker-add active" } else { "sync-picker-add" },
+                                    disabled: locked,
+                                    onclick: move |_| {
+                                        add_open.set(!add_open());
+                                        add_error.set(None);
+                                    },
+                                    Icon { name: "plus", size: 14 }
+                                    span { {t("github.ui.add")} }
+                                }
+                            }
+                            if add_open() {
+                                div { class: "sync-picker-add-form",
+                                    div { class: "sync-picker-add-head",
+                                        span { class: "sync-picker-add-title", {t("github.ui.add_profile_title")} }
+                                        button {
+                                            r#type: "button",
+                                            class: "sync-picker-add-close",
+                                            aria_label: t("github.ui.close"),
+                                            disabled: locked,
+                                            onclick: move |_| {
+                                                add_open.set(false);
+                                                add_error.set(None);
+                                            },
+                                            Icon { name: "close", size: 14 }
+                                        }
+                                    }
+                                    div { class: "field",
+                                        label { class: "field-label", {t("github.ui.name_optional")} }
+                                        input {
+                                            class: "text-input",
+                                            r#type: "text",
+                                            autocomplete: "off",
+                                            spellcheck: "false",
+                                            placeholder: t("github.ui.name_placeholder"),
+                                            value: "{add_name()}",
+                                            oninput: move |event| add_name.set(event.value()),
+                                        }
+                                    }
+                                    div { class: "field",
+                                        label { class: "field-label", {t("github.ui.token_label")} }
+                                        input {
+                                            class: "text-input",
+                                            r#type: "password",
+                                            autocomplete: "off",
+                                            spellcheck: "false",
+                                            placeholder: t("github.ui.token_placeholder_new"),
+                                            value: "{add_token()}",
+                                            oninput: move |event| add_token.set(event.value()),
+                                        }
+                                    }
+                                    div { class: "field",
+                                        label { class: "field-label", {t("github.ui.repository_label")} }
+                                        input {
+                                            class: "text-input",
+                                            r#type: "text",
+                                            autocomplete: "off",
+                                            spellcheck: "false",
+                                            placeholder: t("github.ui.repo_placeholder"),
+                                            value: "{add_repository()}",
+                                            oninput: move |event| add_repository.set(event.value()),
+                                        }
+                                    }
+                                    div { class: "sync-repo-grid",
+                                        div { class: "field",
+                                            label { class: "field-label", {t("github.ui.branch_label")} }
+                                            input {
+                                                class: "text-input",
+                                                r#type: "text",
+                                                autocomplete: "off",
+                                                spellcheck: "false",
+                                                placeholder: t("github.ui.branch_placeholder"),
+                                                value: "{add_branch()}",
+                                                oninput: move |event| add_branch.set(event.value()),
+                                            }
+                                        }
+                                        div { class: "field",
+                                            label { class: "field-label", {t("github.ui.path_label")} }
+                                            input {
+                                                class: "text-input",
+                                                r#type: "text",
+                                                autocomplete: "off",
+                                                spellcheck: "false",
+                                                placeholder: t("github.ui.path_placeholder"),
+                                                value: "{add_path()}",
+                                                oninput: move |event| add_path.set(event.value()),
+                                            }
+                                        }
+                                    }
+                                    if let Some(message) = add_error() {
+                                        div { class: "form-error",
+                                            Icon { name: "alert", size: 15 }
+                                            span { "{message}" }
+                                        }
+                                    }
+                                    div { class: "sync-picker-add-actions",
+                                        button {
+                                            r#type: "button",
+                                            class: "btn-secondary",
+                                            disabled: locked,
+                                            onclick: move |_| {
+                                                add_open.set(false);
+                                                add_error.set(None);
+                                            },
+                                            {t("github.ui.cancel")}
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "btn-primary",
+                                            disabled: locked,
+                                            onclick: move |_| {
+                                                let draft = SyncDraft {
+                                                    enabled: true,
+                                                    token: add_token().trim().to_string(),
+                                                    repository: add_repository(),
+                                                    branch: add_branch(),
+                                                    path: add_path(),
+                                                };
+                                                match sync_form_input(&draft, false) {
+                                                    Ok(mut input) => {
+                                                        input.name = add_name().trim().to_string();
+                                                        add_error.set(None);
+                                                        on_create_profile.call(input);
+                                                        add_open.set(false);
+                                                        add_name.set(String::new());
+                                                        add_token.set(String::new());
+                                                        add_repository.set(String::new());
+                                                        add_branch.set(String::new());
+                                                        add_path.set(String::new());
+                                                        picker_open.set(false);
+                                                    }
+                                                    Err(message) => add_error.set(Some(message)),
+                                                }
+                                            },
+                                            {t("github.ui.add_and_switch")}
+                                        }
+                                    }
+                                }
+                            }
+                            if visible_profiles.is_empty() {
+                                div { class: "sync-picker-empty",
+                                    if profile_count == 0 {
+                                        {t("github.ui.empty_profiles")}
+                                    } else {
+                                        {t("github.ui.no_matching_profiles")}
+                                    }
+                                }
+                            } else {
+                                div { class: "sync-picker-list", role: "listbox",
+                                    for profile in visible_profiles.iter() {
+                                        {
+                                            let is_active = config.active_id.as_deref() == Some(profile.id.as_str());
+                                            let id = profile.id.clone();
+                                            let pin_id = profile.id.clone();
+                                            let delete_id = profile.id.clone();
+                                            let pinned = profile.pinned;
+                                            let meta = format!(
+                                                "{} · {} · {}",
+                                                profile.repository.as_deref().unwrap_or("—"),
+                                                profile.branch.as_deref().unwrap_or("main"),
+                                                profile.path.as_deref().unwrap_or("super-todo.db.b64"),
+                                            );
+                                            let (status_class, status_label) = if profile.last_sync_error.is_some() {
+                                                ("error", t("github.ui.sync_failed"))
+                                            } else if profile.last_sync_at.is_some() {
+                                                ("ok", t("github.ui.synced"))
+                                            } else if profile.token_configured && profile.repository.is_some() {
+                                                ("idle", t("github.ui.not_synced"))
+                                            } else {
+                                                ("idle", t("github.ui.needs_setup"))
+                                            };
+                                            let item_class = if is_active {
+                                                "sync-picker-item active"
+                                            } else {
+                                                "sync-picker-item"
+                                            };
+                                            let pin_label = if pinned { t("github.ui.unpin") } else { t("github.ui.pin") };
+                                            rsx! {
+                                                div {
+                                                    key: "{id}",
+                                                    class: "{item_class}",
+                                                    role: "option",
+                                                    aria_selected: if is_active { "true" } else { "false" },
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "sync-picker-select",
+                                                        disabled: locked,
+                                                        onclick: move |_| {
+                                                            picker_open.set(false);
+                                                            if !is_active {
+                                                                on_select_profile.call(id.clone());
+                                                            }
+                                                        },
+                                                        span { class: "sync-picker-avatar", Icon { name: "git-branch", size: 15 } }
+                                                        span { class: "sync-picker-item-copy",
+                                                            span { class: "sync-picker-item-title",
+                                                                span { class: "sync-picker-item-name", "{profile.name}" }
+                                                                if is_active {
+                                                                    span { class: "sync-picker-current",
+                                                                        Icon { name: "check", size: 11 }
+                                                                        span { {t("github.ui.current")} }
+                                                                    }
+                                                                }
+                                                            }
+                                                            span { class: "sync-picker-item-meta", "{meta}" }
+                                                        }
+                                                    }
+                                                    span { class: "sync-picker-item-status status-{status_class}", "{status_label}" }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: if pinned { "sync-picker-action pinned" } else { "sync-picker-action" },
+                                                        title: "{pin_label}",
+                                                        aria_label: "{pin_label}",
+                                                        disabled: locked,
+                                                        onclick: move |_| {
+                                                            on_pin_profile.call((pin_id.clone(), !pinned));
+                                                        },
+                                                        Icon { name: "star", size: 15 }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "sync-picker-action danger",
+                                                        title: if profile_count <= 1 {
+                                                            t("github.ui.keep_one_profile")
+                                                        } else {
+                                                            t("github.ui.delete_profile")
+                                                        },
+                                                        aria_label: t("github.ui.delete_profile"),
+                                                        disabled: locked || profile_count <= 1,
+                                                        onclick: move |_| {
+                                                            on_delete_profile.call(delete_id.clone());
+                                                        },
+                                                        Icon { name: "trash", size: 15 }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 div { class: "field",
-                    label { class: "field-label", r#for: "sync-token", {tr("GitHub 访问令牌", "GitHub access token")} }
+                    label { class: "field-label", r#for: "sync-token", {t("github.ui.token_label")} }
                     input {
                         id: "sync-token",
                         class: "text-input",
@@ -231,14 +562,14 @@ pub fn SyncSettingsModal(
                 }
 
                 div { class: "field",
-                    label { class: "field-label", r#for: "sync-repository", {tr("仓库", "Repository")} }
+                    label { class: "field-label", r#for: "sync-repository", {t("github.ui.repository_label")} }
                     input {
                         id: "sync-repository",
                         class: "text-input",
                         r#type: "text",
                         autocomplete: "off",
                         spellcheck: "false",
-                        placeholder: "owner/repo",
+                        placeholder: t("github.ui.repo_placeholder"),
                         value: "{current_repository}",
                         oninput: move |event| {
                             let mut next = drafts();
@@ -254,14 +585,14 @@ pub fn SyncSettingsModal(
 
                 div { class: "sync-repo-grid",
                     div { class: "field",
-                        label { class: "field-label", r#for: "sync-branch", {tr("分支", "Branch")} }
+                        label { class: "field-label", r#for: "sync-branch", {t("github.ui.branch_label")} }
                         input {
                             id: "sync-branch",
                             class: "text-input",
                             r#type: "text",
                             autocomplete: "off",
                             spellcheck: "false",
-                            placeholder: "main",
+                            placeholder: t("github.ui.branch_placeholder"),
                             value: "{current_branch}",
                             oninput: move |event| {
                                 let mut next = drafts();
@@ -272,14 +603,14 @@ pub fn SyncSettingsModal(
                         }
                     }
                     div { class: "field",
-                        label { class: "field-label", r#for: "sync-path", {tr("文件路径", "File path")} }
+                        label { class: "field-label", r#for: "sync-path", {t("github.ui.path_label")} }
                         input {
                             id: "sync-path",
                             class: "text-input",
                             r#type: "text",
                             autocomplete: "off",
                             spellcheck: "false",
-                            placeholder: "super-todo.db.b64",
+                            placeholder: t("github.ui.path_placeholder"),
                             value: "{current_path}",
                             oninput: move |event| {
                                 let mut next = drafts();

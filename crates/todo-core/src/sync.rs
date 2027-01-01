@@ -21,6 +21,25 @@ pub struct GithubSyncSettingsInput {
     /// File path inside the repository. Empty means `super-todo.db.b64`.
     #[serde(default)]
     pub path: String,
+    /// Display name for a newly created repository profile.
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubSyncProfileView {
+    pub id: String,
+    pub name: String,
+    pub token_configured: bool,
+    pub repository: Option<String>,
+    pub branch: Option<String>,
+    pub path: Option<String>,
+    pub last_sync_at: Option<i64>,
+    pub last_sync_url: Option<String>,
+    pub last_sync_error: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +53,9 @@ pub struct GithubSyncConfigView {
     pub last_sync_at: Option<i64>,
     pub last_sync_url: Option<String>,
     pub last_sync_error: Option<String>,
+    pub active_id: Option<String>,
+    #[serde(default)]
+    pub profiles: Vec<GithubSyncProfileView>,
 }
 
 impl Default for GithubSyncConfigView {
@@ -47,6 +69,8 @@ impl Default for GithubSyncConfigView {
             last_sync_at: None,
             last_sync_url: None,
             last_sync_error: None,
+            active_id: None,
+            profiles: Vec::new(),
         }
     }
 }

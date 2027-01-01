@@ -556,6 +556,85 @@ fn copy_dir_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn is_database_family(path: &Path, database: &Path) -> bool {
+    if path == database {
+        return true;
+    }
+    let path = path.to_string_lossy();
+    let database = database.to_string_lossy();
+    path == format!("{database}-wal") || path == format!("{database}-shm")
+}
+
+fn copy_dir_recursive_except(
+    from: &Path,
+    to: &Path,
+    skip_database: Option<&Path>,
+) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let source = entry.path();
+        if skip_database.is_some_and(|skip| is_database_family(&source, skip)) {
+            continue;
+        }
+        let destination = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive_except(&source, &destination, skip_database)?;
+        } else {
+            fs::copy(&source, &destination)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn has_repo_database(data_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(data_dir.join("repos")) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+            && entry.path().join(DB_FILE_NAME).is_file()
+    })
+}
+
+pub fn remove_database_files(path: &Path) {
+    let _ = fs::remove_file(path);
+    let base = path.to_string_lossy();
+    let _ = fs::remove_file(format!("{base}-wal"));
+    let _ = fs::remove_file(format!("{base}-shm"));
+}
+
+/// Copies repository data folders when moving to a new storage root. The live
+/// database is exported separately, so its open WAL files are skipped here.
+pub fn copy_repo_folders(
+    from_data_dir: &Path,
+    to_data_dir: &Path,
+    skip_database: Option<&Path>,
+) -> Result<(), String> {
+    let from = from_data_dir.join("repos");
+    if !from.is_dir() {
+        return Ok(());
+    }
+    let to = to_data_dir.join("repos");
+    fs::create_dir_all(&to)
+        .map_err(|error| t_args("storage.error.copy_failed", &[error.to_string()]))?;
+    for entry in fs::read_dir(&from)
+        .map_err(|error| t_args("storage.error.copy_failed", &[error.to_string()]))?
+    {
+        let entry =
+            entry.map_err(|error| t_args("storage.error.copy_failed", &[error.to_string()]))?;
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        let result = if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            copy_dir_recursive_except(&source, &destination, skip_database)
+        } else {
+            fs::copy(&source, &destination).map(|_| ())
+        };
+        result.map_err(|error| t_args("storage.error.copy_failed", &[error.to_string()]))?;
+    }
+    Ok(())
+}
+
 /// Best-effort move of an existing subdirectory (portable Node.js or update
 /// packages) when the unified root changes.
 pub fn migrate_optional_dir(from: &Path, to: &Path) {

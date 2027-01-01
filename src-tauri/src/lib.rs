@@ -44,6 +44,9 @@ struct AppState {
     /// Serializes sync operations while allowing local edits during network requests.
     sync_gate: tokio::sync::Mutex<()>,
     data_dir: PathBuf,
+    /// SQLite file currently backing `db` (either the local file or the active
+    /// repository's own folder).
+    active_db_path: Mutex<PathBuf>,
     /// Unified root used by the currently running process.
     storage_root: PathBuf,
     /// Default unified root (desktop: app installation directory).
@@ -86,6 +89,158 @@ fn record_sync_baseline(state: &AppState, target: &github::SyncTarget, sha: &str
     if let Ok(mut settings) = state.settings.lock() {
         let _ = settings.set_sync_baseline(&target.key(), sha.to_string(), revision);
     }
+}
+
+fn profile_data_path(data_dir: &Path, target_key: Option<&str>) -> PathBuf {
+    match target_key {
+        Some(key) => github::target_db_path(data_dir, key),
+        None => storage::db_file(data_dir),
+    }
+}
+
+struct DbActivation {
+    existed: bool,
+}
+
+/// Switches the live database connection to the file owned by a repository
+/// target. A brand new target folder starts empty unless `migrate_current`
+/// asks to move the current local-only database into the first repository.
+fn activate_database(
+    state: &AppState,
+    desired: &Path,
+    migrate_current: bool,
+) -> Result<DbActivation, String> {
+    let current = state
+        .active_db_path
+        .lock()
+        .map_err(|_| super_todo_core::t("error.database.unavailable").to_string())?
+        .clone();
+    if current == desired {
+        return Ok(DbActivation { existed: true });
+    }
+    let existed = desired.exists();
+    if let Some(parent) = desired.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| super_todo_core::t_args("storage.error.mkdir_failed", &[error.to_string()]))?;
+    }
+    let migrated = !existed && migrate_current;
+    if migrated {
+        let exported = with_db(state, |db| db.export_snapshot(desired));
+        if let Err(error) = exported {
+            let _ = std::fs::remove_file(desired);
+            return Err(error);
+        }
+    }
+    let database = match Database::open(desired) {
+        Ok(database) => database,
+        Err(error) => {
+            if migrated {
+                let _ = std::fs::remove_file(desired);
+            }
+            return Err(error);
+        }
+    };
+    {
+        let mut db = state
+            .db
+            .lock()
+            .map_err(|_| super_todo_core::t("error.database.unavailable").to_string())?;
+        *db = database;
+    }
+    if migrated {
+        storage::remove_database_files(&current);
+    }
+    {
+        let mut path = state
+            .active_db_path
+            .lock()
+            .map_err(|_| super_todo_core::t("error.database.unavailable").to_string())?;
+        *path = desired.to_path_buf();
+    }
+    reschedule(state);
+    Ok(DbActivation { existed })
+}
+
+/// Migrates the legacy single database and old per-profile snapshots into one
+/// folder per repository before the database is opened at startup.
+fn prepare_profile_databases(
+    data_dir: &Path,
+    sync: &mut GithubSyncStore,
+) -> Result<(PathBuf, bool), String> {
+    let view = sync.view();
+    let active_id = view.active_id.clone();
+    let main_db = storage::db_file(data_dir);
+    let all_profiles_have_target = !view.profiles.is_empty()
+        && view
+            .profiles
+            .iter()
+            .all(|profile| sync.target_key_for(&profile.id).is_some());
+
+    for profile in &view.profiles {
+        if active_id.as_deref() == Some(profile.id.as_str()) {
+            continue;
+        }
+        let Some(key) = sync.target_key_for(&profile.id) else {
+            continue;
+        };
+        let destination = github::target_db_path(data_dir, &key);
+        if destination.exists() {
+            continue;
+        }
+        let cache = sync.legacy_profile_cache_path(&profile.id);
+        if cache.is_file() {
+            if let Some(parent) = destination.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&cache, &destination).is_ok() {
+                let _ = std::fs::remove_file(&cache);
+            }
+        }
+    }
+
+    let Some(key) = active_id
+        .as_deref()
+        .and_then(|id| sync.target_key_for(id))
+    else {
+        return Ok((main_db, false));
+    };
+    let destination = github::target_db_path(data_dir, &key);
+    let destination_existed = destination.exists();
+    let mut migrated_main = false;
+    if !destination_existed {
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| super_todo_core::t_args("storage.error.mkdir_failed", &[error.to_string()]))?;
+        }
+        let mut migrated = false;
+        if main_db.is_file() {
+            migrated = Database::open(&main_db)
+                .and_then(|db| db.export_snapshot(&destination))
+                .is_ok();
+            migrated_main = migrated;
+            if !migrated {
+                let _ = std::fs::remove_file(&destination);
+            }
+        }
+        if !migrated {
+            if let Some(id) = active_id.as_deref() {
+                let cache = sync.legacy_profile_cache_path(id);
+                if cache.is_file() && std::fs::copy(&cache, &destination).is_ok() {
+                    let _ = std::fs::remove_file(&cache);
+                }
+            }
+        }
+    }
+    if !destination.exists() {
+        // Nothing existed for this target yet; let the first sync adopt the
+        // repository's remote backup instead of uploading an empty snapshot.
+        if let Some(id) = active_id.as_deref() {
+            let _ = sync.clear_profile_binding(id);
+        }
+    }
+    let remove_legacy_main = migrated_main
+        || (destination_existed && all_profiles_have_target && main_db.is_file());
+    Ok((destination, remove_legacy_main))
 }
 
 /// When only one side moved since the last successful sync, fast-forward it
@@ -199,7 +354,7 @@ fn snapshot_for_sync(state: &AppState) -> Result<Vec<u8>, String> {
 }
 
 fn with_db<T>(
-    state: &State<'_, AppState>,
+    state: &AppState,
     action: impl FnOnce(&mut Database) -> Result<T, String>,
 ) -> Result<T, String> {
     let mut db = state
@@ -744,7 +899,116 @@ fn github_sync_save_settings(
         .sync_gate
         .try_lock()
         .map_err(|_| super_todo_core::t("sync.busy").to_string())?;
-    with_sync(&state, |sync| sync.save_settings(input))
+    let before_key = with_sync(&state, |sync| Ok(sync.active_target_key()))?;
+    let view = with_sync(&state, |sync| sync.save_settings(input))?;
+    let after_key = with_sync(&state, |sync| Ok(sync.active_target_key()))?;
+    if before_key != after_key {
+        if let Ok(mut pending) = state.sync_conflict.lock() {
+            *pending = None;
+        }
+        let desired = profile_data_path(&state.data_dir, after_key.as_deref());
+        let migrate = before_key.is_none() && after_key.is_some();
+        let activation = activate_database(&state, &desired, migrate)?;
+        if !activation.existed {
+            if let Some(active_id) = view.active_id.as_deref() {
+                with_sync(&state, |sync| sync.clear_profile_binding(active_id))?;
+            }
+        }
+    }
+    Ok(view)
+}
+
+#[tauri::command]
+fn github_sync_select_profile(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<GithubSyncConfigView, String> {
+    let _gate = state
+        .sync_gate
+        .try_lock()
+        .map_err(|_| super_todo_core::t("sync.busy").to_string())?;
+    let previous = with_sync(&state, |sync| Ok(sync.active_id()))?;
+    let view = with_sync(&state, |sync| sync.select_profile(&id))?;
+    if previous.as_deref() != Some(id.as_str()) {
+        let key = with_sync(&state, |sync| Ok(sync.target_key_for(&id)))?;
+        let desired = profile_data_path(&state.data_dir, key.as_deref());
+        let activation = activate_database(&state, &desired, false)?;
+        if !activation.existed {
+            with_sync(&state, |sync| sync.clear_profile_binding(&id))?;
+        }
+        if let Ok(mut pending) = state.sync_conflict.lock() {
+            *pending = None;
+        }
+    }
+    Ok(view)
+}
+
+#[tauri::command]
+fn github_sync_create_profile(
+    state: State<'_, AppState>,
+    input: GithubSyncSettingsInput,
+) -> Result<GithubSyncConfigView, String> {
+    let _gate = state
+        .sync_gate
+        .try_lock()
+        .map_err(|_| super_todo_core::t("sync.busy").to_string())?;
+    let had_profiles = with_sync(&state, |sync| Ok(!sync.view().profiles.is_empty()))?;
+    let view = with_sync(&state, |sync| sync.create_profile(input))?;
+    if let Some(new_id) = view.active_id.as_deref() {
+        let key = with_sync(&state, |sync| Ok(sync.target_key_for(new_id)))?;
+        let desired = profile_data_path(&state.data_dir, key.as_deref());
+        let activation = activate_database(&state, &desired, !had_profiles)?;
+        if !activation.existed {
+            with_sync(&state, |sync| sync.clear_profile_binding(new_id))?;
+        }
+    }
+    if let Ok(mut pending) = state.sync_conflict.lock() {
+        *pending = None;
+    }
+    Ok(view)
+}
+
+#[tauri::command]
+fn github_sync_delete_profile(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<GithubSyncConfigView, String> {
+    let _gate = state
+        .sync_gate
+        .try_lock()
+        .map_err(|_| super_todo_core::t("sync.busy").to_string())?;
+    let was_active = with_sync(&state, |sync| Ok(sync.active_id().as_deref() == Some(id.as_str())))?;
+    let view = with_sync(&state, |sync| sync.delete_profile(&id))?;
+    if let Ok(cache) = with_sync(&state, |sync| Ok(sync.legacy_profile_cache_path(&id))) {
+        let _ = std::fs::remove_file(cache);
+    }
+    if was_active {
+        if let Ok(mut pending) = state.sync_conflict.lock() {
+            *pending = None;
+        }
+        let key = with_sync(&state, |sync| Ok(sync.active_target_key()))?;
+        let desired = profile_data_path(&state.data_dir, key.as_deref());
+        let activation = activate_database(&state, &desired, false)?;
+        if !activation.existed {
+            if let Some(next_id) = view.active_id.as_deref() {
+                with_sync(&state, |sync| sync.clear_profile_binding(next_id))?;
+            }
+        }
+    }
+    Ok(view)
+}
+
+#[tauri::command]
+fn github_sync_set_profile_pinned(
+    state: State<'_, AppState>,
+    id: String,
+    pinned: bool,
+) -> Result<GithubSyncConfigView, String> {
+    let _gate = state
+        .sync_gate
+        .try_lock()
+        .map_err(|_| super_todo_core::t("sync.busy").to_string())?;
+    with_sync(&state, |sync| sync.set_profile_pinned(&id, pinned))
 }
 
 /// Compares the local and GitHub revisions before replacing either snapshot.
@@ -780,6 +1044,21 @@ async fn github_sync_now(state: State<'_, AppState>) -> Result<GithubSyncResult,
                         restored_snapshot: None,
                         direction: SyncDirection::Unchanged,
                         baseline: Some((sha, local_revision)),
+                    });
+                }
+                // A brand-new repository folder is a pristine default database,
+                // so adopt the repository's existing backup automatically. Once
+                // the folder has local edits, reconcile instead of overwriting.
+                if local_revision == 0 {
+                    let restored =
+                        with_db(&state, |db| db.restore_backup(&state.data_dir, &remote_bytes))?;
+                    let revision = with_db(&state, |db| db.revision())?;
+                    return Ok(SyncTransfer::Done {
+                        outcome,
+                        size_bytes: remote_bytes.len() as u64,
+                        restored_snapshot: Some(restored),
+                        direction: SyncDirection::Pulled,
+                        baseline: Some((sha, revision)),
                     });
                 }
                 return decide_divergence(
@@ -924,6 +1203,12 @@ async fn github_sync_resolve(
         .take()
         .ok_or_else(|| super_todo_core::t("sync.conflict.expired").to_string())?;
     let _gate = state.sync_gate.lock().await;
+    let active_matches = with_sync(&state, |sync| {
+        Ok(sync.sync_target().ok() == Some(pending.target.clone()))
+    })?;
+    if !active_matches {
+        return Err(super_todo_core::t("sync.conflict.expired").to_string());
+    }
     let choice = choice.trim().to_ascii_lowercase();
     let (outcome, size_bytes, restored_snapshot, direction, baseline) = match choice.as_str() {
         "github" => {
@@ -1217,6 +1502,12 @@ fn storage_root_view(state: &AppState) -> storage::StorageRootView {
         .and_then(|settings| settings.runtime_root().map(str::to_string));
     let selected = storage::resolve_storage_root(&default_root, configured.as_deref());
     let data_dir = storage::data_dir(&selected);
+    let active_key = state
+        .sync
+        .lock()
+        .ok()
+        .and_then(|sync| sync.active_target_key());
+    let db_path = profile_data_path(&data_dir, active_key.as_deref());
     let current_data_dir = storage::normalize_dir(&state.data_dir);
     let current_root = storage::normalize_dir(&state.storage_root);
     storage::StorageRootView {
@@ -1224,7 +1515,7 @@ fn storage_root_view(state: &AppState) -> storage::StorageRootView {
         default_root: default_root.to_string_lossy().to_string(),
         current_root: current_root.to_string_lossy().to_string(),
         data_dir: data_dir.to_string_lossy().to_string(),
-        db_path: storage::db_file(&data_dir).to_string_lossy().to_string(),
+        db_path: db_path.to_string_lossy().to_string(),
         node_dir: storage::node_dir(&selected).to_string_lossy().to_string(),
         updates_dir: storage::updates_dir(&selected).to_string_lossy().to_string(),
         current_data_dir: current_data_dir.to_string_lossy().to_string(),
@@ -1312,7 +1603,19 @@ fn storage_save_root(
         if !storage::same_dir(&target_data_dir, &state.data_dir) {
             let target_file = storage::db_file(&target_data_dir);
             let legacy_root_file = storage::db_file(&prepared);
-            if target_file.exists() {
+            let active_key = state
+                .sync
+                .lock()
+                .ok()
+                .and_then(|sync| sync.active_target_key());
+            let source_active = profile_data_path(&state.data_dir, active_key.as_deref());
+            let target_active = profile_data_path(&target_data_dir, active_key.as_deref());
+            let target_has_repo_data = storage::has_repo_database(&target_data_dir);
+            if target_active.exists() {
+                if !target_active.is_file() || !storage::is_sqlite_file(&target_active) {
+                    return Err(super_todo_core::t("storage.error.invalid_target").to_string());
+                }
+            } else if target_file.exists() {
                 if !target_file.is_file() || !storage::is_sqlite_file(&target_file) {
                     return Err(super_todo_core::t("storage.error.invalid_target").to_string());
                 }
@@ -1323,12 +1626,33 @@ fn storage_save_root(
                 std::fs::copy(&legacy_root_file, &target_file).map_err(|error| {
                     super_todo_core::t_args("storage.error.copy_failed", &[error.to_string()])
                 })?;
-            } else if let Err(error) = with_db(&state, |db| db.export_snapshot(&target_file)) {
-                let _ = std::fs::remove_file(&target_file);
-                return Err(super_todo_core::t_args(
-                    "storage.error.copy_failed",
-                    &[error],
-                ));
+                storage::copy_repo_folders(
+                    &state.data_dir,
+                    &target_data_dir,
+                    active_key.as_ref().map(|_| source_active.as_path()),
+                )?;
+            } else if !target_has_repo_data {
+                let target_export = if active_key.is_some() {
+                    target_active.as_path()
+                } else {
+                    target_file.as_path()
+                };
+                if let Some(parent) = target_export.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|error| super_todo_core::t_args("storage.error.mkdir_failed", &[error.to_string()]))?;
+                }
+                if let Err(error) = with_db(&state, |db| db.export_snapshot(target_export)) {
+                    let _ = std::fs::remove_file(target_export);
+                    return Err(super_todo_core::t_args(
+                        "storage.error.copy_failed",
+                        &[error],
+                    ));
+                }
+                storage::copy_repo_folders(
+                    &state.data_dir,
+                    &target_data_dir,
+                    active_key.as_ref().map(|_| source_active.as_path()),
+                )?;
             }
         }
 
@@ -1424,16 +1748,22 @@ pub fn run() {
             #[cfg(mobile)]
             let default_storage_root = default_data_dir.clone();
             storage::set_active_runtime_root(storage_root.clone());
+            let mut sync = GithubSyncStore::load_or_default(GithubSyncStore::config_path(&config_dir));
+            let (active_db_path, remove_legacy_main) =
+                prepare_profile_databases(&data_dir, &mut sync)
+                    .map_err(std::io::Error::other)?;
             let database = Arc::new(Mutex::new(
-                Database::open(storage::db_file(&data_dir))
+                Database::open(&active_db_path)
                     .map_err(std::io::Error::other)?,
             ));
+            if remove_legacy_main {
+                storage::remove_database_files(&storage::db_file(&data_dir));
+            }
             let initial_snapshot = database
                 .lock()
                 .map_err(|_| std::io::Error::other("database lock unavailable"))?
                 .snapshot()
                 .map_err(std::io::Error::other)?;
-            let sync = GithubSyncStore::load_or_default(GithubSyncStore::config_path(&config_dir));
             let scheduler = NotificationScheduler::default();
 
             app.manage(AppState {
@@ -1441,6 +1771,7 @@ pub fn run() {
                 sync: Mutex::new(sync),
                 sync_gate: tokio::sync::Mutex::new(()),
                 data_dir,
+                active_db_path: Mutex::new(active_db_path),
                 storage_root,
                 default_storage_root,
                 fallback_data_dir: default_data_dir,
@@ -1512,6 +1843,10 @@ pub fn run() {
             delete_list,
             github_sync_get_settings,
             github_sync_save_settings,
+            github_sync_select_profile,
+            github_sync_create_profile,
+            github_sync_delete_profile,
+            github_sync_set_profile_pinned,
             github_sync_now,
             github_sync_resolve,
             export_graph_image,
@@ -1643,5 +1978,92 @@ mod export_tests {
         assert!(saved.starts_with(fallback.to_string_lossy().as_ref()));
         let again = write_png_to_dirs(&[fallback.clone()], "graph.png", &png).unwrap();
         assert!(again.ends_with("graph-2.png"));
+    }
+}
+
+
+#[cfg(test)]
+mod profile_storage_tests {
+    use super::*;
+    use super_todo_core::GithubSyncSettingsInput;
+
+    fn add_todo(path: &Path, title: &str) {
+        let mut db = Database::open(path).unwrap();
+        db.create_todo(CreateTodoInput {
+            title: title.to_string(),
+            notes: String::new(),
+            priority: Default::default(),
+            due_date: None,
+            risk_date: None,
+            external: false,
+            list_id: 1,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn startup_moves_legacy_database_and_profile_caches_into_repo_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = storage::data_dir(dir.path());
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let main_db = storage::db_file(&data_dir);
+        add_todo(&main_db, "Local legacy");
+
+        let config_path = dir.path().join("github-sync.json");
+        let mut sync = GithubSyncStore::new(config_path);
+        sync.save_settings(GithubSyncSettingsInput {
+            enabled: false,
+            token: "ghp_one".into(),
+            repository: "acme/one".into(),
+            branch: "main".into(),
+            path: "one.db.b64".into(),
+            name: "One".into(),
+        })
+        .unwrap();
+        let second = sync
+            .create_profile(GithubSyncSettingsInput {
+                enabled: false,
+                token: "ghp_two".into(),
+                repository: "acme/two".into(),
+                branch: "dev".into(),
+                path: "two.db.b64".into(),
+                name: "Two".into(),
+            })
+            .unwrap();
+        let second_id = second.active_id.unwrap();
+        sync.select_profile("p1").unwrap();
+
+        let second_cache = sync.legacy_profile_cache_path(&second_id);
+        std::fs::create_dir_all(second_cache.parent().unwrap()).unwrap();
+        add_todo(&second_cache, "From old cache");
+
+        let (active_path, remove_legacy_main) =
+            prepare_profile_databases(&data_dir, &mut sync).unwrap();
+        assert!(remove_legacy_main);
+        storage::remove_database_files(&main_db);
+        assert_eq!(
+            active_path,
+            github::target_db_path(&data_dir, "acme/one|main|one.db.b64")
+        );
+        let active = Database::open(&active_path).unwrap().snapshot().unwrap();
+        assert!(active.todos.iter().any(|todo| todo.title == "Local legacy"));
+
+        let second_path =
+            github::target_db_path(&data_dir, "acme/two|dev|two.db.b64");
+        let cached = Database::open(&second_path).unwrap().snapshot().unwrap();
+        assert!(cached.todos.iter().any(|todo| todo.title == "From old cache"));
+        assert!(!second_cache.exists());
+        assert!(!main_db.exists());
+    }
+
+    #[test]
+    fn profile_data_paths_are_isolated_from_local_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = storage::data_dir(dir.path());
+        let local = profile_data_path(&data_dir, None);
+        let repo = profile_data_path(&data_dir, Some("acme/one|main|super-todo.db.b64"));
+        assert_ne!(local, repo);
+        assert_eq!(local, storage::db_file(&data_dir));
+        assert!(repo.starts_with(data_dir.join("repos")));
     }
 }

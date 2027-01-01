@@ -97,6 +97,10 @@ fn tauri_ipc_smoke_test() {
         "delete_list",
         "github_sync_get_settings",
         "github_sync_save_settings",
+        "github_sync_select_profile",
+        "github_sync_create_profile",
+        "github_sync_delete_profile",
+        "github_sync_set_profile_pinned",
         "github_sync_now",
         "set_graph_arrow_direction",
         "storage_get_root",
@@ -129,6 +133,10 @@ fn tauri_ipc_smoke_test() {
             delete_list,
             github_sync_get_settings,
             github_sync_save_settings,
+            github_sync_select_profile,
+            github_sync_create_profile,
+            github_sync_delete_profile,
+            github_sync_set_profile_pinned,
             github_sync_now,
             github_sync_resolve,
             set_graph_arrow_direction,
@@ -162,6 +170,7 @@ fn tauri_ipc_smoke_test() {
         sync: Mutex::new(sync),
         sync_gate: tokio::sync::Mutex::new(()),
         data_dir: data_dir.clone(),
+        active_db_path: Mutex::new(storage::db_file(&data_dir)),
         storage_root: storage_root.clone(),
         default_storage_root: storage_root.clone(),
         fallback_data_dir: setup_dir.clone(),
@@ -531,6 +540,15 @@ fn tauri_ipc_smoke_test() {
     assert_eq!(saved["tokenConfigured"], true);
     assert!(saved.get("token").is_none());
     assert!(!saved.to_string().contains("ghp_ipc_smoke_secret"));
+    let first_profile_key = "acme/super-todo|release|backups/todo.db.b64";
+    let first_profile_path = crate::github::target_db_path(&data_dir, first_profile_key);
+    assert!(first_profile_path.is_file());
+    let migrated = ipc(&webview, "bootstrap", Value::Null).expect("bootstrap after save");
+    assert!(migrated["todos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|todo| todo["id"] == smoke_id));
 
     let missing_repository = ipc(
         &webview,
@@ -565,6 +583,77 @@ fn tauri_ipc_smoke_test() {
     assert_eq!(repository["branch"], "release");
     assert_eq!(repository["path"], "backups/todo.db.b64");
     assert!(!repository.to_string().contains("ghp_ipc_smoke_secret"));
+
+    let first_id = repository["activeId"]
+        .as_str()
+        .expect("active profile id")
+        .to_string();
+    let created = ipc(
+        &webview,
+        "github_sync_create_profile",
+        json!({
+            "input": {
+                "enabled": true,
+                "name": "Work",
+                "token": "ghp_second_secret",
+                "repository": "acme/work",
+                "branch": "dev",
+                "path": "work.db.b64"
+            }
+        }),
+    )
+    .expect("create repository profile");
+    assert_eq!(created["repository"], "acme/work");
+    assert_eq!(created["profiles"].as_array().unwrap().len(), 2);
+    assert!(!created.to_string().contains("ghp_second_secret"));
+    let second_id = created["activeId"]
+        .as_str()
+        .expect("new active profile id")
+        .to_string();
+    assert_ne!(first_id, second_id);
+    let second_profile_path =
+        crate::github::target_db_path(&data_dir, "acme/work|dev|work.db.b64");
+    assert!(second_profile_path.is_file());
+    assert_ne!(first_profile_path, second_profile_path);
+    let fresh = ipc(&webview, "bootstrap", Value::Null).expect("bootstrap new profile");
+    assert!(fresh["todos"].as_array().unwrap().is_empty());
+
+    let selected = ipc(
+        &webview,
+        "github_sync_select_profile",
+        json!({ "id": first_id }),
+    )
+    .expect("select repository profile");
+    assert_eq!(selected["activeId"], first_id);
+    assert_eq!(selected["repository"], "acme/super-todo");
+    let restored = ipc(&webview, "bootstrap", Value::Null).expect("bootstrap first profile");
+    assert!(restored["todos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|todo| todo["id"] == smoke_id));
+
+    let pinned = ipc(
+        &webview,
+        "github_sync_set_profile_pinned",
+        json!({ "id": second_id, "pinned": true }),
+    )
+    .expect("pin repository profile");
+    assert!(pinned["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|profile| profile["id"] == second_id && profile["pinned"] == true));
+
+    let deleted = ipc(
+        &webview,
+        "github_sync_delete_profile",
+        json!({ "id": second_id }),
+    )
+    .expect("delete repository profile");
+    assert_eq!(deleted["profiles"].as_array().unwrap().len(), 1);
+    assert_eq!(deleted["activeId"], first_id);
+    assert_eq!(deleted["repository"], "acme/super-todo");
 
     let disabled = ipc(
         &webview,
@@ -611,7 +700,7 @@ fn tauri_ipc_smoke_test() {
     );
     assert_eq!(
         location["dbPath"].as_str().unwrap(),
-        storage::db_file(&data_dir).to_string_lossy()
+        first_profile_path.to_string_lossy()
     );
     assert_eq!(
         location["nodeDir"].as_str().unwrap(),
@@ -632,10 +721,12 @@ fn tauri_ipc_smoke_test() {
     assert_eq!(saved_location["custom"], true);
     let moved_root = storage::normalize_dir(&moved_root_input);
     let moved_data_dir = storage::data_dir(&moved_root);
-    assert!(storage::db_file(&moved_data_dir).is_file());
+    let moved_profile_path =
+        crate::github::target_db_path(&moved_data_dir, first_profile_key);
+    assert!(moved_profile_path.is_file());
     assert_eq!(
         saved_location["dbPath"].as_str().unwrap(),
-        storage::db_file(&moved_data_dir).to_string_lossy()
+        moved_profile_path.to_string_lossy()
     );
     assert_eq!(
         saved_location["updatesDir"].as_str().unwrap(),

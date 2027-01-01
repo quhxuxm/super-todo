@@ -51,6 +51,9 @@ pub fn Icon(name: &'static str, size: u32) -> Element {
                     circle { cx: "11", cy: "11", r: "7" }
                     path { d: "M20 20l-3.6-3.6" }
                 },
+                "star" => rsx! {
+                    path { d: "M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z" }
+                },
                 "close" => rsx! { path { d: "M6 6l12 12M18 6L6 18" } },
                 "edit" => rsx! {
                     path { d: "M4 20h4L18.5 9.5a2.1 2.1 0 0 0-3-3L5 17v3z" }
