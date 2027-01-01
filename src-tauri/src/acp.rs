@@ -16,14 +16,15 @@ use std::time::{Duration, Instant};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest,
-    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind,
-    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, TextContent,
+    CancelNotification, ClientCapabilities, ClientSessionCapabilities, ContentBlock,
+    InitializeRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigOptionsCapabilities, SessionConfigSelectOptions,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, TextContent,
 };
 use agent_client_protocol::v1::ConnectionTo;
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, ErrorCode};
 use super_todo_core::{t, t_args};
 
 use crate::storage::{AgentInfo, ModelOption};
@@ -612,7 +613,9 @@ pub fn detect() -> Vec<AgentInfo> {
             available: path.is_some(),
             path: path.map(|path| path.to_string_lossy().to_string()),
             launch_command: launch_command(item),
+            cli_command: cli_command_name(item).map(str::to_string),
             install_command: item.install.map(str::to_string),
+            uninstall_command: item.install.and_then(uninstall_command_for),
             setup_zh: item.setup_zh.to_string(),
             setup_en: item.setup_en.to_string(),
             docs_url: item.docs.to_string(),
@@ -679,6 +682,17 @@ impl Drop for TaskGuard {
             handle.abort();
         }
     }
+}
+
+fn client_capabilities() -> ClientCapabilities {
+    ClientCapabilities::new().session(
+        ClientSessionCapabilities::new()
+            .config_options(SessionConfigOptionsCapabilities::new()),
+    )
+}
+
+fn initialize_request() -> InitializeRequest {
+    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(client_capabilities())
 }
 
 /// Runs an ACP session against `spec_id`: initialize -> session/new ->
@@ -749,7 +763,7 @@ async fn run_session(
             )
             .connect_with(agent, |connection: ConnectionTo<agent_client_protocol::Agent>| async move {
                 let _init = connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .send_request(initialize_request())
                     .block_task()
                     .await
                     ?;
@@ -1600,6 +1614,85 @@ fn install_guidance(spec: &AcpSpec) -> String {
     )
 }
 
+fn uninstall_command_for(install: &str) -> Option<String> {
+    let parts: Vec<&str> = install
+        .split_whitespace()
+        .map(|token| token.trim_matches(['"', '\'', '(', ')', ';']))
+        .filter(|token| !token.is_empty())
+        .collect();
+    let program = *parts.first()?;
+    if !matches!(program, "npm" | "npm.cmd" | "npm.exe") {
+        return None;
+    }
+    if !parts.iter().any(|token| matches!(*token, "-g" | "--global")) {
+        return None;
+    }
+    let packages: Vec<&str> = parts
+        .iter()
+        .skip(1)
+        .copied()
+        .filter(|token| {
+            !token.starts_with('-') && !matches!(*token, "i" | "install" | "add")
+        })
+        .collect();
+    if packages.is_empty() {
+        return None;
+    }
+    Some(format!("npm uninstall -g {}", packages.join(" ")))
+}
+
+fn install_error_detail(output: &InstallOutput) -> String {
+    let detail = [output.stderr.trim(), output.stdout.trim()]
+        .into_iter()
+        .find(|text| !text.is_empty())
+        .unwrap_or("installer exited with an error");
+    detail
+        .chars()
+        .rev()
+        .take(600)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+pub fn uninstall_agent(spec_id: &str) -> Result<String, String> {
+    let Some(spec) = spec(spec_id) else {
+        return Err(t("mcp.agent.uninstall_unsupported").to_string());
+    };
+    let Some(install) = spec.install else {
+        return Err(t("mcp.agent.uninstall_unsupported").to_string());
+    };
+    let Some(command) = uninstall_command_for(install) else {
+        return Err(t("mcp.agent.uninstall_unsupported").to_string());
+    };
+    if executable_path(spec).is_none() {
+        return Ok(t("mcp.agent.uninstall_already").to_string());
+    }
+    let _guard = INSTALL_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    if executable_path(spec).is_none() {
+        return Ok(t("mcp.agent.uninstall_already").to_string());
+    }
+    if install_command_needs_npm(&command) {
+        ensure_npm()?;
+    }
+    let output = run_install_command(&command)?;
+    if !output.success {
+        return Err(t_args(
+            "mcp.agent.uninstall_failed",
+            &[&install_error_detail(&output)],
+        ));
+    }
+    detect();
+    if executable_path(spec).is_some() {
+        return Err(t_args(
+            "mcp.agent.uninstall_still_installed",
+            &[spec.name],
+        ));
+    }
+    Ok(t_args("mcp.agent.uninstall_ok", &[spec.name]))
+}
+
 /// Installs an ACP agent or adapter from the catalog. When the install command
 /// needs npm and the machine has no npm, a private Node.js LTS runtime is
 /// downloaded first so the install can proceed without manual setup.
@@ -1643,34 +1736,233 @@ pub fn install_agent(spec_id: &str) -> Result<String, String> {
     Ok(t_args("mcp.agent.install_ok", &[spec.name]))
 }
 
+fn cli_command_name(spec: &AcpSpec) -> Option<&'static str> {
+    match spec.id {
+        "claude" => Some("claude"),
+        "codex" => Some("codex"),
+        "mistral-vibe" => Some("vibe"),
+        "pi" => Some("pi"),
+        "pi-n" => Some("pi-n"),
+        "bub" => Some("bub"),
+        _ => spec.exec,
+    }
+}
+
+fn cli_executable(spec: &AcpSpec) -> Option<PathBuf> {
+    let command = cli_command_name(spec)?;
+    if spec.exec == Some(command) {
+        if let Some(path) = executable_path(spec) {
+            return Some(path);
+        }
+    }
+    find_tool(command)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_cli_env(command: &mut Command, env: &std::collections::BTreeMap<String, String>) {
+    for (key, value) in env {
+        command.env(key, value);
+    }
+}
+
+#[cfg(windows)]
+fn launch_terminal(exec: &Path, env: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    let command = format!("\"{}\"", exec.display());
+    let mut process = Command::new("cmd.exe");
+    process.args(["/D", "/K", command.as_str()]);
+    apply_cli_env(&mut process, env);
+    process.creation_flags(CREATE_NEW_CONSOLE);
+    process
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| t_args("mcp.agent.cli_open_failed", &[&error.to_string()]))
+}
+
+#[cfg(target_os = "macos")]
+fn launch_terminal(exec: &Path, env: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let script_path = std::env::temp_dir().join(format!(
+        "super-todo-cli-{}-{stamp}.command",
+        std::process::id()
+    ));
+    let mut script = String::from("#!/bin/sh\nrm -f -- \"$0\"\n");
+    if let Some(path) = env.get("PATH") {
+        script.push_str(&format!("export PATH={}\n", shell_quote(path)));
+    }
+    script.push_str(&format!("exec {}\n", shell_quote(&exec.to_string_lossy())));
+    std::fs::write(&script_path, script)
+        .map_err(|error| t_args("mcp.agent.cli_open_failed", &[&error.to_string()]))?;
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .map_err(|error| t_args("mcp.agent.cli_open_failed", &[&error.to_string()]))?;
+    let status = Command::new("open")
+        .args(["-a", "Terminal"])
+        .arg(&script_path)
+        .status()
+        .map_err(|error| t_args("mcp.agent.cli_open_failed", &[&error.to_string()]))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(t_args("mcp.agent.cli_open_failed", &[&status.to_string()]))
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn launch_terminal(exec: &Path, env: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    let candidates: [(&str, &[&str]); 4] = [
+        ("x-terminal-emulator", &["-e"]),
+        ("gnome-terminal", &["--"]),
+        ("konsole", &["-e"]),
+        ("xterm", &["-e"]),
+    ];
+    for (program, args) in candidates {
+        let mut process = Command::new(program);
+        process.args(args).arg(exec);
+        apply_cli_env(&mut process, env);
+        if process.spawn().is_ok() {
+            return Ok(());
+        }
+    }
+    Err(t_args("mcp.agent.cli_open_failed", &[&t("mcp.agent.cli_no_terminal")]))
+}
+
+pub fn open_cli(agent_id: &str) -> Result<(), String> {
+    let spec = spec(agent_id).ok_or_else(|| t("mcp.agent.unknown").to_string())?;
+    let command = cli_command_name(spec).ok_or_else(|| t("mcp.agent.cli_unavailable").to_string())?;
+    let exec = cli_executable(spec)
+        .ok_or_else(|| t_args("mcp.agent.cli_not_found", &[command]))?;
+    launch_terminal(&exec, &agent_env(&exec))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchModelsError {
+    AuthRequired,
+    Other(String),
+}
+
+fn models_from_config_options(options: &[SessionConfigOption]) -> Vec<ModelOption> {
+    let mut models = Vec::new();
+    for option in options {
+        let is_model = option.category == Some(SessionConfigOptionCategory::Model)
+            || option.id.0.as_ref() == "model";
+        if !is_model {
+            continue;
+        }
+        let SessionConfigKind::Select(select) = &option.kind else {
+            continue;
+        };
+        let entries = match &select.options {
+            SessionConfigSelectOptions::Ungrouped(items) => items.clone(),
+            SessionConfigSelectOptions::Grouped(groups) => groups
+                .iter()
+                .flat_map(|group| group.options.iter().cloned())
+                .collect(),
+            _ => Vec::new(),
+        };
+        for entry in entries {
+            models.push(model_option_from_entry(entry));
+        }
+    }
+    models
+}
+
+fn is_auth_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => {
+            let lower = text.to_ascii_lowercase();
+            lower == "auth"
+                || lower.contains("authentication")
+                || lower.contains("auth_required")
+                || lower.contains("unauthorized")
+                || lower.contains("not_logged_in")
+                || lower.contains("login_required")
+        }
+        serde_json::Value::Array(items) => items.iter().any(is_auth_value),
+        serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+            is_auth_value(&serde_json::Value::String(key.clone())) || is_auth_value(value)
+        }),
+        _ => false,
+    }
+}
+
+fn message_requests_auth(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("authentication")
+        || lower.contains("auth required")
+        || lower.contains("not authenticated")
+        || lower.contains("login required")
+        || lower.contains("not logged in")
+        || lower.contains("unauthorized")
+}
+
+fn classify_model_error(error: agent_client_protocol::Error) -> FetchModelsError {
+    if error.code == ErrorCode::AUTH_REQUIRED
+        || error.data.as_ref().is_some_and(is_auth_value)
+        || message_requests_auth(&error.message)
+    {
+        FetchModelsError::AuthRequired
+    } else {
+        FetchModelsError::Other(t_args("ai.error.acp_failed", &[error.to_string()]))
+    }
+}
+
+const MODEL_PUSH_GRACE: Duration = Duration::from_secs(3);
+
 /// Queries the agent's available models through ACP `session/new` config options.
 pub async fn fetch_models(
     spec_id: &str,
     cwd: &Path,
     timeout: Duration,
-) -> Result<Vec<ModelOption>, String> {
+) -> Result<Vec<ModelOption>, FetchModelsError> {
     let Some(spec) = spec(spec_id) else {
         return Ok(Vec::new());
     };
     if executable_path(spec).is_none() {
         return Ok(Vec::new());
     }
-    let exec = executable_path(spec)
-        .ok_or_else(|| t_args("ai.error.acp_not_installed", &[launch_command(spec)]))?;
+    let exec = executable_path(spec).ok_or_else(|| {
+        FetchModelsError::Other(t_args("ai.error.acp_not_installed", &[launch_command(spec)]))
+    })?;
     let env = agent_env(&exec);
     let agent = AcpAgent::new(
         AcpAgentConfig::new(exec)
             .args(spec.args.iter().copied())
             .envs(env),
     );
+    let pushed_models = Arc::new(Mutex::new(Vec::<ModelOption>::new()));
+    let models_notify = Arc::new(tokio::sync::Notify::new());
+    let pushed_for_notification = Arc::clone(&pushed_models);
+    let notify_for_notification = Arc::clone(&models_notify);
+    let pushed_for_session = Arc::clone(&pushed_models);
+    let notify_for_session = Arc::clone(&models_notify);
     tokio::time::timeout(timeout, async {
         Client
             .v1()
+            .on_receive_notification(
+                async move |notification: SessionNotification, _cx| {
+                    if let SessionUpdate::ConfigOptionUpdate(update) = &notification.update {
+                        let models = models_from_config_options(&update.config_options);
+                        if !models.is_empty() {
+                            if let Ok(mut slot) = pushed_for_notification.lock() {
+                                *slot = models;
+                            }
+                            notify_for_notification.notify_one();
+                        }
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
             .connect_with(
                 agent,
                 |connection: ConnectionTo<agent_client_protocol::Agent>| async move {
                     let _init = connection
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .send_request(initialize_request())
                         .block_task()
                         .await
                         ?;
@@ -1679,38 +1971,40 @@ pub async fn fetch_models(
                         .block_task()
                         .await
                         ?;
-                    let mut models = Vec::new();
-                    if let Some(options) = session.config_options {
-                        for option in options {
-                            let is_model =
-                                option.category == Some(SessionConfigOptionCategory::Model)
-                                    || option.id.0.as_ref() == "model";
-                            if !is_model {
-                                continue;
-                            }
-                            if let SessionConfigKind::Select(select) = option.kind {
-                                let entries = match select.options {
-                                    SessionConfigSelectOptions::Ungrouped(items) => items,
-                                    SessionConfigSelectOptions::Grouped(groups) => groups
-                                        .into_iter()
-                                        .flat_map(|group| group.options)
-                                        .collect(),
-                                    _ => Vec::new(),
-                                };
-                                for entry in entries {
-                                    models.push(model_option_from_entry(entry));
+                    let mut models = session
+                        .config_options
+                        .as_deref()
+                        .map(models_from_config_options)
+                        .unwrap_or_default();
+                    if models.is_empty() {
+                        let deadline = tokio::time::Instant::now() + MODEL_PUSH_GRACE;
+                        loop {
+                            if let Ok(pushed) = pushed_for_session.lock() {
+                                if !pushed.is_empty() {
+                                    models = pushed.clone();
+                                    break;
                                 }
                             }
+                            let remaining =
+                                deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            let _ = tokio::time::timeout(
+                                remaining.min(Duration::from_millis(250)),
+                                notify_for_session.notified(),
+                            )
+                            .await;
                         }
                     }
                     Ok(models)
                 },
             )
             .await
-            .map_err(acp_error)
+            .map_err(classify_model_error)
     })
     .await
-    .unwrap_or_else(|_| Err(super_todo_core::t("ai.error.timeout").to_string()))
+    .unwrap_or_else(|_| Err(FetchModelsError::Other(t("ai.error.timeout").to_string())))
 }
 
 /// Executes one prompt via ACP.
@@ -1772,6 +2066,81 @@ mod tests {
         assert_eq!(spec("codebuddy-code").unwrap().id, "workbuddy");
         assert_eq!(spec("codebuddy").unwrap().id, "workbuddy");
         assert!(!workbuddy.adapter);
+    }
+
+    #[test]
+    fn extracts_models_from_config_options() {
+        let options: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([
+            {
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "default",
+                "options": [{"value": "default", "name": "Default"}]
+            },
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "fast",
+                "options": [
+                    {"value": "fast", "name": "Fast", "description": "Fast coding model"},
+                    {"value": "pro", "name": "Pro", "description": "Pro · x0.5 credits"}
+                ]
+            }
+        ]))
+        .unwrap();
+        let models = models_from_config_options(&options);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "fast");
+        assert_eq!(models[0].name, "Fast");
+        assert_eq!(models[0].credits, None);
+        assert_eq!(models[1].id, "pro");
+        assert_eq!(models[1].credits.as_deref(), Some("×0.5"));
+    }
+
+    #[test]
+    fn classifies_authentication_failures() {
+        let auth = agent_client_protocol::Error::auth_required()
+            .data(serde_json::json!({"category": "auth"}));
+        assert_eq!(classify_model_error(auth), FetchModelsError::AuthRequired);
+
+        let legacy = agent_client_protocol::Error::new(-32001, "Authentication required");
+        assert_eq!(
+            classify_model_error(legacy),
+            FetchModelsError::AuthRequired
+        );
+
+        let other = agent_client_protocol::Error::internal_error().data(serde_json::json!({}));
+        assert!(matches!(
+            classify_model_error(other),
+            FetchModelsError::Other(_)
+        ));
+    }
+
+    #[test]
+    fn derives_uninstall_commands_for_npm_installs() {
+        assert_eq!(
+            uninstall_command_for("npm i -g @agentclientprotocol/codex-acp").as_deref(),
+            Some("npm uninstall -g @agentclientprotocol/codex-acp")
+        );
+        assert_eq!(
+            uninstall_command_for("npm install --global @tencent-ai/codebuddy-code").as_deref(),
+            Some("npm uninstall -g @tencent-ai/codebuddy-code")
+        );
+        assert_eq!(uninstall_command_for("pip install foo"), None);
+        assert_eq!(uninstall_command_for("npm i @scope/pkg"), None);
+    }
+
+    #[test]
+    fn cli_commands_describe_interactive_entrypoints() {
+        assert_eq!(cli_command_name(spec("workbuddy").unwrap()), Some("codebuddy"));
+        assert_eq!(cli_command_name(spec("codex").unwrap()), Some("codex"));
+        assert_eq!(cli_command_name(spec("claude").unwrap()), Some("claude"));
+        assert_eq!(cli_command_name(spec("opencode").unwrap()), Some("opencode"));
+        assert_eq!(cli_command_name(spec("agentpool").unwrap()), None);
     }
 
     #[test]

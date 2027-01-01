@@ -1028,6 +1028,49 @@ async fn ai_install_agent(agent_id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn ai_uninstall_agent(agent_id: String) -> Result<String, String> {
+    #[cfg(desktop)]
+    {
+        tauri::async_runtime::spawn_blocking(move || ai_actions::uninstall_agent(&agent_id))
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()))
+    }
+    #[cfg(mobile)]
+    {
+        let _ = agent_id;
+        Err(super_todo_core::t("mcp.agent.uninstall_unsupported").to_string())
+    }
+}
+
+#[tauri::command]
+async fn ai_list_agent_models(agent_id: String) -> storage::AgentModels {
+    #[cfg(desktop)]
+    {
+        ai_actions::fetch_agent_models(&agent_id).await
+    }
+    #[cfg(mobile)]
+    {
+        let _ = agent_id;
+        storage::AgentModels::default()
+    }
+}
+
+#[tauri::command]
+async fn ai_open_agent_cli(agent_id: String) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        tauri::async_runtime::spawn_blocking(move || ai_actions::open_agent_cli(&agent_id))
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()))
+    }
+    #[cfg(mobile)]
+    {
+        let _ = agent_id;
+        Err(super_todo_core::t("mcp.agent.cli_unavailable").to_string())
+    }
+}
+
+#[tauri::command]
 async fn ai_list_models(agent_id: String) -> Vec<String> {
     #[cfg(desktop)]
     {
@@ -1041,7 +1084,7 @@ async fn ai_list_models(agent_id: String) -> Vec<String> {
 }
 
 #[tauri::command]
-async fn ai_list_all_models() -> std::collections::HashMap<String, Vec<storage::ModelOption>> {
+async fn ai_list_all_models() -> std::collections::HashMap<String, storage::AgentModels> {
     #[cfg(desktop)]
     {
         let ids: Vec<String> = ai_actions::detect_agents()
@@ -1055,7 +1098,7 @@ async fn ai_list_all_models() -> std::collections::HashMap<String, Vec<storage::
             .into_iter()
             .map(|id| {
                 tokio::spawn(async move {
-                    let models = ai_actions::list_model_options(&id).await;
+                    let models = ai_actions::fetch_agent_models(&id).await;
                     (id, models)
                 })
             })
@@ -1490,6 +1533,9 @@ pub fn run() {
             set_task_progress,
             ai_detect_agents,
             ai_install_agent,
+            ai_uninstall_agent,
+            ai_open_agent_cli,
+            ai_list_agent_models,
             ai_list_models,
             ai_list_all_models,
             ai_get_agent_settings,

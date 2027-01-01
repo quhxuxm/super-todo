@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 use std::collections::HashMap;
 
-use crate::api::{AiAgentInfo, AiModelOption, McpConfigResult, McpStatus};
+use crate::api::{AiAgentInfo, AiAgentModels, McpConfigResult, McpStatus};
 use crate::components::icons::Icon;
 use crate::components::settings_draft::SettingsDrafts;
 use crate::i18n::{t, t_args, tf, tr};
@@ -14,19 +14,23 @@ pub fn McpModal(
     agents: Vec<AiAgentInfo>,
     agent_detecting: bool,
     agent_installing: Option<String>,
+    agent_uninstalling: Option<String>,
     agent_saving: bool,
     agent_error: Option<String>,
-    models: HashMap<String, Vec<AiModelOption>>,
+    models: HashMap<String, AiAgentModels>,
     models_loading: bool,
     mut drafts: Signal<SettingsDrafts>,
     on_start: EventHandler<()>,
     on_stop: EventHandler<()>,
     on_detect_agents: EventHandler<()>,
     on_install_agent: EventHandler<String>,
+    on_uninstall_agent: EventHandler<String>,
+    on_open_cli: EventHandler<String>,
     on_edit: EventHandler<()>,
 ) -> Element {
     let mut active_tab = use_signal(|| 0usize);
     let mut model_open = use_signal(|| false);
+    let mut uninstall_confirm = use_signal(|| None::<String>);
     let mut model_menu_style = use_signal(String::new);
     let mut agent_search = use_signal(String::new);
     let mut agent_filter = use_signal(|| 0usize);
@@ -95,7 +99,10 @@ pub fn McpModal(
     let inspected = agents.iter().find(|agent| agent.id == inspected_id);
 
     let selected_model = agent_settings.model.clone();
-    let current_models = models.get(&effective_selected).cloned().unwrap_or_default();
+    let current_entry = models.get(&effective_selected).cloned().unwrap_or_default();
+    let current_models = current_entry.models.clone();
+    let model_error = current_entry.error.clone();
+    let model_needs_auth = current_entry.needs_auth;
     let current_models_for_menu = current_models.clone();
     let selected_model_credits = current_models
         .iter()
@@ -457,6 +464,13 @@ pub fn McpModal(
                                         let is_active = agent.id == effective_selected;
                                         let copy_cmd = command.clone();
                                         let copy_install = install.clone();
+                                        let has_cli = agent.available
+                                            && agent.cli_command.as_deref().is_some_and(|cmd| !cmd.is_empty());
+                                        let has_uninstall = agent.available
+                                            && agent.uninstall_command.as_deref().is_some_and(|cmd| !cmd.is_empty());
+                                        let open_cli_header_id = agent.id.clone();
+                                        let uninstall_header_id = agent.id.clone();
+                                        let uninstall_this = agent_uninstalling.as_deref() == Some(agent.id.as_str());
                                         rsx! {
                                             div { class: "mcp-agent-details-head",
                                                 span { class: "mcp-agent-details-name", "{agent.name}" }
@@ -471,6 +485,57 @@ pub fn McpModal(
                                                     }
                                                     if agent.available && is_active {
                                                         span { class: "ai-agent-state using", {tr("当前使用", "In use")} }
+                                                    }
+                                                }
+                                                if has_cli || has_uninstall {
+                                                    div { class: "mcp-agent-detail-actions",
+                                                        if has_cli {
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "mcp-agent-open-cli",
+                                                                title: agent.cli_command.clone().unwrap_or_default(),
+                                                                onclick: move |_| on_open_cli.call(open_cli_header_id.clone()),
+                                                                {tr("进入 CLI", "Open CLI")}
+                                                            }
+                                                        }
+                                                        if has_uninstall {
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "mcp-agent-uninstall-btn",
+                                                                disabled: agent_uninstalling.is_some(),
+                                                                onclick: move |_| {
+                                                                    uninstall_confirm.set(Some(uninstall_header_id.clone()));
+                                                                },
+                                                                if uninstall_this { {t("mcp.agent.uninstalling")} } else { {t("mcp.agent.uninstall")} }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if uninstall_confirm() == Some(agent.id.clone()) {
+                                                div { class: "mcp-agent-confirm",
+                                                    span { {t_args("mcp.agent.uninstall_confirm", &[agent.name.clone()])} }
+                                                    div { class: "mcp-agent-confirm-actions",
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "mcp-agent-uninstall-btn danger",
+                                                            disabled: agent_uninstalling.is_some(),
+                                                            onclick: {
+                                                                let id = agent.id.clone();
+                                                                move |_| {
+                                                                    uninstall_confirm.set(None);
+                                                                    on_uninstall_agent.call(id.clone());
+                                                                }
+                                                            },
+                                                            {t("mcp.agent.uninstall")}
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "mcp-agent-cancel-btn",
+                                                            disabled: agent_uninstalling.is_some(),
+                                                            onclick: move |_| uninstall_confirm.set(None),
+                                                            {t("ai.cancel")}
+                                                        }
                                                     }
                                                 }
                                             }
@@ -497,7 +562,24 @@ pub fn McpModal(
                                                         Icon { name: "chevron-down", size: 14 }
                                                     }
                                                     if current_models.is_empty() && !models_loading && !model_open() {
-                                                        p { class: "field-note", {t("mcp.agent.model_empty")} }
+                                                        if let Some(error) = model_error.clone() {
+                                                            p { class: "field-note", "{error}" }
+                                                        } else {
+                                                            p { class: "field-note", {t("mcp.agent.model_empty")} }
+                                                        }
+                                                        if model_needs_auth && has_cli {
+                                                            {
+                                                                let auth_cli_id = agent.id.clone();
+                                                                rsx! {
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        class: "mcp-agent-install-btn mcp-model-cli-btn",
+                                                                        onclick: move |_| on_open_cli.call(auth_cli_id.clone()),
+                                                                        {tr("打开 CLI 完成登录", "Open CLI to sign in")}
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     } else if has_model_credits {
                                                         p { class: "field-note mcp-model-note",
                                                             {tr("倍率表示该模型相对基础模型的消耗比例。", "Multiplier shows usage cost relative to the base model.")}

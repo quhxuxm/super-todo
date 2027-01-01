@@ -338,7 +338,11 @@ pub struct AiAgentInfo {
     #[serde(default)]
     pub launch_command: String,
     #[serde(default)]
+    pub cli_command: Option<String>,
+    #[serde(default)]
     pub install_command: Option<String>,
+    #[serde(default)]
+    pub uninstall_command: Option<String>,
     #[serde(default)]
     pub setup_zh: String,
     #[serde(default)]
@@ -359,6 +363,17 @@ pub struct AiModelOption {
     pub description: Option<String>,
     #[serde(default)]
     pub credits: Option<String>,
+}
+
+#[derive(serde::Deserialize, Clone, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AiAgentModels {
+    #[serde(default)]
+    pub models: Vec<AiModelOption>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub needs_auth: bool,
 }
 
 /// Saves one task AI execution flow (creates or updates according to `id`).
@@ -389,8 +404,20 @@ pub async fn ai_install_agent(agent_id: &str) -> Result<String, String> {
     call("ai_install_agent", json!({ "agentId": agent_id })).await
 }
 
+pub async fn ai_open_agent_cli(agent_id: &str) -> Result<(), String> {
+    call("ai_open_agent_cli", json!({ "agentId": agent_id })).await
+}
+
+pub async fn ai_uninstall_agent(agent_id: &str) -> Result<String, String> {
+    call("ai_uninstall_agent", json!({ "agentId": agent_id })).await
+}
+
+pub async fn ai_list_agent_models(agent_id: &str) -> Result<AiAgentModels, String> {
+    call("ai_list_agent_models", json!({ "agentId": agent_id })).await
+}
+
 pub async fn ai_list_all_models(
-) -> Result<std::collections::HashMap<String, Vec<AiModelOption>>, String> {
+) -> Result<std::collections::HashMap<String, AiAgentModels>, String> {
     call("ai_list_all_models", json!({})).await
 }
 

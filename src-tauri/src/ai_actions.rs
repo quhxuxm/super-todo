@@ -100,6 +100,14 @@ pub fn install_agent(agent_id: &str) -> Result<String, String> {
     acp::install_agent(agent_id)
 }
 
+pub fn open_agent_cli(agent_id: &str) -> Result<(), String> {
+    acp::open_cli(agent_id)
+}
+
+pub fn uninstall_agent(agent_id: &str) -> Result<String, String> {
+    acp::uninstall_agent(agent_id)
+}
+
 /// Model ids offered by the selected ACP agent.
 pub async fn list_models(agent_id: &str) -> Vec<String> {
     list_model_options(agent_id)
@@ -110,10 +118,28 @@ pub async fn list_models(agent_id: &str) -> Vec<String> {
 }
 
 /// Queries available models through ACP `session/new` config options.
+pub async fn fetch_agent_models(agent_id: &str) -> crate::storage::AgentModels {
+    match acp::fetch_models(agent_id, &std::env::temp_dir(), MODEL_TIMEOUT).await {
+        Ok(models) => crate::storage::AgentModels {
+            models,
+            error: None,
+            needs_auth: false,
+        },
+        Err(acp::FetchModelsError::AuthRequired) => crate::storage::AgentModels {
+            models: Vec::new(),
+            error: Some(super_todo_core::t("mcp.agent.model_auth_required").to_string()),
+            needs_auth: true,
+        },
+        Err(acp::FetchModelsError::Other(error)) => crate::storage::AgentModels {
+            models: Vec::new(),
+            error: Some(error),
+            needs_auth: false,
+        },
+    }
+}
+
 pub async fn list_model_options(agent_id: &str) -> Vec<ModelOption> {
-    acp::fetch_models(agent_id, &std::env::temp_dir(), MODEL_TIMEOUT)
-        .await
-        .unwrap_or_default()
+    fetch_agent_models(agent_id).await.models
 }
 
 /// Creates due runs, cancels invalid pending runs and dispatches queued runs

@@ -68,8 +68,12 @@ pub struct AgentInfo {
     pub path: Option<String>,
     /// ACP launch command shown when this agent is selected.
     pub launch_command: String,
+    /// Interactive CLI command for finishing setup or authentication.
+    pub cli_command: Option<String>,
     /// Optional copyable install command.
     pub install_command: Option<String>,
+    /// Optional uninstall command for packages installed by this app.
+    pub uninstall_command: Option<String>,
     /// Setup guidance (bilingual, chosen by the frontend locale).
     pub setup_zh: String,
     pub setup_en: String,
@@ -89,6 +93,17 @@ pub struct ModelOption {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentModels {
+    #[serde(default)]
+    pub models: Vec<ModelOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub needs_auth: bool,
 }
 
 /// Settings for automatic execution of task AI actions with an installed

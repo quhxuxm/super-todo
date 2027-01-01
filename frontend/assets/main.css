@@ -14743,6 +14743,96 @@ button.relation-chip:focus-visible {
     border-radius: 999px;
     background: var(--t-border-strong, #c9baa6);
 }
+.mcp-agent-detail-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+    flex: none;
+}
+.mcp-agent-open-cli {
+    display: inline-flex;
+    align-items: center;
+    height: 30px;
+    padding: 0 10px;
+    flex: none;
+    border: 1px solid var(--t-border, var(--line));
+    border-radius: 8px;
+    background: var(--t-surface, #fff);
+    color: var(--coral-deep, #c8552f);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 650;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.mcp-agent-open-cli:hover {
+    border-color: var(--coral);
+}
+.mcp-agent-uninstall-btn {
+    display: inline-flex;
+    align-items: center;
+    height: 30px;
+    padding: 0 10px;
+    flex: none;
+    border: 1px solid var(--t-border, var(--line));
+    border-radius: 8px;
+    background: var(--t-surface, #fff);
+    color: var(--muted, #8a7d6e);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 650;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.mcp-agent-uninstall-btn:hover:not(:disabled) {
+    border-color: #c8552f;
+    color: #b33a2b;
+}
+.mcp-agent-uninstall-btn:disabled,
+.mcp-agent-cancel-btn:disabled {
+    opacity: 0.55;
+    cursor: wait;
+}
+.mcp-agent-uninstall-btn.danger {
+    border-color: #c8552f;
+    background: #c8552f;
+    color: #fff;
+}
+.mcp-agent-confirm {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 0 0 12px;
+    padding: 10px 12px;
+    border: 1px solid color-mix(in srgb, #c8552f 35%, var(--t-border, var(--line)));
+    border-radius: 10px;
+    background: color-mix(in srgb, #c8552f 7%, var(--t-surface, #fff));
+    color: var(--ink);
+    font-size: 11.5px;
+}
+.mcp-agent-confirm-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+}
+.mcp-agent-cancel-btn {
+    height: 30px;
+    padding: 0 10px;
+    border: 1px solid var(--t-border, var(--line));
+    border-radius: 8px;
+    background: var(--t-surface, #fff);
+    color: var(--ink-soft);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.mcp-model-cli-btn {
+    margin-top: 8px;
+}
 .mcp-agent-details-head {
     display: flex;
     align-items: center;

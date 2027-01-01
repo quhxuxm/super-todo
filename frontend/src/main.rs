@@ -367,8 +367,9 @@ fn App() -> Element {
     let mut ai_agents = use_signal(Vec::<api::AiAgentInfo>::new);
     let ai_agents_detecting = use_signal(|| false);
     let mut ai_agent_installing = use_signal(|| None::<String>);
-    let agent_models =
-        use_signal(std::collections::HashMap::<String, Vec<crate::api::AiModelOption>>::new);
+    let mut ai_agent_uninstalling = use_signal(|| None::<String>);
+    let mut agent_models =
+        use_signal(std::collections::HashMap::<String, crate::api::AiAgentModels>::new);
     let agent_models_loading = use_signal(|| false);
     // Desktop auto-update state. The settings dialog opens on the update tab
     // when a startup check finds a newer release.
@@ -1465,8 +1466,24 @@ fn App() -> Element {
                     if let Ok(list) = api::ai_detect_agents().await {
                         ai_agents.set(list);
                     }
-                    refresh_agent_models(agent_models, agent_models_loading);
-                    toast_now(toast, message, ToastTone::Success);
+                    let mut needs_auth = false;
+                    if let Ok(entry) = api::ai_list_agent_models(&agent_id).await {
+                        needs_auth = entry.needs_auth;
+                        let mut models = agent_models.peek().clone();
+                        models.insert(agent_id.clone(), entry);
+                        agent_models.set(models);
+                    }
+                    let mut open_error = None;
+                    if needs_auth {
+                        if let Err(error) = api::ai_open_agent_cli(&agent_id).await {
+                            open_error = Some(error);
+                        }
+                    }
+                    if let Some(error) = open_error {
+                        toast_now(toast, error, ToastTone::Error);
+                    } else {
+                        toast_now(toast, message, ToastTone::Success);
+                    }
                 }
                 Err(message) => {
                     ai_agent_error.set(Some(message));
@@ -1474,6 +1491,32 @@ fn App() -> Element {
                 }
             }
             ai_agent_installing.set(None);
+        });
+    };
+
+    let mut uninstall_ai_agent = move |agent_id: String| {
+        if ai_agent_uninstalling().is_some() {
+            return;
+        }
+        ai_agent_error.set(None);
+        ai_agent_uninstalling.set(Some(agent_id.clone()));
+        spawn(async move {
+            match api::ai_uninstall_agent(&agent_id).await {
+                Ok(message) => {
+                    if let Ok(list) = api::ai_detect_agents().await {
+                        ai_agents.set(list);
+                    }
+                    let mut models = agent_models.peek().clone();
+                    models.remove(&agent_id);
+                    agent_models.set(models);
+                    toast_now(toast, message, ToastTone::Success);
+                }
+                Err(message) => {
+                    ai_agent_error.set(Some(message));
+                    settings_notice.set(false);
+                }
+            }
+            ai_agent_uninstalling.set(None);
         });
     };
 
@@ -3129,6 +3172,7 @@ fn App() -> Element {
                                                 agents: ai_agents(),
                                                 agent_detecting: ai_agents_detecting(),
                                                 agent_installing: ai_agent_installing(),
+                                                agent_uninstalling: ai_agent_uninstalling(),
                                                 agent_saving: ai_agent_saving(),
                                                 agent_error: ai_agent_error(),
                                                 models: agent_models(),
@@ -3141,6 +3185,14 @@ fn App() -> Element {
                                                     refresh_agent_models(agent_models, agent_models_loading);
                                                 },
                                                 on_install_agent: move |id| install_ai_agent(id),
+                                                on_uninstall_agent: move |id: String| uninstall_ai_agent(id),
+                                                on_open_cli: move |id: String| {
+                                                    spawn(async move {
+                                                        if let Err(error) = api::ai_open_agent_cli(&id).await {
+                                                            toast_now(toast, error, ToastTone::Error);
+                                                        }
+                                                    });
+                                                },
                                                 on_edit: mark_settings_edited,
                                             }
                                         },
@@ -3309,7 +3361,7 @@ pub(crate) fn blur_active_element() {
 }
 
 fn refresh_agent_models(
-    mut models: Signal<std::collections::HashMap<String, Vec<api::AiModelOption>>>,
+    mut models: Signal<std::collections::HashMap<String, api::AiAgentModels>>,
     mut loading: Signal<bool>,
 ) {
     // Peek instead of tracking so callers inside `use_effect` do not subscribe
