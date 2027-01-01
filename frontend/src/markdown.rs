@@ -150,6 +150,17 @@ mod tests {
     }
 
     #[test]
+    fn renders_inline_color_markup_safely() {
+        let html = to_html("**粗体** <span style=\"color: #ff0000\">红</span> 和 <font color=\"blue\">蓝</font>");
+        assert!(html.contains("<strong>粗体</strong>"));
+        assert!(html.contains(r#"<span style="color: #ff0000">红</span>"#));
+        assert!(html.contains(r#"<font style="color: blue">蓝</font>"#));
+        let cleaned = to_html(r#"<span style="color: red; position: fixed">x</span>"#);
+        assert!(cleaned.contains(r#"<span style="color: red">x</span>"#));
+        assert!(!cleaned.contains("position"));
+    }
+
+    #[test]
     fn detects_common_markdown_without_flagging_plain_prose() {
         assert!(is_markdown("# 标题"));
         assert!(is_markdown("- 第一项\n- 第二项"));

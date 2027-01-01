@@ -496,6 +496,36 @@ fn RichTextEditorModal(
                         button { class: "rich-tool rich-strike", r#type: "button",
                             title: tr("删除线", "Strikethrough"), aria_label: tr("删除线", "Strikethrough"),
                             onclick: move |_| rich_call("exec", "strikeThrough", ""), "S" }
+                        span { class: "rich-color-wrap",
+                            span { class: "rich-color-label", "A" }
+                            input {
+                                r#type: "color",
+                                class: "rich-color-input",
+                                value: "#c94b2f",
+                                title: tr("文字颜色", "Text color"),
+                                aria_label: tr("文字颜色", "Text color"),
+                                onmousedown: move |event| {
+                                    event.stop_propagation();
+                                    rich_call("save-range", "", "");
+                                },
+                                oninput: move |event| rich_call("color", "foreColor", &event.value()),
+                            }
+                        }
+                        span { class: "rich-color-wrap rich-color-bg",
+                            span { class: "rich-color-label", "▨" }
+                            input {
+                                r#type: "color",
+                                class: "rich-color-input",
+                                value: "#fff1a8",
+                                title: tr("文字背景色", "Text highlight"),
+                                aria_label: tr("文字背景色", "Text highlight"),
+                                onmousedown: move |event| {
+                                    event.stop_propagation();
+                                    rich_call("save-range", "", "");
+                                },
+                                oninput: move |event| rich_call("color", "hiliteColor", &event.value()),
+                            }
+                        }
                         span { class: "rich-sep" }
                         button { class: "rich-tool", r#type: "button",
                             title: tr("二级标题", "Heading"), aria_label: tr("二级标题", "Heading"),

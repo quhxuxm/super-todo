@@ -6,7 +6,7 @@
 //! drops everything else, and `plain_text` gives an unformatted representation
 //! for emptiness checks, searching and accessibility labels.
 
-  const ALLOWED_TAGS: [&str; 33] = [
+  const ALLOWED_TAGS: [&str; 35] = [
     "p",
     "div",
     "span",
@@ -40,6 +40,8 @@
     "th",
     "td",
     "caption",
+    "font",
+    "mark",
 ];
 
 // WebKit and Chromium use this fixed blockquote style for native indentation.
@@ -120,6 +122,57 @@ fn extract_attr(raw: &str, attr: &str) -> Option<String> {
         i += 1;
     }
     None
+}
+
+fn safe_hex_color(body: &str) -> bool {
+    matches!(body.len(), 3 | 4 | 6 | 8) && body.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+fn safe_css_color(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 48 {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("url") || lower.contains("expression") || lower.contains("var(") {
+        return false;
+    }
+    if let Some(hex) = lower.strip_prefix('#') {
+        return safe_hex_color(hex);
+    }
+    for fn_name in ["rgb", "rgba", "hsl", "hsla"] {
+        let prefix = format!("{fn_name}(");
+        if let Some(rest) = lower.strip_prefix(&prefix) {
+            if !rest.ends_with(')') {
+                return false;
+            }
+            let inner = &rest[..rest.len() - 1];
+            return !inner.is_empty()
+                && inner
+                    .chars()
+                    .all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | ',' | ' ' | '%' | '/'));
+        }
+    }
+    (value == "transparent" || value.chars().all(|ch| ch.is_ascii_alphabetic()))
+        && value.chars().count() <= 32
+}
+
+fn safe_style(raw: &str, font_color: Option<&str>) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    for declaration in raw.split(';') {
+        let Some((name, value)) = declaration.split_once(':') else { continue };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if (name == "color" || name == "background-color") && safe_css_color(value) {
+            out.push(format!("{name}: {value}"));
+        }
+    }
+    if let Some(color) = font_color.map(str::trim).filter(|value| safe_css_color(value)) {
+        if !out.iter().any(|entry| entry.starts_with("color:")) {
+            out.push(format!("color: {color}"));
+        }
+    }
+    (!out.is_empty()).then(|| out.join("; "))
 }
 
 fn is_named_entity(entity: &str) -> bool {
@@ -319,18 +372,32 @@ pub fn sanitize(input: &str) -> String {
                     if name == "blockquote" && raw[name.len()..].trim() == INDENT_ATTR {
                         out.push(' ');
                         out.push_str(INDENT_ATTR);
-                    } else if name == "td" || name == "th" {
-                        for attr in ["colspan", "rowspan"] {
-                            let span = extract_attr(&raw, attr)
-                                .and_then(|value| value.trim().parse::<u32>().ok())
-                                .filter(|value| (1..=100).contains(value));
-                            if let Some(span) = span.filter(|&value| value > 1) {
-                                out.push(' ');
-                                out.push_str(attr);
-                                out.push_str("=\"");
-                                out.push_str(&span.to_string());
-                                out.push('"');
+                    } else {
+                        if name == "td" || name == "th" {
+                            for attr in ["colspan", "rowspan"] {
+                                let span = extract_attr(&raw, attr)
+                                    .and_then(|value| value.trim().parse::<u32>().ok())
+                                    .filter(|value| (1..=100).contains(value));
+                                if let Some(span) = span.filter(|&value| value > 1) {
+                                    out.push(' ');
+                                    out.push_str(attr);
+                                    out.push_str("=\"");
+                                    out.push_str(&span.to_string());
+                                    out.push('"');
+                                }
                             }
+                        }
+                        let font_color = if name == "font" {
+                            extract_attr(&raw, "color")
+                        } else {
+                            None
+                        };
+                        let style = extract_attr(&raw, "style").unwrap_or_default();
+                        let style = safe_style(&style, font_color.as_deref());
+                        if let Some(style) = style {
+                            out.push_str(" style=\"");
+                            out.push_str(&escape_attr(&style));
+                            out.push('"');
                         }
                     }
                     out.push('>');
@@ -383,7 +450,7 @@ fn decode_entity(entity: &str) -> Option<char> {
 }
 
 fn has_rich_markup(clean: &str) -> bool {
-    const OPENERS: [&str; 32] = [
+    const OPENERS: [&str; 34] = [
         "<p>",
         "<div>",
         "<span>",
@@ -416,6 +483,8 @@ fn has_rich_markup(clean: &str) -> bool {
         "<th",
         "<td",
         "<caption",
+        "<font",
+        "<mark",
     ];
     OPENERS.iter().any(|tag| clean.contains(tag))
 }
@@ -547,6 +616,30 @@ mod tests {
         assert_eq!(
             sanitize(r#"<blockquote style="position: fixed;">Quote</blockquote>"#),
             "<blockquote>Quote</blockquote>"
+        );
+    }
+
+    #[test]
+    fn sanitize_keeps_safe_text_colors() {
+        assert_eq!(
+            sanitize(r#"<p><span style="color: #c94b2f; position: fixed">Red</span> <font color="rgb(1, 2, 3)">F</font> <mark style="background-color: yellow">Hi</mark></p>"#),
+            r#"<p><span style="color: #c94b2f">Red</span> <font style="color: rgb(1, 2, 3)">F</font> <mark style="background-color: yellow">Hi</mark></p>"#
+        );
+        assert_eq!(
+            sanitize(r#"<span style="color: red; background-image: url(https://x/y.png)">x</span>"#),
+            r#"<span style="color: red">x</span>"#
+        );
+        assert_eq!(
+            sanitize(r#"<span style="background-color: rgba(255, 0, 0, 0.2)">x</span>"#),
+            r#"<span style="background-color: rgba(255, 0, 0, 0.2)">x</span>"#
+        );
+        assert_eq!(
+            sanitize(r#"<span style="color: expression(alert(1))">x</span>"#),
+            "<span>x</span>"
+        );
+        assert_eq!(
+            sanitize(r#"<span style="color: var(--coral)">x</span>"#),
+            "<span>x</span>"
         );
     }
 

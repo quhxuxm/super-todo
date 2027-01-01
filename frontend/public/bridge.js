@@ -2465,6 +2465,21 @@
       return String(text || "").replace(/([\\`*_{}\[\]<>])/g, "\\$1");
     }
 
+    function mdColorStyle(node) {
+      const parts = [];
+      const style = node.style || {};
+      const color = (style.color || (node.tagName === "FONT" ? node.getAttribute("color") : "") || "").trim();
+      const background = (style.backgroundColor || "").trim();
+      if (color) parts.push("color: " + color);
+      if (background) parts.push("background-color: " + background);
+      return parts
+        .join("; ")
+        .replace(/&/g, "&amp;")
+        .replace(/"/g, "&quot;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    }
+
     function mdInline(node) {
       if (node.nodeType === Node.TEXT_NODE) {
         return mdEscapeText((node.textContent || "").replace(/\s+/g, " "));
@@ -2484,6 +2499,16 @@
       if (tag === "EM" || tag === "I") return "*" + inner() + "*";
       if (tag === "S" || tag === "STRIKE" || tag === "DEL") return "~~" + inner() + "~~";
       if (tag === "U") return "<u>" + inner() + "</u>";
+      if (tag === "MARK") {
+        const markStyle = mdColorStyle(node);
+        if (markStyle) return '<span style="' + markStyle + '">' + inner() + "</span>";
+        return "<mark>" + inner() + "</mark>";
+      }
+      if (tag === "SPAN" || tag === "FONT") {
+        const spanStyle = mdColorStyle(node);
+        if (spanStyle) return '<span style="' + spanStyle + '">' + inner() + "</span>";
+        return inner();
+      }
       if (tag === "CODE") {
         const text = node.textContent || "";
         if (text.indexOf("`") >= 0) return "`` " + text + " ``";
@@ -2702,7 +2727,7 @@
         return String(richTextLength(el.innerHTML));
       }
 
-      if (action === "exec" || action === "link") {
+      if (action === "exec" || action === "link" || action === "color") {
         el.focus();
         const selection = window.getSelection();
         if (savedRange && el.contains(savedRange.commonAncestorContainer)) {
@@ -2711,9 +2736,13 @@
         }
         try {
           if (action === "link") document.execCommand("createLink", false, extra || "");
-          else document.execCommand(value, false, extra || null);
+          else if (action === "color") {
+            try { document.execCommand("styleWithCSS", false, false); } catch (_) {}
+            document.execCommand(value === "hiliteColor" ? "hiliteColor" : "foreColor", false, extra || null);
+          } else document.execCommand(value, false, extra || null);
         } catch (_) {}
-        savedRange = null;
+        if (action === "color") rememberRange(el);
+        else savedRange = null;
         updateCount(el);
         return String(richTextLength(el.innerHTML));
       }
