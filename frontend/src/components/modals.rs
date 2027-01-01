@@ -159,6 +159,7 @@ pub fn ModalHost(
     on_delete_flow: EventHandler<i64>,
     on_run_flow: EventHandler<(i64, Option<i64>)>,
     on_save_progress: EventHandler<(i64, i64)>,
+    ai_context: String,
     rerunning_ai_run_id: Option<i64>,
     on_rerun_ai: EventHandler<i64>,
     on_resolve_sync_conflict: EventHandler<String>,
@@ -187,6 +188,7 @@ pub fn ModalHost(
                     on_delete_flow: on_delete_flow,
                     on_run_flow: on_run_flow,
                     on_save_progress: on_save_progress,
+                    ai_context: ai_context,
                 }
             }
         }
@@ -1271,6 +1273,7 @@ fn EditTodoModal(
     on_delete_flow: EventHandler<i64>,
     on_run_flow: EventHandler<(i64, Option<i64>)>,
     on_save_progress: EventHandler<(i64, i64)>,
+    ai_context: String,
 ) -> Element {
     let todo_id = todo.id;
     let todo_completed = todo.completed;
@@ -1881,6 +1884,16 @@ fn EditTodoModal(
                             FlowGroup {
                                 todo_id,
                                 records: flow_records,
+                                task_title: current_title.clone(),
+                                task_notes: current_notes.clone(),
+                                task_due: if current_due.trim().is_empty() { None } else { Some(current_due.clone()) },
+                                task_risk: if current_risk.trim().is_empty() { None } else { Some(current_risk.clone()) },
+                                project_name: lists
+                                    .iter()
+                                    .find(|list| list.id == current_list)
+                                    .map(|list| list.name.clone())
+                                    .unwrap_or_else(|| t("project.default").to_string()),
+                                ai_context: ai_context.clone(),
                                 on_save: save_flow_local,
                                 on_delete: on_delete_flow,
                                 on_open_editor: move |(flow_id, node)| {
@@ -1954,6 +1967,7 @@ fn EditTodoModal(
                     .find(|list| list.id == current_list)
                     .map(|list| list.name.clone())
                     .unwrap_or_else(|| t("project.default").to_string()),
+                ai_context: ai_context.clone(),
                 on_save: save_flow_local,
                 on_close: move |_| {
                     flow_editor_open.set(false);

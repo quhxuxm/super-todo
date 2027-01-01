@@ -18,6 +18,8 @@
 .flow-mode-block .flow-trigger-label { margin-top: 2px; }
 .flow-content-block { height: 164px; margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); display: flex; flex-direction: column; gap: 7px; }
 .flow-content-label { font-size: 11px; font-weight: 650; color: var(--ink-soft); }
+.flow-content-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.flow-content-prompt-btn { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; }
 .flow-description-block { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); display: flex; flex-direction: column; gap: 7px; }
 .flow-flowchart-card {
     flex: 1 1 auto; min-height: 0; padding: 13px 14px; border: 1px solid var(--line-strong);
@@ -246,7 +248,8 @@
 .flow-branch-row input { flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--card); font-size: 12px; }
 .flow-branch-del { width: 24px; height: 24px; flex: none; border-radius: 6px; color: var(--muted); font-size: 15px; }
 .flow-branch-del:hover { background: var(--red-soft); color: var(--red); }
-.flow-desc-input { width: 100%; min-height: 110px; padding: 8px 9px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--card); color: var(--ink); font: inherit; font-size: 12px; line-height: 1.5; resize: vertical; }
+.flow-desc-input { width: 100%; min-height: 160px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--paper); color: var(--ink); font: inherit; font-size: 12.5px; line-height: 1.55; resize: vertical; transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease; }
+.flow-desc-input:focus { outline: none; border-color: var(--coral); background: var(--card); box-shadow: 0 0 0 3px var(--coral-soft); }
 .flow-branch-card { padding: 8px; margin-bottom: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
 .flow-branch-card .flow-branch-row { margin-bottom: 6px; }
 .flow-branch-card .flow-desc-input { min-height: 76px; }

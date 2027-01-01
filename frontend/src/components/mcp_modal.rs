@@ -193,6 +193,15 @@ pub fn McpModal(
                         Icon { name: "sparkle", size: 14 }
                         span { {t("mcp.tab.auto")} }
                     }
+                    button {
+                        r#type: "button",
+                        role: "tab",
+                        class: if active_tab() == 2 { "edit-tab active" } else { "edit-tab" },
+                        aria_selected: if active_tab() == 2 { "true" } else { "false" },
+                        onclick: move |_| active_tab.set(2),
+                        Icon { name: "notes", size: 14 }
+                        span { {t("mcp.tab.context")} }
+                    }
                 }
 
                 if active_tab() == 0 {
@@ -709,6 +718,30 @@ pub fn McpModal(
                             }
                             p { class: "field-note mcp-agent-auth", {t("mcp.agent.auth_hint")} }
                         }
+                    }
+                }
+                if active_tab() == 2 {
+                    div { class: "mcp-context-page",
+                        h3 { class: "mcp-agent-title", {t("mcp.context.title")} }
+                        p { class: "mcp-agent-intro", {t("mcp.context.intro")} }
+                        div { class: "mcp-context-field",
+                            label { class: "field-label", r#for: "mcp-ai-context", {t("mcp.context.label")} }
+                            textarea {
+                                id: "mcp-ai-context",
+                                class: "mcp-context-textarea",
+                                maxlength: "8000",
+                                placeholder: t("mcp.context.placeholder"),
+                                value: "{agent_settings.ai_context}",
+                                oninput: move |event| {
+                                    let value = event.value();
+                                    let mut next = drafts();
+                                    next.agent.ai_context = value;
+                                    drafts.set(next);
+                                    on_edit.call(());
+                                },
+                            }
+                        }
+                        p { class: "field-note", {t("mcp.context.hint")} }
                     }
                 }
             if model_open() {

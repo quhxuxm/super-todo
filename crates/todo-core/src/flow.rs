@@ -658,6 +658,12 @@ pub enum FlowOutlineItem {
         node: FlowNode,
         branches: Vec<FlowOutlineBranch>,
     },
+    End {
+        node: FlowNode,
+    },
+    Start {
+        node: FlowNode,
+    },
 }
 
 /// Flattens the flow graph into the ordered outline rendered in the step list.
@@ -698,11 +704,14 @@ pub fn build_outline(flow: &TaskFlow) -> Vec<FlowOutlineItem> {
         seen.insert(node.id.clone());
         match node.node_type {
             FlowNodeType::Start => {
+                container.push(FlowOutlineItem::Start { node: node.clone() });
                 if let Some(edge) = flow.main_edge(&node.id, "out") {
                     walk(flow, &edge.to, container, path, seen, numbers, number);
                 }
             }
-            FlowNodeType::End => {}
+            FlowNodeType::End => {
+                container.push(FlowOutlineItem::End { node: node.clone() });
+            }
             FlowNodeType::Decision => {
                 let branches = node
                     .branches
@@ -811,6 +820,22 @@ pub fn describe_flow(flow: &TaskFlow) -> String {
                         ));
                     }
                 }
+                FlowOutlineItem::Start { node } => {
+                    let title = if node.title().is_empty() {
+                        crate::t("flow.node_type.start").to_string()
+                    } else {
+                        node.title().to_string()
+                    };
+                    lines.push(format!("{indent}{}", crate::t_args("flow.prompt.start", &[title])));
+                }
+                FlowOutlineItem::End { node } => {
+                    let title = if node.title().is_empty() {
+                        crate::t("flow.node_type.end").to_string()
+                    } else {
+                        node.title().to_string()
+                    };
+                    lines.push(format!("{indent}{}", crate::t_args("flow.prompt.end", &[title])));
+                }
                 FlowOutlineItem::Decision { node, branches } => {
                     lines.push(format!(
                         "{indent}{}",
@@ -828,10 +853,6 @@ pub fn describe_flow(flow: &TaskFlow) -> String {
                                 &[branch.branch.title().to_string()],
                             )
                         ));
-                        let bdetail = branch.branch.description.trim();
-                        if !bdetail.is_empty() {
-                            lines.push(format!("{indent}    {}", crate::t_args("flow.prompt.detail", &[bdetail.to_string()])));
-                        }
                         render(&branch.children, depth + 2, lines);
                     }
                 }
@@ -903,13 +924,12 @@ pub fn clean_flow(flow: &TaskFlow) -> Result<TaskFlow, String> {
                     return Err(crate::t("flow.error.duplicate_branch").to_string());
                 }
                 let name = clean_text(&branch.name, FLOW_NAME_MAX_CHARS);
-                let description = clean_text(&branch.description, FLOW_DETAIL_MAX_CHARS);
-                let (name, description) = if name.is_empty() {
-                    (description.chars().take(FLOW_NAME_MAX_CHARS).collect(), String::new())
+                let name = if name.is_empty() {
+                    clean_text(&branch.description, FLOW_NAME_MAX_CHARS)
                 } else {
-                    (name, description)
+                    name
                 };
-                clean.branches.push(FlowBranch { id: bid, name, description });
+                clean.branches.push(FlowBranch { id: bid, name, description: String::new() });
             }
             if clean.branches.is_empty() {
                 clean.branches.push(FlowBranch { id: "b1".into(), name: "default".into(), description: String::new() });
@@ -943,7 +963,9 @@ pub fn clean_flow(flow: &TaskFlow) -> Result<TaskFlow, String> {
             from: edge.from.clone(),
             port: edge.port.clone(),
             to: edge.to.clone(),
-            label: clean_text(&edge.label, FLOW_DESCRIPTION_MAX_CHARS),
+            // Connector labels are not user-editable: branch conditions live
+            // on the decision's branches, so any stored edge label is dropped.
+            label: String::new(),
             loop_edge: edge.loop_edge,
             bends: edge
                 .bends
@@ -1013,10 +1035,12 @@ mod tests {
     fn outline_contains_branches_and_loops() {
         let flow = sample();
         let outline = build_outline(&flow);
-        assert_eq!(outline.len(), 2);
-        let FlowOutlineItem::Decision { branches, .. } = &outline[1] else { panic!("expected decision") };
+        assert_eq!(outline.len(), 3);
+        assert!(matches!(outline[0], FlowOutlineItem::Start { .. }));
+        let FlowOutlineItem::Decision { branches, .. } = &outline[2] else { panic!("expected decision") };
         assert_eq!(branches.len(), 2);
         assert_eq!(branches[0].branch.name, "yes");
+        assert!(branches[0].children.iter().any(|item| matches!(item, FlowOutlineItem::End { .. })));
         assert_eq!(branches[1].children.len(), 1);
         let FlowOutlineItem::Step { loops, .. } = &branches[1].children[0] else { panic!("expected step") };
         assert_eq!(loops.len(), 1);
@@ -1126,7 +1150,8 @@ mod tests {
             ],
         };
         let outline = build_outline(&flow);
-        let FlowOutlineItem::Decision { branches, .. } = &outline[0] else {
+        assert!(matches!(outline[0], FlowOutlineItem::Start { .. }));
+        let FlowOutlineItem::Decision { branches, .. } = &outline[1] else {
             panic!("expected decision");
         };
         for branch in branches {

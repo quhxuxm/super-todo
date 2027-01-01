@@ -54,6 +54,8 @@ pub struct AgentPromptInput<'a> {
     pub notes_html: &'a str,
     /// The task flow's execution instructions (`TaskFlowRecord::ai_prompt`).
     pub instructions: &'a str,
+    /// Global AI context from settings, appended to every AI prompt.
+    pub general_context: &'a str,
 }
 
 /// Composes the task context template and the execution instructions into the
@@ -68,6 +70,12 @@ pub fn build_agent_prompt(input: &AgentPromptInput<'_>) -> String {
         input.project
     };
     let notes = plain_text_from_html(input.notes_html);
+    let general = input.general_context.trim();
+    let general_section = if general.is_empty() {
+        String::new()
+    } else {
+        t_args("ai.prompt.general_context", &[general.to_string()])
+    };
     t_args(
         "ai.prompt.context",
         &[
@@ -78,12 +86,17 @@ pub fn build_agent_prompt(input: &AgentPromptInput<'_>) -> String {
             risk.to_string(),
             notes,
             input.instructions.to_string(),
+            general_section,
         ],
     )
 }
 
 /// Resolves the task and project for a persisted run and builds its prompt.
-pub fn build_agent_prompt_for_run(snapshot: &AppSnapshot, run: &TaskAiRun) -> String {
+pub fn build_agent_prompt_for_run(
+    snapshot: &AppSnapshot,
+    run: &TaskAiRun,
+    general_context: &str,
+) -> String {
     let task = snapshot.todos.iter().find(|todo| todo.id == run.todo_id);
     let title = task.map(|todo| todo.title.as_str()).unwrap_or_default();
     let notes = task.map(|todo| todo.notes.as_str()).unwrap_or_default();
@@ -106,6 +119,7 @@ pub fn build_agent_prompt_for_run(snapshot: &AppSnapshot, run: &TaskAiRun) -> St
         risk,
         notes_html: notes,
         instructions: &run.prompt,
+        general_context,
     })
 }
 
@@ -171,8 +185,9 @@ mod tests {
             finished_at: None,
             dismissed: false,
         };
-        let prompt = build_agent_prompt_for_run(&snapshot, &run);
+        let prompt = build_agent_prompt_for_run(&snapshot, &run, "团队约定：结果用中文");
         assert!(prompt.contains("发布版本"));
+        assert!(prompt.contains("团队约定：结果用中文"));
         assert!(prompt.contains("研发"));
         assert!(prompt.contains("2027-01-02T09:00"));
         assert!(prompt.contains("先跑测试"));

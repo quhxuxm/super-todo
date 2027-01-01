@@ -42,6 +42,9 @@ struct StoredSettings {
     /// Legacy command template from earlier builds; migrated into `ai_agent`.
     #[serde(default)]
     ai_agent_command: Option<String>,
+    /// Extra context prepended to every AI agent execution prompt.
+    #[serde(default)]
+    ai_context: Option<String>,
     /// Application-level HTTP / SOCKS5 proxy.
     #[serde(default)]
     proxy: Option<ProxySettings>,
@@ -117,6 +120,9 @@ pub struct AiAgentSettings {
     pub agent: String,
     #[serde(default)]
     pub model: String,
+    /// Extra context included in every prompt sent to an AI agent.
+    #[serde(default)]
+    pub ai_context: String,
 }
 
 fn default_enabled() -> bool {
@@ -129,6 +135,7 @@ impl Default for AiAgentSettings {
             enabled: true,
             agent: String::new(),
             model: String::new(),
+            ai_context: String::new(),
         }
     }
 }
@@ -178,6 +185,7 @@ pub struct AppSettings {
     ai_agent_enabled: bool,
     ai_agent: String,
     ai_agent_model: String,
+    ai_context: String,
     proxy: ProxySettings,
     sync_baselines: std::collections::HashMap<String, SyncBaseline>,
 }
@@ -219,6 +227,7 @@ impl AppSettings {
                 .map(|model| model.trim().to_string())
                 .filter(|model| !model.is_empty())
                 .unwrap_or_default(),
+            ai_context: stored.ai_context.unwrap_or_default().trim().to_string(),
             proxy: stored.proxy.unwrap_or_default(),
             sync_baselines: stored.sync_baselines,
         }
@@ -233,6 +242,7 @@ impl AppSettings {
             enabled: self.ai_agent_enabled,
             agent: self.ai_agent.clone(),
             model: self.ai_agent_model.clone(),
+            ai_context: self.ai_context.clone(),
         }
     }
 
@@ -286,13 +296,16 @@ impl AppSettings {
         let previous_enabled = self.ai_agent_enabled;
         let previous_agent = self.ai_agent.clone();
         let previous_model = self.ai_agent_model.clone();
+        let previous_context = self.ai_context.clone();
         self.ai_agent_enabled = settings.enabled;
         self.ai_agent = agent;
         self.ai_agent_model = settings.model.trim().to_string();
+        self.ai_context = settings.ai_context.trim().to_string();
         if let Err(error) = self.persist() {
             self.ai_agent_enabled = previous_enabled;
             self.ai_agent = previous_agent;
             self.ai_agent_model = previous_model;
+            self.ai_context = previous_context;
             return Err(error);
         }
         Ok(())
@@ -325,6 +338,7 @@ impl AppSettings {
             ai_agent: Some(self.ai_agent.clone()),
             ai_agent_model: Some(self.ai_agent_model.clone()),
             ai_agent_command: None,
+            ai_context: Some(self.ai_context.clone()),
             proxy: Some(self.proxy.clone()),
             sync_baselines: self.sync_baselines.clone(),
         })
@@ -647,7 +661,8 @@ mod tests {
             AiAgentSettings {
                 enabled: true,
                 agent: String::new(),
-                model: String::new()
+                model: String::new(),
+                ai_context: String::new()
             }
         );
 
@@ -656,12 +671,14 @@ mod tests {
                 enabled: true,
                 agent: "unknown".into(),
                 model: String::new(),
+                ai_context: String::new(),
             })
             .is_err());
         let saved = AiAgentSettings {
             enabled: true,
             agent: "opencode".into(),
             model: "anthropic/claude-sonnet-4".into(),
+            ai_context: "Always answer in Chinese.".into(),
         };
         settings.set_ai_agent_settings(saved.clone()).unwrap();
         let reloaded = AppSettings::load(path);

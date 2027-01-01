@@ -315,6 +315,8 @@ pub struct AiAgentSettings {
     pub enabled: bool,
     pub agent: String,
     pub model: String,
+    #[serde(default)]
+    pub ai_context: String,
 }
 
 impl Default for AiAgentSettings {
@@ -323,6 +325,7 @@ impl Default for AiAgentSettings {
             enabled: true,
             agent: String::new(),
             model: String::new(),
+            ai_context: String::new(),
         }
     }
 }

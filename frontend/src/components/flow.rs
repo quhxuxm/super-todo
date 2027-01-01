@@ -14,7 +14,7 @@ use super_todo_core::{
     build_agent_prompt, next_flow_trigger_slot, AgentPromptInput, AiTrigger, FlowBranch, FlowEdge,
     FlowMode, FlowNode, FlowNodeType, FlowRepeat, TaskFlow, TaskFlowInput, TaskFlowRecord,
     FLOW_COORD_MAX, FLOW_COORD_MIN,
-    FLOW_DESCRIPTION_MAX_CHARS, FLOW_DETAIL_MAX_CHARS, FLOW_MAX_BRANCHES, FLOW_NAME_MAX_CHARS,
+    FLOW_DETAIL_MAX_CHARS, FLOW_MAX_BRANCHES, FLOW_NAME_MAX_CHARS,
     FLOW_TEXT_MAX_CHARS,
     FLOW_TRIGGER_INTERVAL_MAX_MINUTES, FLOW_TRIGGER_INTERVAL_MIN_MINUTES,
 };
@@ -197,6 +197,12 @@ fn commit_execution(
 pub fn FlowGroup(
     todo_id: i64,
     records: Signal<Vec<TaskFlowRecord>>,
+    task_title: String,
+    task_notes: String,
+    task_due: Option<String>,
+    task_risk: Option<String>,
+    project_name: String,
+    ai_context: String,
     on_save: EventHandler<TaskFlowInput>,
     on_delete: EventHandler<i64>,
     on_open_editor: EventHandler<(i64, Option<String>)>,
@@ -256,6 +262,12 @@ pub fn FlowGroup(
                             record: record.clone(),
                             records,
                             expanded_id,
+                            task_title: task_title.clone(),
+                            task_notes: task_notes.clone(),
+                            task_due: task_due.clone(),
+                            task_risk: task_risk.clone(),
+                            project_name: project_name.clone(),
+                            ai_context: ai_context.clone(),
                             on_save,
                             on_delete,
                             on_open_editor,
@@ -276,12 +288,19 @@ fn FlowExecutionCard(
     record: TaskFlowRecord,
     records: Signal<Vec<TaskFlowRecord>>,
     expanded_id: Signal<Option<i64>>,
+    task_title: String,
+    task_notes: String,
+    task_due: Option<String>,
+    task_risk: Option<String>,
+    project_name: String,
+    ai_context: String,
     on_save: EventHandler<TaskFlowInput>,
     on_delete: EventHandler<i64>,
     on_open_editor: EventHandler<(i64, Option<String>)>,
     on_run_flow: EventHandler<i64>,
 ) -> Element {
     let mut expanded = expanded_id;
+    let mut prompt_preview_open = use_signal(|| false);
     let record_id = record.id;
     let is_open = expanded_id() == Some(record_id);
     let record_name = record.name.clone();
@@ -289,6 +308,16 @@ fn FlowExecutionCard(
     let flow_mode = record.flow_mode;
     let description = record.description.clone();
     let prompt_empty = record.ai_prompt().is_empty();
+    let preview_prompt = build_agent_prompt(&AgentPromptInput {
+        trigger: AiTrigger::Flow,
+        title: &task_title,
+        project: &project_name,
+        due: task_due.as_deref(),
+        risk: task_risk.as_deref(),
+        notes_html: &task_notes,
+        instructions: &record.ai_prompt(),
+        general_context: &ai_context,
+    });
     let start_at = trigger.start_at.clone().unwrap_or_default();
     let interval = trigger
         .repeat
@@ -653,7 +682,16 @@ fn FlowExecutionCard(
                             }
                             div { class: "flow-content-block",
                                 if flow_mode == FlowMode::Description {
-                                    label { class: "flow-content-label", r#for: "{description_id}", {t("flow.description.label")} }
+                                    div { class: "flow-content-label-row",
+                                        label { class: "flow-content-label", r#for: "{description_id}", {t("flow.description.label")} }
+                                        button {
+                                            r#type: "button",
+                                            class: "flow-link flow-content-prompt-btn",
+                                            onclick: move |_| prompt_preview_open.set(true),
+                                            Icon { name: "sparkle", size: 13 }
+                                            span { {tr("查看 AI 任务描述", "View AI prompt")} }
+                                        }
+                                    }
                                     textarea {
                                         id: "{description_id}",
                                         class: "flow-description-input",
@@ -691,6 +729,51 @@ fn FlowExecutionCard(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if prompt_preview_open() {
+            div { class: "flow-prompt-overlay", role: "dialog", aria_label: tr("AI 任务描述", "AI prompt"),
+                div { class: "modal-backdrop", onclick: move |_| prompt_preview_open.set(false) }
+                div { class: "modal-card notes-viewer-card flow-prompt-card",
+                    div { class: "modal-head",
+                        div {
+                            div { class: "modal-eyebrow", "AI PROMPT" }
+                            h2 { class: "modal-title", {tr("AI 任务描述", "AI prompt")} }
+                        }
+                        button {
+                            class: "icon-btn modal-close",
+                            title: tr("关闭", "Close"),
+                            aria_label: tr("关闭", "Close"),
+                            onclick: move |_| prompt_preview_open.set(false),
+                            Icon { name: "close", size: 18 }
+                        }
+                    }
+                    div { class: "flow-prompt-body",
+                        pre { class: "flow-prompt-text", "{preview_prompt}" }
+                    }
+                    div { class: "rich-footer",
+                        span { class: "rich-count-wrap", {tr("实时根据当前内容生成", "Generated live from the current content")} }
+                        div { class: "rich-footer-actions",
+                            button {
+                                r#type: "button",
+                                class: "btn-secondary",
+                                onclick: move |_| {
+                                    let literal = serde_json::to_string(&preview_prompt).unwrap_or_default();
+                                    let _ = document::eval(&format!(
+                                        "navigator.clipboard?.writeText({literal});"
+                                    ));
+                                },
+                                {tr("复制", "Copy")}
+                            }
+                            button {
+                                r#type: "button",
+                                class: "btn-primary",
+                                onclick: move |_| prompt_preview_open.set(false),
+                                {tr("关闭", "Close")}
                             }
                         }
                     }
@@ -2174,6 +2257,12 @@ fn endpoint_drop_port(
                         })
                     })
                     .map(|branch| branch.id.clone())
+            } else if flow
+                .edges
+                .iter()
+                .any(|e| e.id != edge.id && e.from == target_id && e.port == "out")
+            {
+                None
             } else {
                 Some("out".to_string())
             }
@@ -2247,24 +2336,12 @@ fn connect_to_node(
         return false;
     }
     let mut next = draft();
-    let from_is_decision = next
+    let port_taken = next
         .flow
-        .node(&from_id)
-        .is_some_and(|node| node.node_type == FlowNodeType::Decision);
-    let branch_taken = from_is_decision
-        && next
-            .flow
-            .edges
-            .iter()
-            .any(|e| e.from == from_id && e.port == port);
-    if from_id != target_id
-        && !branch_taken
-        && !next
-            .flow
-            .edges
-            .iter()
-            .any(|e| e.from == from_id && e.port == port && e.to == target_id)
-    {
+        .edges
+        .iter()
+        .any(|e| e.from == from_id && e.port == port);
+    if from_id != target_id && !port_taken {
         let new_edge_id = uid("e");
         next.flow.edges.push(FlowEdge {
             id: new_edge_id.clone(),
@@ -2437,6 +2514,7 @@ pub fn FlowEditorModal(
     task_due: Option<String>,
     task_risk: Option<String>,
     project_name: String,
+    ai_context: String,
     on_save: EventHandler<TaskFlowInput>,
     on_close: EventHandler<()>,
 ) -> Element {
@@ -2494,6 +2572,7 @@ pub fn FlowEditorModal(
         risk: task_risk.as_deref(),
         notes_html: &task_notes,
         instructions: &current.ai_prompt(),
+        general_context: &ai_context,
     });
     let (vx, vy, vz) = view();
     let sel_node = selected_node();
@@ -3086,8 +3165,7 @@ pub fn FlowEditorModal(
                                             .and_then(|n| n.branches.iter().find(|b| b.id == edge.port))
                                             .map(|b| b.title().trim().to_string())
                                             .filter(|text| !text.is_empty());
-                                        let label = branch_label
-                                            .unwrap_or_else(|| edge.label.trim().to_string());
+                                        let label = branch_label.unwrap_or_default();
                                         let eid = edge.id.clone();
                                         let eid_dbl = edge.id.clone();
                                         let eid_ctx = edge.id.clone();
@@ -3343,7 +3421,12 @@ pub fn FlowEditorModal(
                                                         }
                                                     }
                                                 }
-                                            } else if show_out {
+                                            } else if show_out
+                                                && !flow
+                                                    .edges
+                                                    .iter()
+                                                    .any(|e| e.from == node.id && e.port == "out")
+                                            {
                                                 div {
                                                     class: "flow-port out",
                                                     title: t("flow.tool.connect"),
@@ -3573,11 +3656,8 @@ pub fn FlowEditorModal(
                                 }
                             } else if let Some(eid) = sel_edge {
                                 FlowEdgeInspector {
-                                    todo_id,
                                     eid,
-                                    draft,
                                     record: current.clone(),
-                                    on_save,
                                 }
                             } else {
                                 div { class: "flow-empty",
@@ -3841,26 +3921,6 @@ fn FlowNodeInspector(
                             "×"
                         }
                     }
-                    textarea {
-                        class: "flow-desc-input",
-                        maxlength: "{FLOW_DETAIL_MAX_CHARS}",
-                        value: "{branch.description}",
-                        oninput: {
-                            let id = id.clone();
-                            let bid = branch.id.clone();
-                            move |event| {
-                                let value = event.value();
-                                let bid = bid.clone();
-                                apply_mutation(todo_id, draft, &id, on_save, move |rec, nid| {
-                                    if let Some(node) = rec.flow.node_mut(nid) {
-                                        if let Some(b) = node.branches.iter_mut().find(|b| b.id == bid) {
-                                            b.description = live_text(&value, FLOW_DETAIL_MAX_CHARS);
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                    }
                 }
             }
             div { class: "flow-empty", {t("flow.node_branches_hint")} }
@@ -3870,95 +3930,15 @@ fn FlowNodeInspector(
 
 #[component]
 fn FlowEdgeInspector(
-    todo_id: i64,
     eid: String,
-    draft: Signal<TaskFlowRecord>,
     record: TaskFlowRecord,
-    on_save: EventHandler<TaskFlowInput>,
 ) -> Element {
     let Some(edge) = record.flow.edges.iter().find(|e| e.id == eid).cloned() else { return rsx! {}; };
     let from_desc = record.flow.node(&edge.from).map(node_title).unwrap_or_default();
     let to_desc = record.flow.node(&edge.to).map(node_title).unwrap_or_default();
-    let branch = record
-        .flow
-        .node(&edge.from)
-        .filter(|n| n.node_type == FlowNodeType::Decision)
-        .and_then(|n| n.branches.iter().find(|b| b.id == edge.port))
-        .map(|b| (edge.from.clone(), b.title().to_string(), b.description.clone()));
     rsx! {
         div { class: "flow-empty", style: "padding-top:0",
             b { "{from_desc}" } " → " b { "{to_desc}" }
-        }
-        if let Some((from_id, branch_description, branch_detail)) = branch.clone() {
-            div { class: "flow-field",
-                label { {t("flow.inspector.name")} }
-                input {
-                    r#type: "text",
-                    value: "{branch_description}",
-                    maxlength: "{FLOW_NAME_MAX_CHARS}",
-                    oninput: {
-                        let eid = eid.clone();
-                        let from_id = from_id.clone();
-                        let edge_port = edge.port.clone();
-                        move |event| {
-                            let value = event.value();
-                            let from_id = from_id.clone();
-                            let edge_port = edge_port.clone();
-                            apply_mutation(todo_id, draft, &eid, on_save, move |rec, _id| {
-                                if let Some(node) = rec.flow.node_mut(&from_id) {
-                                    if let Some(branch) = node.branches.iter_mut().find(|b| b.id == edge_port) {
-                                        branch.name = live_text(&value, FLOW_NAME_MAX_CHARS);
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-            div { class: "flow-field",
-                label { {t("flow.inspector.desc")} }
-                textarea {
-                    class: "flow-desc-input",
-                    maxlength: "{FLOW_DETAIL_MAX_CHARS}",
-                    value: "{branch_detail}",
-                    oninput: {
-                        let eid = eid.clone();
-                        let from_id = from_id.clone();
-                        let edge_port = edge.port.clone();
-                        move |event| {
-                            let value = event.value();
-                            let from_id = from_id.clone();
-                            let edge_port = edge_port.clone();
-                            apply_mutation(todo_id, draft, &eid, on_save, move |rec, _id| {
-                                if let Some(node) = rec.flow.node_mut(&from_id) {
-                                    if let Some(branch) = node.branches.iter_mut().find(|b| b.id == edge_port) {
-                                        branch.description = live_text(&value, FLOW_DETAIL_MAX_CHARS);
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-        } else {
-            div { class: "flow-field",
-                label { {t("flow.inspector.edge_label")} }
-                input {
-                    r#type: "text",
-                    value: "{edge.label}",
-                    oninput: {
-                        let eid = eid.clone();
-                        move |event| {
-                            let value = event.value();
-                            apply_mutation(todo_id, draft, &eid, on_save, move |rec, id| {
-                                if let Some(edge) = rec.flow.edges.iter_mut().find(|e| e.id == id) {
-                                    edge.label = live_text(&value, FLOW_DESCRIPTION_MAX_CHARS);
-                                }
-                            });
-                        }
-                    }
-                }
-            }
         }
     }
 }

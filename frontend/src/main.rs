@@ -2949,6 +2949,7 @@ fn App() -> Element {
                         on_delete_flow: delete_flow,
                         on_run_flow: run_flow,
                         on_save_progress: save_progress,
+                        ai_context: ai_agent_settings().ai_context.clone(),
                         rerunning_ai_run_id: rerunning_ai_runs().first().copied(),
                         on_rerun_ai: rerun_ai_run,
                         on_resolve_sync_conflict: resolve_sync_conflict,

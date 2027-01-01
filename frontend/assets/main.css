@@ -14460,6 +14460,11 @@ button.relation-chip:focus-visible {
 .mcp-agent-mode .edit-tabs {
     flex: none;
 }
+.mcp-context-page { padding: 4px 2px 8px; }
+.mcp-context-field { margin-top: 14px; }
+.mcp-context-textarea { width: 100%; min-height: 220px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--paper); color: var(--ink); font: inherit; font-size: 12.5px; line-height: 1.55; resize: vertical; transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease; }
+.mcp-context-textarea:focus { outline: none; border-color: var(--coral); background: var(--card); box-shadow: 0 0 0 3px var(--coral-soft); }
+.mcp-context-page .field-note { margin-top: 10px; }
 .mcp-agent-page {
     flex: 1;
     min-height: 0;

@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super_todo_core::{
     build_agent_prompt_for_run, due_flow_triggers, t, t_args, AiRunSource, AiRunStatus,
-    AiRunTarget, AiTrigger, AppSnapshot, TaskAiRun,
+    AiRunTarget, AiTrigger, AppSnapshot,
 };
 use super_todo_store::Database;
 use tauri::{AppHandle, Manager};
@@ -242,7 +242,11 @@ pub fn tick_state(state: &AppState) -> bool {
             {
                 if let Ok(claimed) = db.claim_ai_run(run.id, agent.id) {
                     changed = true;
-                    let prompt = build_agent_prompt_for_run(&snapshot, &claimed);
+                    let general_context = settings
+                        .as_ref()
+                        .map(|settings| settings.ai_context.as_str())
+                        .unwrap_or_default();
+                    let prompt = build_agent_prompt_for_run(&snapshot, &claimed, general_context);
                     jobs.push((claimed.id, claimed.todo_id, agent, prompt));
                 }
             }
