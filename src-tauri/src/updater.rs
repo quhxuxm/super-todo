@@ -298,29 +298,41 @@ pub async fn install_update(
             .await
             .map_err(|error| t_args("update.error.install", &[error.to_string()]))?;
         let saved_path = write_update_package(&target_dir, &file_name, &bytes)?;
-        // `tauri-plugin-updater` has no API for the Windows installer's
-        // working directory: `Update::install` extracts the package into
-        // `std::env::temp_dir()` (via `tempfile::tempdir()`) and launches it
-        // from there. Restricted Windows environments may deny writes or
-        // execution from the system temp folder, so scope the temp variables
-        // to the configured folder for the duration of the install call.
-        const TEMP_VARS: [&str; 3] = ["TMP", "TEMP", "TMPDIR"];
-        let originals: Vec<(&str, Option<std::ffi::OsString>)> = TEMP_VARS
-            .iter()
-            .map(|&name| (name, std::env::var_os(name)))
-            .collect();
-        for &name in &TEMP_VARS {
-            std::env::set_var(name, &target_dir);
-        }
+        #[cfg(windows)]
+        let install_result = {
+            // `tauri-plugin-updater` has no API for the Windows installer's
+            // working directory: `Update::install` extracts the package into
+            // `std::env::temp_dir()` (via `tempfile::tempdir()`) and launches it
+            // from there. Restricted Windows environments may deny writes or
+            // execution from the system temp folder, so scope the temp variables
+            // to the configured folder for the duration of the install call.
+            const TEMP_VARS: [&str; 3] = ["TMP", "TEMP", "TMPDIR"];
+            let originals: Vec<(&str, Option<std::ffi::OsString>)> = TEMP_VARS
+                .iter()
+                .map(|&name| (name, std::env::var_os(name)))
+                .collect();
+            for &name in &TEMP_VARS {
+                std::env::set_var(name, &target_dir);
+            }
+            let result = update
+                .install(&bytes)
+                .map_err(|error| t_args("update.error.install", &[error.to_string()]));
+            for (name, original) in originals {
+                match original {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+            result
+        };
+        // On macOS the plugin extracts into `std::env::temp_dir()` and renames
+        // the staged bundle over the running app. Pointing temp vars at the
+        // default storage root (inside the app bundle) makes the staged bundle
+        // a descendant of the app being replaced, which fails with EINVAL.
+        #[cfg(not(windows))]
         let install_result = update
             .install(&bytes)
             .map_err(|error| t_args("update.error.install", &[error.to_string()]));
-        for (name, original) in originals {
-            match original {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
-            }
-        }
         install_result?;
         Ok(UpdateInstallResult {
             saved_path: Some(saved_path.to_string_lossy().to_string()),

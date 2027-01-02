@@ -437,13 +437,76 @@ pub fn same_dir(left: &Path, right: &Path) -> bool {
     normalize_dir(left) == normalize_dir(right)
 }
 
-/// Default unified root: the folder containing the running executable.
+/// Default unified root: the writable platform app-data directory.
+///
+/// The executable directory cannot hold persistent data: Linux system packages
+/// install into `/usr/bin` (read-only), and macOS updates replace the whole
+/// `.app` bundle, deleting anything stored inside it.
 pub fn default_runtime_root(fallback: &Path) -> PathBuf {
+    normalize_dir(fallback)
+}
+
+/// Legacy unified root used by versions that stored data next to the running
+/// executable.
+pub fn legacy_runtime_root() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .filter(|dir| dir.is_dir())
-        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
+/// Copies data and node folders from the legacy executable-directory root into
+/// the new default root once, so upgrading does not lose the local database.
+pub fn migrate_legacy_runtime_root(
+    target_root: &Path,
+    legacy_root: Option<&Path>,
+    settings: &mut AppSettings,
+) -> Result<(), String> {
+    let Some(legacy_root) = legacy_root else {
+        return Ok(());
+    };
+    let legacy_root = normalize_dir(legacy_root);
+    let target_root = normalize_dir(target_root);
+    if same_dir(&legacy_root, &target_root) {
+        return Ok(());
+    }
+    let explicitly_set_to_legacy = settings
+        .runtime_root()
+        .is_some_and(|configured| same_dir(Path::new(configured), &legacy_root));
+    if explicitly_set_to_legacy {
+        settings.set_runtime_root(None)?;
+    } else if settings.runtime_root().is_some() {
+        return Ok(());
+    }
+    for folder in [DATA_DIR_NAME, NODE_DIR_NAME] {
+        let source = legacy_root.join(folder);
+        let destination = target_root.join(folder);
+        if !source.is_dir() {
+            continue;
+        }
+        fs::create_dir_all(&target_root).map_err(|error| {
+            t_args("storage.error.mkdir_failed", &[error.to_string()])
+        })?;
+        copy_missing_entries(&source, &destination)
+            .map_err(|error| t_args("storage.error.migrate_failed", &[error.to_string()]))?;
+        let _ = fs::remove_dir_all(&source);
+    }
+    Ok(())
+}
+
+fn copy_missing_entries(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_missing_entries(&source, &destination)?;
+        } else if !destination.exists() {
+            fs::copy(&source, &destination)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn data_dir(root: &Path) -> PathBuf {
@@ -850,5 +913,51 @@ mod tests {
         assert_eq!(reloaded.proxy_settings(), saved);
         // Restore global proxy state so other tests are unaffected.
         reloaded.set_proxy_settings(ProxySettings::default()).unwrap();
+    }
+    #[test]
+    fn default_root_is_app_data_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let fallback = dir.path().join("app-data");
+        assert_eq!(default_runtime_root(&fallback), normalize_dir(&fallback));
+    }
+
+    #[test]
+    fn migrates_legacy_executable_directory_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("usr-bin");
+        let target = dir.path().join("app-data");
+        std::fs::create_dir_all(data_dir(&legacy).join("repos")).unwrap();
+        std::fs::write(data_dir(&legacy).join("repos/keep.db"), b"data").unwrap();
+        std::fs::create_dir_all(node_dir(&legacy)).unwrap();
+        std::fs::write(node_dir(&legacy).join("node"), b"bin").unwrap();
+
+        let mut settings = AppSettings::load(AppSettings::config_path(&target));
+        settings
+            .set_runtime_root(Some(legacy.to_string_lossy().to_string()))
+            .unwrap();
+        migrate_legacy_runtime_root(&target, Some(&legacy), &mut settings).unwrap();
+
+        assert!(settings.runtime_root().is_none());
+        assert_eq!(std::fs::read(data_dir(&target).join("repos/keep.db")).unwrap(), b"data");
+        assert_eq!(std::fs::read(node_dir(&target).join("node")).unwrap(), b"bin");
+        assert!(!data_dir(&legacy).exists());
+        assert!(!node_dir(&legacy).exists());
+    }
+
+    #[test]
+    fn custom_runtime_root_is_never_overwritten_by_legacy_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy");
+        let target = dir.path().join("target");
+        let custom = dir.path().join("custom");
+        std::fs::create_dir_all(data_dir(&legacy)).unwrap();
+        std::fs::write(data_dir(&legacy).join("super-todo.db"), b"old").unwrap();
+        let mut settings = AppSettings::load(AppSettings::config_path(&target));
+        settings
+            .set_runtime_root(Some(custom.to_string_lossy().to_string()))
+            .unwrap();
+        migrate_legacy_runtime_root(&target, Some(&legacy), &mut settings).unwrap();
+        assert!(data_dir(&legacy).join("super-todo.db").exists());
+        assert!(!data_dir(&target).join("super-todo.db").exists());
     }
 }

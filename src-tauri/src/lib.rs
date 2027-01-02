@@ -1734,6 +1734,15 @@ pub fn run() {
             std::fs::create_dir_all(&config_dir)?;
             let mut settings =
                 storage::AppSettings::load(storage::AppSettings::config_path(&config_dir));
+            #[cfg(desktop)]
+            let legacy_root = storage::legacy_runtime_root();
+            #[cfg(desktop)]
+            storage::migrate_legacy_runtime_root(
+                &default_data_dir,
+                legacy_root.as_deref(),
+                &mut settings,
+            )
+            .map_err(std::io::Error::other)?;
             if let Err(error) = proxy::configure(&settings.proxy_settings()) {
                 eprintln!("[super-todo] invalid proxy settings ignored: {error}");
             }
