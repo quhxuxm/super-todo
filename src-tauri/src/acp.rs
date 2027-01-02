@@ -379,6 +379,9 @@ fn is_system_cmd_shell(exec: &str, candidate: &Path) -> bool {
 /// added to the Windows user PATH).
 fn extra_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    if let Some(prefix) = npm_global_prefix() {
+        dirs.push(npm_global_bin_dir(&prefix));
+    }
     if let Some(node_bin) = portable_node_bin_dir() {
         if node_bin.is_dir() {
             dirs.push(node_bin.clone());
@@ -614,8 +617,11 @@ pub fn detect() -> Vec<AgentInfo> {
             path: path.map(|path| path.to_string_lossy().to_string()),
             launch_command: launch_command(item),
             cli_command: cli_command_name(item).map(str::to_string),
-            install_command: item.install.map(str::to_string),
-            uninstall_command: item.install.and_then(uninstall_command_for),
+            install_command: item.install.map(with_npm_prefix),
+            uninstall_command: item
+                .install
+                .and_then(uninstall_command_for)
+                .map(|command| with_npm_prefix(&command)),
             setup_zh: item.setup_zh.to_string(),
             setup_en: item.setup_en.to_string(),
             docs_url: item.docs.to_string(),
@@ -1116,6 +1122,24 @@ fn portable_node_bin_dir() -> Option<PathBuf> {
     portable_node_dir().map(node_bin_dir)
 }
 
+/// User-writable npm global prefix used by one-click installs. System npm
+/// defaults to `/usr/local/lib/node_modules` on Linux/macOS, which requires
+/// root; installing into the app's runtime root avoids that.
+fn npm_global_prefix() -> Option<PathBuf> {
+    if let Some(root) = crate::storage::active_runtime_root() {
+        return Some(root.join("npm-global"));
+    }
+    legacy_portable_node_dir().map(|dir| dir.with_file_name("npm-global"))
+}
+
+fn npm_global_bin_dir(prefix: &Path) -> PathBuf {
+    if cfg!(windows) {
+        prefix.to_path_buf()
+    } else {
+        prefix.join("bin")
+    }
+}
+
 fn has_portable_npm(dir: &Path) -> bool {
     let bin = if cfg!(windows) { dir.to_path_buf() } else { dir.join("bin") };
     if cfg!(windows) {
@@ -1476,6 +1500,41 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+#[cfg(windows)]
+fn shell_quote_arg(value: &str) -> String {
+    format!("\"{value}\"")
+}
+
+#[cfg(not(windows))]
+fn shell_quote_arg(value: &str) -> String {
+    shell_quote(value)
+}
+
+/// Points npm global install/uninstall commands at the app's user-writable
+/// prefix so they work without administrator privileges.
+fn with_npm_prefix(command: &str) -> String {
+    if !install_command_needs_npm(command) {
+        return command.to_string();
+    }
+    let Some(prefix) = npm_global_prefix() else {
+        return command.to_string();
+    };
+    format!(
+        "{command} --prefix {}",
+        shell_quote_arg(&prefix.to_string_lossy())
+    )
+}
+
+fn effective_install_command(command: &str) -> Result<String, String> {
+    if install_command_needs_npm(command) {
+        if let Some(prefix) = npm_global_prefix() {
+            fs::create_dir_all(&prefix)
+                .map_err(|error| t_args("mcp.agent.install_failed", &[error.to_string()]))?;
+        }
+    }
+    Ok(with_npm_prefix(command))
+}
+
 struct InstallOutput {
     success: bool,
     stdout: String,
@@ -1676,6 +1735,7 @@ pub fn uninstall_agent(spec_id: &str) -> Result<String, String> {
     if install_command_needs_npm(&command) {
         ensure_npm()?;
     }
+    let command = effective_install_command(&command)?;
     let output = run_install_command(&command)?;
     if !output.success {
         return Err(t_args(
@@ -1713,7 +1773,8 @@ pub fn install_agent(spec_id: &str) -> Result<String, String> {
     if install_command_needs_npm(install) {
         ensure_npm()?;
     }
-    let output = run_install_command(install)?;
+    let command = effective_install_command(install)?;
+    let output = run_install_command(&command)?;
     if !output.success {
         let detail = [output.stderr.trim(), output.stdout.trim()]
             .into_iter()
@@ -2156,6 +2217,23 @@ mod tests {
         assert!(install_command_needs_npm("npm install -g foo"));
         assert!(!install_command_needs_npm("pip install foo"));
         assert!(!install_command_needs_npm("curl -fsSL https://example.com | sh"));
+    }
+
+    #[test]
+    fn npm_installs_target_user_writable_prefix() {
+        let command = with_npm_prefix("npm i -g @tencent-ai/codebuddy-code");
+        let uninstall = uninstall_command_for("npm i -g @tencent-ai/codebuddy-code").unwrap();
+        let uninstall = with_npm_prefix(&uninstall);
+        assert!(uninstall.starts_with("npm uninstall -g @tencent-ai/codebuddy-code --prefix "));
+        assert_eq!(
+            with_npm_prefix("curl -fsSL https://example.com | sh"),
+            "curl -fsSL https://example.com | sh"
+        );
+        if let Some(prefix) = npm_global_prefix() {
+            assert!(command.contains("--prefix"));
+            assert!(command.contains(&prefix.to_string_lossy().to_string()));
+            assert!(extra_search_dirs().contains(&npm_global_bin_dir(&prefix)));
+        }
     }
 
     #[test]
