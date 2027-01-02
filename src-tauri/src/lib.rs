@@ -1792,6 +1792,15 @@ pub fn run() {
             migrate_legacy_ai_context(&mut database, &mut settings)
                 .map_err(std::io::Error::other)?;
             let database = Arc::new(Mutex::new(database));
+            #[cfg(desktop)]
+            if let Ok(mut db) = database.lock() {
+                if let Err(error) = ai_actions::fail_orphaned_runs(
+                    &mut db,
+                    &super_todo_core::t("ai.error.interrupted"),
+                ) {
+                    eprintln!("[super-todo] could not clean up interrupted AI runs: {error}");
+                }
+            }
             if remove_legacy_main {
                 storage::remove_database_files(&storage::db_file(&data_dir));
             }

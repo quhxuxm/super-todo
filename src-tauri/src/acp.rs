@@ -701,6 +701,60 @@ fn initialize_request() -> InitializeRequest {
     InitializeRequest::new(ProtocolVersion::V1).client_capabilities(client_capabilities())
 }
 
+pub const AI_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub const AI_MAX_RUN_DURATION: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// Timeout policy for one ACP session. `idle_timeout` resets whenever the
+/// agent sends any session update (text, tool call, progress, etc.) or asks
+/// for permission, so long tasks with continuous progress are never cut off.
+/// `max_duration` is the absolute ceiling that guards against hung sessions.
+#[derive(Debug, Clone, Copy)]
+pub struct RunLimits {
+    pub idle_timeout: Duration,
+    pub max_duration: Duration,
+}
+
+impl Default for RunLimits {
+    fn default() -> Self {
+        Self {
+            idle_timeout: AI_IDLE_TIMEOUT,
+            max_duration: AI_MAX_RUN_DURATION,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunTimeout {
+    Idle,
+    MaxDuration,
+}
+
+type ActivityDeadline = Arc<Mutex<tokio::time::Instant>>;
+
+fn touch_activity(deadline: &ActivityDeadline, idle_timeout: Duration) {
+    if let Ok(mut slot) = deadline.lock() {
+        *slot = tokio::time::Instant::now() + idle_timeout;
+    }
+}
+
+async fn session_watchdog(
+    idle_deadline: ActivityDeadline,
+    max_duration: Duration,
+) -> RunTimeout {
+    let hard_deadline = tokio::time::Instant::now() + max_duration;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= hard_deadline {
+            return RunTimeout::MaxDuration;
+        }
+        let idle = *idle_deadline.lock().unwrap_or_else(|error| error.into_inner());
+        if now >= idle {
+            return RunTimeout::Idle;
+        }
+        tokio::time::sleep(idle.min(hard_deadline) - now).await;
+    }
+}
+
 /// Runs an ACP session against `spec_id`: initialize -> session/new ->
 /// optional model config -> prompt, collecting streamed agent text.
 async fn run_session(
@@ -708,7 +762,7 @@ async fn run_session(
     model: &str,
     prompt: &str,
     cwd: &Path,
-    timeout: Duration,
+    limits: RunLimits,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<AcpOutcome, String> {
     let exec = executable_path(spec)
@@ -722,50 +776,57 @@ async fn run_session(
     let output_for_notification = Arc::clone(&output);
     let cancel_for_permission = cancel.clone();
     let cancel_for_session = cancel.clone();
+    let idle_deadline: ActivityDeadline =
+        Arc::new(Mutex::new(tokio::time::Instant::now() + limits.idle_timeout));
+    let idle_for_notification = Arc::clone(&idle_deadline);
+    let idle_for_permission = Arc::clone(&idle_deadline);
+    let idle_for_watchdog = Arc::clone(&idle_deadline);
+    let idle_timeout = limits.idle_timeout;
 
-    let result = tokio::time::timeout(timeout, async {
-        Client
-            .v1()
-            .on_receive_notification(
-                async move |notification: SessionNotification, _cx| {
-                    if let SessionUpdate::AgentMessageChunk(chunk) = &notification.update {
-                        if let Some(text) = text_from_chunk(chunk) {
-                            if let Ok(mut buffer) = output_for_notification.lock() {
-                                buffer.push_str(&text);
-                            }
+    let session = Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                touch_activity(&idle_for_notification, idle_timeout);
+                if let SessionUpdate::AgentMessageChunk(chunk) = &notification.update {
+                    if let Some(text) = text_from_chunk(chunk) {
+                        if let Ok(mut buffer) = output_for_notification.lock() {
+                            buffer.push_str(&text);
                         }
                     }
-                    Ok(())
-                },
-                agent_client_protocol::on_receive_notification!(),
-            )
-            .on_receive_request(
-                async move |request: RequestPermissionRequest, responder, _connection| {
-                    let cancelled = cancel_for_permission
-                        .as_ref()
-                        .is_some_and(|flag| flag.load(Ordering::SeqCst));
-                    let allow = if cancelled {
-                        None
-                    } else {
-                        [PermissionOptionKind::AllowOnce, PermissionOptionKind::AllowAlways]
-                            .iter()
-                            .find_map(|kind| {
-                                request
-                                    .options
-                                    .iter()
-                                    .find(|option| option.kind == *kind)
-                                    .map(|option| option.option_id.clone())
-                            })
-                    };
-                    let outcome = match allow {
-                        Some(id) => RequestPermissionOutcome::Selected(
-                            SelectedPermissionOutcome::new(id),
-                        ),
-                        None => RequestPermissionOutcome::Cancelled,
-                    };
-                    responder.respond(RequestPermissionResponse::new(outcome))
-                },
-                agent_client_protocol::on_receive_request!(),
+                }
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |request: RequestPermissionRequest, responder, _connection| {
+                touch_activity(&idle_for_permission, idle_timeout);
+                let cancelled = cancel_for_permission
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst));
+                let allow = if cancelled {
+                    None
+                } else {
+                    [PermissionOptionKind::AllowOnce, PermissionOptionKind::AllowAlways]
+                        .iter()
+                        .find_map(|kind| {
+                            request
+                                .options
+                                .iter()
+                                .find(|option| option.kind == *kind)
+                                .map(|option| option.option_id.clone())
+                        })
+                };
+                let outcome = match allow {
+                    Some(id) => {
+                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id))
+                    }
+                    None => RequestPermissionOutcome::Cancelled,
+                };
+                responder.respond(RequestPermissionResponse::new(outcome))
+            },
+            agent_client_protocol::on_receive_request!(),
             )
             .connect_with(agent, |connection: ConnectionTo<agent_client_protocol::Agent>| async move {
                 let _init = connection
@@ -823,15 +884,19 @@ async fn run_session(
                     .await?;
 
                 Ok(response)
-            })
-            .await
-            .map_err(acp_error)
-    })
-    .await;
+            });
+
+    let watchdog = session_watchdog(idle_for_watchdog, limits.max_duration);
+    let result = tokio::select! {
+        result = session => result.map_err(acp_error),
+        timeout_kind = watchdog => Err(match timeout_kind {
+            RunTimeout::Idle | RunTimeout::MaxDuration => t("ai.error.timeout").to_string(),
+        }),
+    };
 
     let text = output.lock().map(|buffer| buffer.clone()).unwrap_or_default();
     match result {
-        Ok(Ok(response)) => {
+        Ok(response) => {
             if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst))
                 || response.stop_reason == agent_client_protocol::v1::schema::StopReason::Cancelled
             {
@@ -847,14 +912,9 @@ async fn run_session(
                 succeeded: true,
             })
         }
-        Ok(Err(error)) => Ok(AcpOutcome {
+        Err(error) => Ok(AcpOutcome {
             output: text,
             error,
-            succeeded: false,
-        }),
-        Err(_) => Ok(AcpOutcome {
-            output: text,
-            error: super_todo_core::t("ai.error.timeout").to_string(),
             succeeded: false,
         }),
     }
@@ -2076,7 +2136,7 @@ pub async fn run_prompt(
     model: &str,
     prompt: &str,
     cwd: &Path,
-    timeout: Duration,
+    limits: RunLimits,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<AcpOutcome, String> {
     let Some(spec) = spec(spec_id) else {
@@ -2089,7 +2149,7 @@ pub async fn run_prompt(
     if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return Ok(AcpOutcome::default());
     }
-    run_session(spec, model, prompt, cwd, timeout, cancel).await
+    run_session(spec, model, prompt, cwd, limits, cancel).await
 }
 
 #[cfg(test)]
@@ -2305,5 +2365,47 @@ mod tests {
                 assert!(dirs.contains(&home.join("Library").join("pnpm")));
             }
         }
+    }
+
+    #[test]
+    fn watchdog_extends_on_activity_until_hard_cap() {
+        tauri::async_runtime::block_on(async {
+            let idle_timeout = Duration::from_millis(120);
+            let idle_deadline: ActivityDeadline =
+                Arc::new(Mutex::new(tokio::time::Instant::now() + idle_timeout));
+            let toucher = Arc::clone(&idle_deadline);
+            let touched = Arc::new(AtomicBool::new(false));
+            let touched_flag = Arc::clone(&touched);
+            let pinger = tokio::spawn(async move {
+                for _ in 0..6 {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    touch_activity(&toucher, idle_timeout);
+                    touched_flag.store(true, Ordering::SeqCst);
+                }
+            });
+            let kind = session_watchdog(idle_deadline, Duration::from_secs(10)).await;
+            pinger.abort();
+            assert!(touched.load(Ordering::SeqCst));
+            assert_eq!(kind, RunTimeout::Idle);
+        });
+    }
+
+    #[test]
+    fn watchdog_stops_at_absolute_max_duration() {
+        tauri::async_runtime::block_on(async {
+            let idle_timeout = Duration::from_secs(10);
+            let idle_deadline: ActivityDeadline =
+                Arc::new(Mutex::new(tokio::time::Instant::now() + idle_timeout));
+            let toucher = Arc::clone(&idle_deadline);
+            let pinger = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    touch_activity(&toucher, idle_timeout);
+                }
+            });
+            let kind = session_watchdog(idle_deadline, Duration::from_millis(120)).await;
+            pinger.abort();
+            assert_eq!(kind, RunTimeout::MaxDuration);
+        });
     }
 }

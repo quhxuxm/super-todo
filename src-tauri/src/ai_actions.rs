@@ -18,13 +18,13 @@ use super_todo_core::{
 use super_todo_store::Database;
 use tauri::{AppHandle, Manager};
 
-use crate::acp::{self, AcpSpec};
+use crate::acp::{self, AcpSpec, RunLimits};
 use crate::notifications;
 use crate::storage::ModelOption;
 use crate::AppState;
 
 const TICK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
-const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const STALE_GRACE: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 const MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 const MAX_DISPATCH_PER_TICK: usize = 4;
 
@@ -164,7 +164,8 @@ pub fn tick_state(state: &AppState) -> bool {
         let Ok(mut snapshot) = db.snapshot() else {
             return false;
         };
-        let stale_cutoff = now_ms() - COMMAND_TIMEOUT.as_millis() as i64 - 30_000;
+        let stale_cutoff =
+            now_ms() - (RunLimits::default().max_duration + STALE_GRACE).as_millis() as i64;
         for run_id in stale_running_run_ids(&snapshot, stale_cutoff) {
             if db
                 .finish_ai_run(
@@ -359,7 +360,7 @@ fn spawn_worker(
                 &model,
                 &prompt,
                 &std::env::temp_dir(),
-                COMMAND_TIMEOUT,
+                RunLimits::default(),
                 Some(Arc::clone(&control.cancel)),
             ));
             let outcome = match outcome {
@@ -437,6 +438,26 @@ fn spawn_worker(
             stamp_changes(&data_dir);
         })
         .ok();
+}
+
+/// Marks runs left `Running` by a previous app process as failed so they do
+/// not remain stuck in the UI after a restart or automatic update.
+pub fn fail_orphaned_runs(db: &mut Database, error: &str) -> Result<(), String> {
+    let snapshot = db.snapshot()?;
+    for run in snapshot
+        .ai_runs
+        .iter()
+        .filter(|run| run.status == AiRunStatus::Running)
+    {
+        db.finish_ai_run(
+            run.id,
+            AiRunStatus::Failed,
+            String::new(),
+            error.to_string(),
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 fn stale_running_run_ids(snapshot: &AppSnapshot, cutoff_ms: i64) -> Vec<i64> {
