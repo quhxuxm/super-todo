@@ -15026,9 +15026,19 @@ button.relation-chip:focus-visible {
 /* ACP agent directory: searchable list + setup details panel */
 .settings-panel:has(.mcp-modal.mcp-agent-mode) {
     overflow: hidden;
+    display: flex;
+    flex-direction: column;
+}
+.settings-panel:has(.mcp-modal.mcp-agent-mode) .modal-overlay,
+.settings-panel:has(.mcp-modal.mcp-agent-mode) .modal-card {
+    flex: 1;
+    min-height: 0;
+    display: flex !important;
+    flex-direction: column;
 }
 .mcp-modal.mcp-agent-mode {
-    height: 100%;
+    flex: 1;
+    height: auto;
     min-height: 0;
     display: flex;
     flex-direction: column;
@@ -15038,9 +15048,9 @@ button.relation-chip:focus-visible {
 .mcp-agent-mode .edit-tabs {
     flex: none;
 }
-.mcp-context-page { padding: 4px 2px 8px; }
-.mcp-context-field { margin-top: 14px; }
-.mcp-context-textarea { width: 100%; height: 220px; min-height: 220px; max-height: 220px; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--paper); color: var(--ink); font: inherit; font-size: 12.5px; line-height: 1.55; resize: none; overflow-y: auto; transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease; }
+.mcp-context-page { flex: 1; min-height: 0; display: flex; flex-direction: column; box-sizing: border-box; padding: 4px 2px 8px; }
+.mcp-context-field { flex: 1; min-height: 220px; display: flex; flex-direction: column; margin-top: 14px; }
+.mcp-context-textarea { flex: 1; width: 100%; min-height: 220px; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--paper); color: var(--ink); font: inherit; font-size: 12.5px; line-height: 1.55; resize: none; overflow-y: auto; transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease; }
 .mcp-context-textarea:focus { outline: none; border-color: var(--coral); background: var(--card); box-shadow: 0 0 0 3px var(--coral-soft); }
 .mcp-context-page .field-note { margin-top: 10px; }
 .mcp-agent-page {
@@ -15721,6 +15731,14 @@ button.relation-chip:focus-visible {
 
 @media (max-width: 860px) {
     /* Narrow windows: single column that scrolls with the settings panel. */
+    .settings-panel:has(.mcp-modal.mcp-agent-mode) {
+        overflow-y: auto;
+        display: block;
+    }
+    .settings-panel:has(.mcp-modal.mcp-agent-mode) .modal-overlay,
+    .settings-panel:has(.mcp-modal.mcp-agent-mode) .modal-card {
+        display: block !important;
+    }
     .mcp-modal.mcp-agent-mode {
         height: auto;
         display: block;
@@ -15762,5 +15780,14 @@ button.relation-chip:focus-visible {
     }
     .mcp-agent-auth {
         text-align: left;
+    }
+    .mcp-context-page {
+        display: block;
+    }
+    .mcp-context-field {
+        display: block;
+    }
+    .mcp-context-textarea {
+        height: 220px;
     }
 }

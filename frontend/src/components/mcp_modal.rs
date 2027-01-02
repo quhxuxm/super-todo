@@ -167,10 +167,10 @@ pub fn McpModal(
         });
     };
 
-    let root_class = if active_tab() == 1 {
-        "settings-tab-content mcp-modal mcp-agent-mode"
-    } else {
+    let root_class = if active_tab() == 0 {
         "settings-tab-content mcp-modal"
+    } else {
+        "settings-tab-content mcp-modal mcp-agent-mode"
     };
 
     rsx! {
