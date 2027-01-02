@@ -134,14 +134,14 @@ pub struct FlowNode {
 
 impl FlowNode {
     pub fn new(id: impl Into<String>, node_type: FlowNodeType, description: impl Into<String>, x: f32, y: f32) -> Self {
-        let (name, detail) = match node_type {
-            FlowNodeType::Start | FlowNodeType::End => (String::new(), String::new()),
-            _ => (description.into(), String::new()),
+        let detail = match node_type {
+            FlowNodeType::Start | FlowNodeType::End => String::new(),
+            _ => description.into(),
         };
         Self {
             id: id.into(),
             node_type,
-            name,
+            name: String::new(),
             description: detail,
             done: false,
             x,
@@ -1071,7 +1071,7 @@ pub fn clean_flow(flow: &TaskFlow) -> Result<TaskFlow, String> {
 /// A minimal flow with one step between start and end, used when the first
 /// step is added to a task that had no flow yet.
 pub fn starter_flow(description: &str, node_id: &str) -> TaskFlow {
-    let desc = clean_text(description, FLOW_DESCRIPTION_MAX_CHARS);
+    let desc = description.trim().to_string();
     let step_id = if node_id.trim().is_empty() { "s1".to_string() } else { clean_id(node_id, "s1") };
     TaskFlow {
         nodes: vec![
@@ -1398,8 +1398,10 @@ mod tests {
     fn clean_flow_merges_legacy_name_and_description_into_description() {
         let mut flow = starter_flow("first", "s1");
         flow.node_mut("start").unwrap().description = crate::t("flow.node_type.start").to_string();
+        flow.node_mut("s1").unwrap().name = "first".into();
         flow.node_mut("s1").unwrap().description = "detailed instructions".into();
-        let mut decision = FlowNode::new("d1", FlowNodeType::Decision, "need more?", 500.0, 232.0);
+        let mut decision = FlowNode::new("d1", FlowNodeType::Decision, "", 500.0, 232.0);
+        decision.name = "need more?".into();
         decision.description = "<p>extra detail</p>".into();
         decision.branches = vec![FlowBranch { id: "b1".into(), name: String::new(), description: "yes".into() }];
         flow.nodes.push(decision);
@@ -1422,7 +1424,7 @@ mod tests {
     #[test]
     fn describe_flow_includes_name_and_detail() {
         let mut flow = sample();
-        flow.node_mut("s1").unwrap().description = "detailed instructions".into();
+        flow.node_mut("s1").unwrap().description = "first\ndetailed instructions".into();
         let text = describe_flow(&flow);
         assert!(text.contains("first"));
         assert!(text.contains("detailed instructions"));

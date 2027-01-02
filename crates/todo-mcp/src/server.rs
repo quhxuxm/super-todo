@@ -1216,7 +1216,8 @@ impl TodoMcpServer {
                     if trimmed.is_empty() {
                         return Err("step description must not be empty".to_string());
                     }
-                    node.name = trimmed.to_string();
+                    node.name.clear();
+                    node.description = trimmed.to_string();
                 }
             }
             save_flow_record(db, &record)
@@ -1374,7 +1375,6 @@ mod tests {
         let mut record = load_flow_record(&mut db, todo_id).unwrap();
         record.flow_mode = FlowMode::Flow;
         record.flow = starter_flow("step", "s1");
-        record.flow.nodes[1].name.clear();
         record.flow.nodes[1].description = format!("<p>{}</p>", "说".repeat(NOTES_MAX_CHARS));
         assert!(save_flow_record(&mut db, &record).is_ok());
 
@@ -1383,5 +1383,56 @@ mod tests {
         assert!(err.contains(&NOTES_MAX_CHARS.to_string()), "unexpected error: {err}");
         drop(db);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_never_truncate_step_description_to_80() {
+        let path = std::env::temp_dir().join(format!("mcp-flow-tools-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut db = Database::open(&path).unwrap();
+        let todo_id = db.create_todo(CreateTodoInput {
+            title: "long step".into(),
+            notes: String::new(),
+            priority: Priority::Medium,
+            due_date: None,
+            risk_date: None,
+            external: false,
+            list_id: 1,
+        }).unwrap().todos[0].id;
+        let server = TodoMcpServer {
+            db: std::sync::Arc::new(Mutex::new(db)),
+            signal_path: PathBuf::new(),
+            tool_router: TodoMcpServer::tool_router(),
+        };
+
+        let long = "说".repeat(200);
+        let created = server.create_step(Parameters(CreateStepArgs {
+            task_id: todo_id,
+            description: long.clone(),
+            decision_id: None,
+            branch_id: None,
+        })).await.unwrap();
+        assert_eq!(created.is_error, Some(false));
+        let record = server.mutate(|db| Ok(load_flow_record(db, todo_id).unwrap())).unwrap();
+        let step = record.flow.step_nodes().next().unwrap();
+        assert_eq!(step.description, long);
+        assert_eq!(step.name, "");
+
+        let max = "说".repeat(NOTES_MAX_CHARS);
+        let updated = server.update_step(Parameters(UpdateStepArgs {
+            task_id: todo_id,
+            node_id: step.id.clone(),
+            description: Some(max.clone()),
+        })).await.unwrap();
+        assert_eq!(updated.is_error, Some(false));
+        let record = server.mutate(|db| Ok(load_flow_record(db, todo_id).unwrap())).unwrap();
+        assert_eq!(record.flow.node(&step.id).unwrap().description, max);
+
+        let rejected = server.update_step(Parameters(UpdateStepArgs {
+            task_id: todo_id,
+            node_id: step.id.clone(),
+            description: Some(format!("{max}extra")),
+        })).await;
+        assert!(rejected.is_err(), "oversized description must be rejected");
     }
 }
