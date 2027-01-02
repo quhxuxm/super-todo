@@ -1350,3 +1350,38 @@ impl TodoMcpServer {
     instructions = "Manage Super Todo projects, tasks, prerequisites, task flows and AI runs. Use get_task_flow/update_task_flow for flow mode and description, set_flow_trigger for scheduled AI runs, and create_step/update_step/delete_step for flowchart steps. All dates use YYYY-MM-DDTHH:MM local time. Use list_ai_actions to find triggered AI action requests, claim one, then complete_ai_action with the result. Read tools are safe to call freely; write tools immediately affect the desktop app's data."
 )]
 impl ServerHandler for TodoMcpServer {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super_todo_core::NOTES_MAX_CHARS;
+
+    #[test]
+    fn mcp_step_description_uses_same_limit_as_ui() {
+        let path = std::env::temp_dir().join(format!("mcp-flow-limit-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut db = Database::open(&path).unwrap();
+        let snapshot = db.create_todo(CreateTodoInput {
+            title: "flow limit".into(),
+            notes: String::new(),
+            priority: Priority::Medium,
+            due_date: None,
+            risk_date: None,
+            external: false,
+            list_id: 1,
+        }).unwrap();
+        let todo_id = snapshot.todos[0].id;
+        let mut record = load_flow_record(&mut db, todo_id).unwrap();
+        record.flow_mode = FlowMode::Flow;
+        record.flow = starter_flow("step", "s1");
+        record.flow.nodes[1].name.clear();
+        record.flow.nodes[1].description = format!("<p>{}</p>", "说".repeat(NOTES_MAX_CHARS));
+        assert!(save_flow_record(&mut db, &record).is_ok());
+
+        record.flow.nodes[1].description = format!("<p>{}</p>", "说".repeat(NOTES_MAX_CHARS + 1));
+        let err = save_flow_record(&mut db, &record).err().unwrap();
+        assert!(err.contains(&NOTES_MAX_CHARS.to_string()), "unexpected error: {err}");
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+}

@@ -10,7 +10,6 @@
 use serde::{Deserialize, Serialize};
 
 pub const FLOW_DESCRIPTION_MAX_CHARS: usize = 200;
-pub const FLOW_DETAIL_MAX_CHARS: usize = 1000;
 pub const FLOW_NAME_MAX_CHARS: usize = 80;
 pub const FLOW_TEXT_MAX_CHARS: usize = 4000;
 pub const FLOW_MAX_NODES: usize = 80;
@@ -972,13 +971,19 @@ pub fn clean_flow(flow: &TaskFlow) -> Result<TaskFlow, String> {
         // Elements are defined by a single (rich-text) description. Merge any
         // legacy name into the description once, in order, then clear the name.
         let legacy_name = clean_text(&node.name, FLOW_NAME_MAX_CHARS);
-        let detail = clean_text(&node.description, FLOW_DETAIL_MAX_CHARS);
+        let detail = node.description.trim();
         let description = match (legacy_name.is_empty(), detail.is_empty()) {
-            (false, false) => clean_text(&format!("{legacy_name}\n{detail}"), FLOW_DETAIL_MAX_CHARS),
+            (false, false) => format!("{legacy_name}\n{detail}"),
             (false, true) => legacy_name,
-            (true, false) => detail,
+            (true, false) => detail.to_string(),
             (true, true) => String::new(),
         };
+        if crate::notes_char_count(&description) > crate::NOTES_MAX_CHARS {
+            return Err(crate::t_args(
+                "flow.error.description_too_long",
+                &[crate::NOTES_MAX_CHARS.to_string()],
+            ));
+        }
         let name = String::new();
         let mut clean = FlowNode {
             id,
@@ -1421,6 +1426,23 @@ mod tests {
         let text = describe_flow(&flow);
         assert!(text.contains("first"));
         assert!(text.contains("detailed instructions"));
+    }
+
+    #[test]
+    fn clean_flow_counts_node_description_like_task_notes() {
+        let mut flow = sample();
+        let long = "说".repeat(crate::NOTES_MAX_CHARS);
+        flow.node_mut("s1").unwrap().name.clear();
+        flow.node_mut("s1").unwrap().description = format!("<p>{long}</p>");
+        let clean = clean_flow(&flow).unwrap();
+        assert_eq!(crate::notes_char_count(&clean.node("s1").unwrap().description), crate::NOTES_MAX_CHARS);
+        assert_eq!(clean.node("s1").unwrap().description.chars().count(), crate::NOTES_MAX_CHARS + 7);
+
+        flow.node_mut("s1").unwrap().description = format!("<p>{}</p>", "说".repeat(crate::NOTES_MAX_CHARS + 1));
+        assert!(clean_flow(&flow).is_err());
+        flow.node_mut("s1").unwrap().description = format!("<p>{long}</p>");
+        flow.node_mut("s1").unwrap().name = "first".into();
+        assert!(clean_flow(&flow).is_err());
     }
 
     #[test]
