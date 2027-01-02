@@ -472,6 +472,7 @@ fn splice_step_after(flow: &mut TaskFlow, anchor_id: &str, port: &str, mut node:
                 let loop_edge = flow.edges[downstream_index].loop_edge;
                 let bends = flow.edges[downstream_index].bends.clone();
                 let auto_routed = flow.edges[downstream_index].auto_routed;
+                let shape = flow.edges[downstream_index].shape.clone();
                 let new_edge_id = next_flow_id(flow, "e");
                 flow.edges[downstream_index] = FlowEdge {
                     id: new_edge_id,
@@ -482,6 +483,7 @@ fn splice_step_after(flow: &mut TaskFlow, anchor_id: &str, port: &str, mut node:
                     loop_edge,
                     bends,
                     auto_routed,
+                    shape,
                 };
             }
             let new_edge_id = next_flow_id(flow, "e");
@@ -494,6 +496,7 @@ fn splice_step_after(flow: &mut TaskFlow, anchor_id: &str, port: &str, mut node:
                 loop_edge: false,
                 bends: Vec::new(),
                 auto_routed: false,
+                shape: String::new(),
             });
             flow.nodes.push(node);
             return;
@@ -517,6 +520,7 @@ fn splice_step_after(flow: &mut TaskFlow, anchor_id: &str, port: &str, mut node:
             loop_edge: false,
             bends: Vec::new(),
             auto_routed: false,
+            shape: String::new(),
         });
         flow.nodes.push(node);
         return;
@@ -539,6 +543,7 @@ fn splice_step_after(flow: &mut TaskFlow, anchor_id: &str, port: &str, mut node:
         loop_edge: false,
         bends: Vec::new(),
         auto_routed: false,
+        shape: String::new(),
     });
     flow.nodes.push(node);
 }
@@ -1262,6 +1267,7 @@ impl TodoMcpServer {
                     loop_edge: outgoing.loop_edge,
                     bends: outgoing.bends,
                     auto_routed: outgoing.auto_routed,
+                    shape: outgoing.shape,
                 });
             }
             save_flow_record(db, &record)

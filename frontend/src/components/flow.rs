@@ -14,18 +14,15 @@ use super_todo_core::{
     build_agent_prompt, next_flow_trigger_slot, AgentPromptInput, AiTrigger, FlowBranch, FlowEdge,
     FlowMode, FlowNode, FlowNodeType, FlowRepeat, TaskFlow, TaskFlowInput, TaskFlowRecord,
     FLOW_COORD_MAX, FLOW_COORD_MIN,
-    FLOW_DETAIL_MAX_CHARS, FLOW_MAX_BRANCHES, FLOW_NAME_MAX_CHARS,
+    FLOW_NAME_MAX_CHARS,
     FLOW_TEXT_MAX_CHARS,
     FLOW_TRIGGER_INTERVAL_MAX_MINUTES, FLOW_TRIGGER_INTERVAL_MIN_MINUTES,
 };
 use crate::components::date_field::DateField;
 use crate::components::icons::Icon;
+use crate::components::modals::{NotesViewerModal, RichTextEditorModal};
 use crate::date;
 use crate::i18n::{t, t_args, tr};
-
-fn live_text(raw: &str, max: usize) -> String {
-    raw.chars().take(max).collect()
-}
 
 fn apply_mutation(
     todo_id: i64,
@@ -37,6 +34,36 @@ fn apply_mutation(
     let mut next = record();
     f(&mut next, id);
     commit_record(todo_id, record, on_save, next);
+}
+
+fn set_flow_edge_shape(
+    todo_id: i64,
+    record: Signal<TaskFlowRecord>,
+    edge_id: &str,
+    shape: &str,
+    on_save: EventHandler<TaskFlowInput>,
+) {
+    let shape = shape.to_string();
+    apply_mutation(todo_id, record, edge_id, on_save, move |rec, id| {
+        if let Some(edge) = rec.flow.edges.iter_mut().find(|e| e.id == id) {
+            edge.shape = shape.clone();
+            edge.auto_routed = false;
+        }
+    });
+}
+
+fn clear_flow_edge_bends(
+    todo_id: i64,
+    record: Signal<TaskFlowRecord>,
+    edge_id: &str,
+    on_save: EventHandler<TaskFlowInput>,
+) {
+    apply_mutation(todo_id, record, edge_id, on_save, move |rec, id| {
+        if let Some(edge) = rec.flow.edges.iter_mut().find(|e| e.id == id) {
+            edge.bends.clear();
+            edge.auto_routed = false;
+        }
+    });
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -108,11 +135,18 @@ fn node_type_label(kind: FlowNodeType) -> &'static str {
     }
 }
 
-fn node_title(node: &FlowNode) -> String {
-    match node.node_type {
-        FlowNodeType::Start | FlowNodeType::End => t(node_type_label(node.node_type)).to_string(),
-        _ => node.title().to_string(),
-    }
+/// Rich HTML preview shown inside a flow element. Legacy `name` and
+/// `description` are merged into one description until the node is saved.
+fn node_description_html(node: &FlowNode) -> String {
+    let name = node.name.trim();
+    let detail = node.description.trim();
+    let combined = match (name.is_empty(), detail.is_empty()) {
+        (false, false) => format!("{name}\n{detail}"),
+        (false, true) => name.to_string(),
+        (true, false) => detail.to_string(),
+        (true, true) => String::new(),
+    };
+    crate::richtext::to_html(&combined)
 }
 
 fn min_size(kind: FlowNodeType) -> (f32, f32) {
@@ -899,6 +933,17 @@ fn edge_port_points(flow: &TaskFlow, edge: &FlowEdge) -> Option<((f32, f32), (f3
     let p = edge_source_anchor(from, &edge.port, source_toward);
     let q = node_border_toward(to, target_toward);
     Some((p, q))
+}
+
+fn straight_path(points: &[(f32, f32)]) -> String {
+    if points.len() < 2 {
+        return String::new();
+    }
+    let mut d = format!("M {:.1} {:.1}", points[0].0, points[0].1);
+    for point in &points[1..] {
+        d.push_str(&format!(" L {:.1} {:.1}", point.0, point.1));
+    }
+    d
 }
 
 fn smooth_path(points: &[(f32, f32)]) -> String {
@@ -1951,7 +1996,18 @@ fn edge_geometry(flow: &TaskFlow, edge: &FlowEdge) -> (String, (f32, f32)) {
         points.extend(edge.bends.iter().copied());
         points.push(q);
         let mid = polyline_midpoint(&points);
-        return (smooth_path(&points), (mid.0, mid.1 - 12.0));
+        let d = if edge.shape == "straight" {
+            straight_path(&points)
+        } else {
+            smooth_path(&points)
+        };
+        return (d, (mid.0, mid.1 - 12.0));
+    }
+    if edge.shape == "straight" {
+        return (
+            straight_path(&[p, q]),
+            ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0 - 12.0),
+        );
     }
     let source_normal = border_normal(from, p);
     let target_normal = border_normal(to, q);
@@ -2352,6 +2408,7 @@ fn connect_to_node(
             loop_edge: false,
             bends: Vec::new(),
             auto_routed: false,
+            shape: String::new(),
         });
         commit_record(todo_id, draft, on_save, next);
     }
@@ -2481,7 +2538,6 @@ fn palette_ghost_preview(kind: FlowNodeType) -> Element {
         FlowNodeType::End => t("flow.node_type.end"),
         FlowNodeType::Start => t("flow.node_type.start"),
     };
-    let type_label = t(node_type_label(kind));
     let (w, h) = match kind {
         FlowNodeType::Start | FlowNodeType::End => (152.0f32, 56.0f32),
         FlowNodeType::Decision => (176.0f32, 136.0f32),
@@ -2496,9 +2552,8 @@ fn palette_ghost_preview(kind: FlowNodeType) -> Element {
                     polygon { points: "88,4 172,68 88,132 4,68" }
                 }
             }
-            div { class: "flow-node-content",
-                div { class: "flow-node-type", "{type_label}" }
-                div { class: "flow-node-title", "{title}" }
+            div { class: "flow-node-content flow-node-desc",
+                span { class: "flow-node-desc-empty", "{title}" }
             }
         }
     }
@@ -2534,7 +2589,8 @@ pub fn FlowEditorModal(
     let mut context_menu = use_signal(|| None::<FlowContextMenu>);
     let mut palette_drag = use_signal(|| None::<(FlowNodeType, f64, f64)>);
     let mut palette_open = use_signal(|| true);
-    let mut inspector_open = use_signal(|| true);
+    let mut desc_preview_node = use_signal(|| None::<String>);
+    let mut desc_edit_node = use_signal(|| None::<String>);
     let mut drag = use_signal(|| None::<FlowDrag>);
     let mut pointer_pos = use_signal(|| None::<(f64, f64)>);
     let mut view = use_signal(|| (20.0f64, 20.0f64, 0.85f64));
@@ -2583,11 +2639,11 @@ pub fn FlowEditorModal(
     let connecting = connect_from();
     let menu_state = context_menu();
     let palette_state = palette_drag();
-    let body_class = format!(
-        "flow-body{}{}",
-        if palette_open() { "" } else { " palette-collapsed" },
-        if inspector_open() { "" } else { " inspector-collapsed" }
-    );
+    let body_class = if palette_open() {
+        "flow-body"
+    } else {
+        "flow-body palette-collapsed"
+    };
     let canvas_class = format!(
         "flow-canvas-wrap{}{}",
         if palette_state.is_some() { " drop-active" } else { "" },
@@ -2693,6 +2749,12 @@ pub fn FlowEditorModal(
             fit_view_now(view, &fit_flow);
         }
     };
+
+    let node_description = |id: &str| {
+        flow.node(id).map(node_description_html).unwrap_or_default()
+    };
+    let desc_preview = desc_preview_node().map(|id| (id.clone(), node_description(&id)));
+    let desc_edit = desc_edit_node().map(|id| (id.clone(), node_description(&id)));
 
     rsx! {
         div { class: "flow-overlay", role: "dialog", aria_label: t("flow.title"),
@@ -3123,15 +3185,6 @@ pub fn FlowEditorModal(
                                 "› " {t("flow.palette.reopen")}
                             }
                         },
-                        if !inspector_open() {
-                            button {
-                                r#type: "button",
-                                class: "flow-inspector-open",
-                                title: t("flow.inspector.expand"),
-                                onclick: move |_| inspector_open.set(true),
-                                "‹ " {t("flow.inspector.reopen")}
-                            }
-                        },
                         div { class: "flow-world", style: "transform: translate({vx}px, {vy}px) scale({vz});",
                             svg { class: "flow-edges",
                                 defs {
@@ -3277,14 +3330,22 @@ pub fn FlowEditorModal(
                                     let nid_up = nid.clone();
                                     let nid_out = nid.clone();
                                     let nid_ctx = nid.clone();
+                                    let nid_dbl = nid.clone();
                                     let show_out = node.node_type != FlowNodeType::End;
                                     let branches = node.branches.clone();
                                     let is_decision = node.node_type == FlowNodeType::Decision;
+                                    let desc_html = node_description_html(node);
+                                    let empty_label = match node.node_type {
+                                        FlowNodeType::Start | FlowNodeType::End => t(node_type_label(node.node_type)).to_string(),
+                                        _ => t("flow.desc.empty").to_string(),
+                                    };
+                                    let desc_hint = t("flow.desc.hint").to_string();
                                     rsx! {
                                         div {
                                             key: "{nid}",
                                             class: "{cls}",
                                             style: "{style}",
+                                            title: "{desc_hint}",
                                             onpointerdown: move |event| {
                                                 event.stop_propagation();
                                                 context_menu.set(None);
@@ -3348,6 +3409,12 @@ pub fn FlowEditorModal(
                                             onpointerup: move |_| {
                                                 connect_to_node(todo_id, draft, connect_from, on_save, &nid_up, true);
                                             },
+                                            ondoubleclick: move |event| {
+                                                event.stop_propagation();
+                                                event.prevent_default();
+                                                drag.set(None);
+                                                desc_preview_node.set(Some(nid_dbl.clone()));
+                                            },
                                             oncontextmenu: move |event| {
                                                 event.stop_propagation();
                                                 event.prevent_default();
@@ -3376,10 +3443,16 @@ pub fn FlowEditorModal(
                                                     polygon { points: "88,4 172,68 88,132 4,68" }
                                                 }
                                             }
-                                            div { class: "flow-node-content",
-                                                div { class: "flow-node-type", {t(node_type_label(node.node_type))} }
-                                                div { class: "flow-node-title", "{node_title(node)}" }
-
+                                            div { class: "flow-node-content flow-node-desc",
+                                                if desc_html.is_empty() {
+                                                    span { class: "flow-node-desc-empty", "{empty_label}" }
+                                                } else {
+                                                    div {
+                                                        class: "flow-node-desc-preview notes-rich",
+                                                        dangerous_inner_html: "{desc_html}",
+                                                        onwheel: move |event| event.stop_propagation(),
+                                                    }
+                                                }
                                             }
                                             if is_decision {
                                                 for branch in &branches {
@@ -3628,113 +3701,137 @@ pub fn FlowEditorModal(
                         }
                     }
 
-                    if inspector_open() {
-                    aside { class: "flow-inspector",
-                        div { class: "flow-inspector-head",
-                            span {
-                                if sel_node.is_some() { {t("flow.inspector.node")} }
-                                else if sel_edge.is_some() { {t("flow.inspector.edge")} }
-                                else { {t("flow.node_desc")} }
-                            }
-                            button {
-                                r#type: "button",
-                                class: "flow-inspector-collapse",
-                                title: t("flow.inspector.collapse"),
-                                aria_label: t("flow.inspector.collapse"),
-                                onclick: move |_| inspector_open.set(false),
-                                "›"
-                            }
-                        }
-                        div { class: "flow-inspector-body",
-                            if let Some(id) = sel_node {
-                                FlowNodeInspector {
-                                    todo_id,
-                                    id,
-                                    draft,
-                                    record: current.clone(),
-                                    on_save,
-                                }
-                            } else if let Some(eid) = sel_edge {
-                                FlowEdgeInspector {
-                                    eid,
-                                    record: current.clone(),
-                                }
-                            } else {
-                                div { class: "flow-empty",
-                                    div { {t("flow.inspector.empty")} }
-                                    div { style: "margin-top:10px",
-                                        {t_args(
-                                            "flow.inspector.stats",
-                                            &[
-                                                flow.nodes.len().to_string(),
-                                                flow.edges.len().to_string(),
-                                                flow.step_nodes().count().to_string(),
-                                                flow.edges.iter().filter(|e| flow.is_loop(e)).count().to_string(),
-                                            ],
-                                        )}
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    }
                 }
 
                 if let Some(menu) = menu_state.clone() {
-                    {
-                        let flow_now = draft().flow;
-                        let is_start = match &menu.target {
-                            FlowContextTarget::Node(id) => flow_now
-                                .node(id)
-                                .is_some_and(|n| n.node_type == FlowNodeType::Start),
-                            FlowContextTarget::Edge(_) => false,
-                            FlowContextTarget::Selection => {
-                                let mut any_node = false;
-                                let mut any_deletable = false;
-                                let mut any_start = false;
-                                for id in selected_nodes().iter().chain(selected_node().iter()) {
-                                    if let Some(node) = flow_now.node(id) {
-                                        any_node = true;
-                                        if node.node_type == FlowNodeType::Start {
-                                            any_start = true;
-                                        } else {
-                                            any_deletable = true;
+                    match menu.target.clone() {
+                        FlowContextTarget::Edge(edge_id) => {
+                            let flow_now = draft().flow;
+                            let edge = flow_now.edges.iter().find(|e| e.id == edge_id);
+                            let shape = edge.map(|e| e.shape.as_str()).unwrap_or("");
+                            let has_bends = edge.is_some_and(|e| e.auto_routed || !e.bends.is_empty());
+                            let straight_active = if shape == "straight" { " active" } else { "" };
+                            let curved_active = if shape != "straight" { " active" } else { "" };
+                            let straight_id = edge_id.clone();
+                            let curved_id = edge_id.clone();
+                            let clear_id = edge_id.clone();
+                            let straight_label = t("flow.menu.straight").to_string();
+                            let straight_title = t("flow.menu.straight_title").to_string();
+                            let curved_label = t("flow.menu.curved").to_string();
+                            let curved_title = t("flow.menu.curved_title").to_string();
+                            let clear_label = t("flow.menu.clear_bends").to_string();
+                            let delete_label = t("flow.menu.delete_edge").to_string();
+                            rsx! {
+                                div {
+                                    class: "flow-context-menu",
+                                    style: "left:{menu.x}px;top:{menu.y}px;",
+                                    onpointerdown: move |event| event.stop_propagation(),
+                                    oncontextmenu: move |event| {
+                                        event.stop_propagation();
+                                        event.prevent_default();
+                                    },
+                                    button {
+                                        r#type: "button",
+                                        class: "flow-context-item{straight_active}",
+                                        title: "{straight_title}",
+                                        onclick: move |_| {
+                                            set_flow_edge_shape(todo_id, draft, &straight_id, "straight", on_save);
+                                            context_menu.set(None);
+                                        },
+                                        Icon { name: "edge-straight", size: 14 }
+                                        span { "{straight_label}" }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "flow-context-item{curved_active}",
+                                        title: "{curved_title}",
+                                        onclick: move |_| {
+                                            set_flow_edge_shape(todo_id, draft, &curved_id, "curved", on_save);
+                                            context_menu.set(None);
+                                        },
+                                        Icon { name: "edge-curved", size: 14 }
+                                        span { "{curved_label}" }
+                                    }
+                                    if has_bends {
+                                        button {
+                                            r#type: "button",
+                                            class: "flow-context-item",
+                                            onclick: move |_| {
+                                                clear_flow_edge_bends(todo_id, draft, &clear_id, on_save);
+                                                context_menu.set(None);
+                                            },
+                                            Icon { name: "minus", size: 14 }
+                                            span { "{clear_label}" }
                                         }
                                     }
+                                    button {
+                                        r#type: "button",
+                                        class: "flow-context-item danger",
+                                        onclick: move |_| {
+                                            context_menu.set(None);
+                                            delete_selected_now(todo_id, draft, selected_node, selected_edge, selected_nodes, selected_edges, on_save);
+                                        },
+                                        Icon { name: "trash", size: 14 }
+                                        span { "{delete_label}" }
+                                    }
                                 }
-                                if !selected_edges().is_empty() || selected_edge().is_some() {
-                                    any_deletable = true;
+                            }
+                        }
+                        _ => {
+                            let flow_now = draft().flow;
+                            let is_start = match &menu.target {
+                                FlowContextTarget::Node(id) => flow_now
+                                    .node(id)
+                                    .is_some_and(|n| n.node_type == FlowNodeType::Start),
+                                FlowContextTarget::Edge(_) => false,
+                                FlowContextTarget::Selection => {
+                                    let mut any_node = false;
+                                    let mut any_deletable = false;
+                                    let mut any_start = false;
+                                    for id in selected_nodes().iter().chain(selected_node().iter()) {
+                                        if let Some(node) = flow_now.node(id) {
+                                            any_node = true;
+                                            if node.node_type == FlowNodeType::Start {
+                                                any_start = true;
+                                            } else {
+                                                any_deletable = true;
+                                            }
+                                        }
+                                    }
+                                    if !selected_edges().is_empty() || selected_edge().is_some() {
+                                        any_deletable = true;
+                                    }
+                                    any_node && any_start && !any_deletable
                                 }
-                                any_node && any_start && !any_deletable
-                            }
-                        };
-                        let label = if is_start {
-                            t("flow.menu.start_locked").to_string()
-                        } else {
-                            match &menu.target {
-                                FlowContextTarget::Node(_) => t("flow.menu.delete_node").to_string(),
-                                FlowContextTarget::Edge(_) => t("flow.menu.delete_edge").to_string(),
-                                FlowContextTarget::Selection => t("flow.menu.delete_selected").to_string(),
-                            }
-                        };
-                        rsx! {
-                            div {
-                                class: "flow-context-menu",
-                                style: "left:{menu.x}px;top:{menu.y}px;",
-                                onpointerdown: move |event| event.stop_propagation(),
-                                oncontextmenu: move |event| {
-                                    event.stop_propagation();
-                                    event.prevent_default();
-                                },
-                                button {
-                                    r#type: "button",
-                                    class: "flow-context-item danger",
-                                    disabled: is_start,
-                                    onclick: move |_| {
-                                        context_menu.set(None);
-                                        delete_selected_now(todo_id, draft, selected_node, selected_edge, selected_nodes, selected_edges, on_save);
+                            };
+                            let label = if is_start {
+                                t("flow.menu.start_locked").to_string()
+                            } else {
+                                match &menu.target {
+                                    FlowContextTarget::Node(_) => t("flow.menu.delete_node").to_string(),
+                                    FlowContextTarget::Edge(_) => t("flow.menu.delete_edge").to_string(),
+                                    FlowContextTarget::Selection => t("flow.menu.delete_selected").to_string(),
+                                }
+                            };
+                            rsx! {
+                                div {
+                                    class: "flow-context-menu",
+                                    style: "left:{menu.x}px;top:{menu.y}px;",
+                                    onpointerdown: move |event| event.stop_propagation(),
+                                    oncontextmenu: move |event| {
+                                        event.stop_propagation();
+                                        event.prevent_default();
                                     },
-                                    {label}
+                                    button {
+                                        r#type: "button",
+                                        class: "flow-context-item danger",
+                                        disabled: is_start,
+                                        onclick: move |_| {
+                                            context_menu.set(None);
+                                            delete_selected_now(todo_id, draft, selected_node, selected_edge, selected_nodes, selected_edges, on_save);
+                                        },
+                                        {label}
+                                    }
                                 }
                             }
                         }
@@ -3791,154 +3888,34 @@ pub fn FlowEditorModal(
                     }
                 }
             }
-        }
-    }
-}
-
-#[component]
-fn FlowNodeInspector(
-    todo_id: i64,
-    id: String,
-    draft: Signal<TaskFlowRecord>,
-    record: TaskFlowRecord,
-    on_save: EventHandler<TaskFlowInput>,
-) -> Element {
-    let Some(node) = record.flow.node(&id).cloned() else { return rsx! {}; };
-    let _ = &record;
-    let kind = node.node_type;
-    let fixed = matches!(kind, FlowNodeType::Start | FlowNodeType::End);
-
-    rsx! {
-        if fixed {
-            div { class: "flow-empty", {t("flow.inspector.fixed_node")} }
-            div { class: "flow-empty", {t("flow.node_start_hint")} }
-        } else {
-            div { class: "flow-field",
-                label { {t("flow.inspector.name")} }
-                input {
-                    r#type: "text",
-                    value: "{node.name}",
-                    maxlength: "{FLOW_NAME_MAX_CHARS}",
-                    oninput: {
-                        let id = id.clone();
-                        move |event| {
-                            let value = event.value();
-                            apply_mutation(todo_id, draft, &id, on_save, move |rec, nid| {
-                                if let Some(node) = rec.flow.node_mut(nid) {
-                                    node.name = live_text(&value, FLOW_NAME_MAX_CHARS);
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-            div { class: "flow-field",
-                label { {t("flow.inspector.desc")} }
-                textarea {
-                    class: "flow-desc-input",
-                    maxlength: "{FLOW_DETAIL_MAX_CHARS}",
-                    value: "{node.description}",
-                    oninput: {
-                        let id = id.clone();
-                        move |event| {
-                            let value = event.value();
-                            apply_mutation(todo_id, draft, &id, on_save, move |rec, nid| {
-                                if let Some(node) = rec.flow.node_mut(nid) {
-                                    node.description = live_text(&value, FLOW_DETAIL_MAX_CHARS);
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        if kind == FlowNodeType::Decision {
-            div { class: "flow-subhead",
-                span { {t_args("flow.node_branches", &[node.branches.len().to_string()])} }
-                button {
-                    r#type: "button", class: "flow-link",
-                    onclick: {
-                        let id = id.clone();
-                        move |_| apply_mutation(todo_id, draft, &id, on_save, |rec, nid| {
-                            if let Some(node) = rec.flow.node_mut(nid) {
-                                if node.branches.len() < FLOW_MAX_BRANCHES {
-                                    node.branches.push(FlowBranch {
-                                        id: uid("b"),
-                                        name: t("flow.new_branch").to_string(),
-                                        description: String::new(),
-                                    });
-                                }
-                            }
-                        })
+            if let Some((id, html)) = desc_preview {
+                NotesViewerModal {
+                    eyebrow: "DESCRIPTION".to_string(),
+                    title: t("flow.desc.title").to_string(),
+                    html,
+                    edit_label: t("flow.desc.edit").to_string(),
+                    on_close: move |_| desc_preview_node.set(None),
+                    on_edit: move |_| {
+                        desc_preview_node.set(None);
+                        desc_edit_node.set(Some(id.clone()));
                     },
-                    {t("flow.add_branch")}
                 }
             }
-            for (i, branch) in node.branches.iter().enumerate() {
-                div {
-                    key: "{branch.id}",
-                    class: "flow-branch-card",
-                    div { class: "flow-branch-row",
-                        span { class: "flow-idx", "{i + 1}" }
-                        input {
-                            r#type: "text",
-                            value: "{branch.name}",
-                            maxlength: "{FLOW_NAME_MAX_CHARS}",
-                            oninput: {
-                                let id = id.clone();
-                                let bid = branch.id.clone();
-                                move |event| {
-                                    let value = event.value();
-                                    let bid = bid.clone();
-                                    apply_mutation(todo_id, draft, &id, on_save, move |rec, nid| {
-                                        if let Some(node) = rec.flow.node_mut(nid) {
-                                            if let Some(b) = node.branches.iter_mut().find(|b| b.id == bid) {
-                                                b.name = live_text(&value, FLOW_NAME_MAX_CHARS);
-                                            }
-                                        }
-                                    });
-                                }
+            if let Some((id, initial)) = desc_edit {
+                RichTextEditorModal {
+                    initial,
+                    on_done: move |html: String| {
+                        apply_mutation(todo_id, draft, &id, on_save, move |rec, nid| {
+                            if let Some(node) = rec.flow.node_mut(nid) {
+                                node.description = crate::richtext::sanitize(&html);
+                                node.name.clear();
                             }
-                        }
-                        button {
-                            r#type: "button", class: "flow-branch-del",
-                            disabled: node.branches.len() <= 1,
-                            onclick: {
-                                let id = id.clone();
-                                let bid = branch.id.clone();
-                                move |_| {
-                                    let bid = bid.clone();
-                                    apply_mutation(todo_id, draft, &id, on_save, move |rec, nid| {
-                                        if let Some(node) = rec.flow.node_mut(nid) {
-                                            if node.branches.len() > 1 {
-                                                node.branches.retain(|b| b.id != bid);
-                                                rec.flow.edges.retain(|e| !(e.from == nid && e.port == bid));
-                                            }
-                                        }
-                                    })
-                                }
-                            },
-                            "×"
-                        }
-                    }
+                        });
+                        desc_edit_node.set(None);
+                    },
+                    on_cancel: move |_| desc_edit_node.set(None),
                 }
             }
-            div { class: "flow-empty", {t("flow.node_branches_hint")} }
-        }
-    }
-}
-
-#[component]
-fn FlowEdgeInspector(
-    eid: String,
-    record: TaskFlowRecord,
-) -> Element {
-    let Some(edge) = record.flow.edges.iter().find(|e| e.id == eid).cloned() else { return rsx! {}; };
-    let from_desc = record.flow.node(&edge.from).map(node_title).unwrap_or_default();
-    let to_desc = record.flow.node(&edge.to).map(node_title).unwrap_or_default();
-    rsx! {
-        div { class: "flow-empty", style: "padding-top:0",
-            b { "{from_desc}" } " → " b { "{to_desc}" }
         }
     }
 }
@@ -3960,11 +3937,11 @@ mod routing_tests {
         flow.nodes.push(FlowNode::new("s3", FlowNodeType::Step, "third", 740.0, 360.0));
         flow.edges.retain(|e| e.id != "e2");
         flow.edges.extend([
-            FlowEdge { id: "e2".into(), from: "s1".into(), port: "out".into(), to: "d1".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false },
-            FlowEdge { id: "e3".into(), from: "d1".into(), port: "b1".into(), to: "s2".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false },
-            FlowEdge { id: "e4".into(), from: "d1".into(), port: "b2".into(), to: "s3".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false },
-            FlowEdge { id: "e5".into(), from: "s3".into(), port: "out".into(), to: "s1".into(), label: "retry".into(), loop_edge: true, bends: Vec::new(), auto_routed: false },
-            FlowEdge { id: "e6".into(), from: "s2".into(), port: "out".into(), to: "end".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false },
+            FlowEdge { id: "e2".into(), from: "s1".into(), port: "out".into(), to: "d1".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false, shape: String::new() },
+            FlowEdge { id: "e3".into(), from: "d1".into(), port: "b1".into(), to: "s2".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false, shape: String::new() },
+            FlowEdge { id: "e4".into(), from: "d1".into(), port: "b2".into(), to: "s3".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false, shape: String::new() },
+            FlowEdge { id: "e5".into(), from: "s3".into(), port: "out".into(), to: "s1".into(), label: "retry".into(), loop_edge: true, bends: Vec::new(), auto_routed: false, shape: String::new() },
+            FlowEdge { id: "e6".into(), from: "s2".into(), port: "out".into(), to: "end".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false, shape: String::new() },
         ]);
         flow
     }
@@ -4053,7 +4030,7 @@ mod routing_tests {
             FlowNode::new("b", FlowNodeType::Step, "b", 290.0, 120.0),
             FlowNode::new("c", FlowNodeType::Step, "c", 540.0, 120.0),
         ], edges: vec![
-            FlowEdge { id: "e".into(), from: "a".into(), port: "out".into(), to: "c".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false },
+            FlowEdge { id: "e".into(), from: "a".into(), port: "out".into(), to: "c".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false, shape: String::new() },
         ] };
         let edge = flow.edges[0].clone();
         let points = auto_route_points(&flow, &edge).expect("route should exist");
@@ -4086,6 +4063,7 @@ mod routing_tests {
             loop_edge: false,
             bends: vec![(10.0, 10.0)],
             auto_routed: true,
+            shape: String::new(),
         });
         assert!(!apply_endpoint_drop(&mut flow, "e3", EdgeEnd::Target, "d1"));
         assert!(!apply_endpoint_drop(&mut flow, "e3", EdgeEnd::Source, "end"));
@@ -4118,5 +4096,26 @@ mod routing_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn edge_shape_switches_between_straight_and_curved() {
+        let mut flow = TaskFlow { nodes: vec![
+            FlowNode::new("a", FlowNodeType::Step, "a", 40.0, 120.0),
+            FlowNode::new("b", FlowNodeType::Step, "b", 340.0, 280.0),
+        ], edges: vec![
+            FlowEdge { id: "e".into(), from: "a".into(), port: "out".into(), to: "b".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false, shape: String::new() },
+        ] };
+        let (curved, _) = edge_geometry(&flow, &flow.edges[0]);
+        assert!(curved.contains('C'), "default edge should be curved: {curved}");
+        flow.edges[0].shape = "straight".into();
+        let (straight, _) = edge_geometry(&flow, &flow.edges[0]);
+        assert!(straight.contains('L') && !straight.contains('C'), "straight edge: {straight}");
+        flow.edges[0].bends = vec![(240.0, 120.0)];
+        let (bent_straight, _) = edge_geometry(&flow, &flow.edges[0]);
+        assert!(bent_straight.matches(" L ").count() >= 2, "bent straight edge: {bent_straight}");
+        flow.edges[0].shape = "curved".into();
+        let (bent_curved, _) = edge_geometry(&flow, &flow.edges[0]);
+        assert!(bent_curved.contains('C'), "bent curved edge: {bent_curved}");
     }
 }

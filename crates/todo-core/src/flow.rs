@@ -162,6 +162,47 @@ impl FlowNode {
         }
     }
 
+    /// Plain-text description for AI prompts (rich HTML becomes readable text).
+    pub fn plain_description(&self) -> String {
+        strip_html_plain(&self.description)
+    }
+
+    /// Plain-text display title for AI prompts (first line of the description
+    /// once legacy `name` has been merged into `description`).
+    pub fn plain_title(&self) -> String {
+        let name = self.name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+        self.plain_description()
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    }
+
+    /// Plain-text detail for AI prompts, avoiding repeating the title line.
+    pub fn plain_detail(&self) -> String {
+        if !self.name.trim().is_empty() {
+            return self.plain_description();
+        }
+        let plain = self.plain_description();
+        let mut skipped_title = false;
+        plain
+            .lines()
+            .filter(|line| {
+                if !skipped_title && !line.trim().is_empty() {
+                    skipped_title = true;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Effective width/height used both for rendering and port placement.
     pub fn size(&self) -> (f32, f32) {
         let (bw, bh) = match self.node_type {
@@ -236,6 +277,9 @@ pub struct FlowEdge {
     /// True when `bends` holds an automatically routed path computed by layout.
     #[serde(default)]
     pub auto_routed: bool,
+    /// `straight` or `curved` connector line style; empty uses `curved`.
+    #[serde(default)]
+    pub shape: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -798,10 +842,10 @@ pub fn describe_flow(flow: &TaskFlow) -> String {
                         "{indent}{}",
                         crate::t_args(
                             "flow.prompt.step",
-                            &[number.to_string(), node.title().to_string()],
+                            &[number.to_string(), node.plain_title()],
                         )
                     ));
-                    let detail = node.description.trim();
+                    let detail = node.plain_detail();
                     if !detail.is_empty() {
                         lines.push(format!("{indent}  {}", crate::t_args("flow.prompt.detail", &[detail.to_string()])));
                     }
@@ -821,27 +865,27 @@ pub fn describe_flow(flow: &TaskFlow) -> String {
                     }
                 }
                 FlowOutlineItem::Start { node } => {
-                    let title = if node.title().is_empty() {
+                    let title = if node.plain_title().is_empty() {
                         crate::t("flow.node_type.start").to_string()
                     } else {
-                        node.title().to_string()
+                        node.plain_title()
                     };
                     lines.push(format!("{indent}{}", crate::t_args("flow.prompt.start", &[title])));
                 }
                 FlowOutlineItem::End { node } => {
-                    let title = if node.title().is_empty() {
+                    let title = if node.plain_title().is_empty() {
                         crate::t("flow.node_type.end").to_string()
                     } else {
-                        node.title().to_string()
+                        node.plain_title()
                     };
                     lines.push(format!("{indent}{}", crate::t_args("flow.prompt.end", &[title])));
                 }
                 FlowOutlineItem::Decision { node, branches } => {
                     lines.push(format!(
                         "{indent}{}",
-                        crate::t_args("flow.prompt.decision", &[node.title().to_string()])
+                        crate::t_args("flow.prompt.decision", &[node.plain_title()])
                     ));
-                    let detail = node.description.trim();
+                    let detail = node.plain_detail();
                     if !detail.is_empty() {
                         lines.push(format!("{indent}  {}", crate::t_args("flow.prompt.detail", &[detail.to_string()])));
                     }
@@ -869,6 +913,42 @@ fn clean_text(value: &str, max: usize) -> String {
     value.trim().chars().take(max).collect()
 }
 
+/// Converts rich-text HTML descriptions into readable plain text for prompts.
+fn strip_html_plain(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '<' {
+            out.push(ch);
+            continue;
+        }
+        let mut tag = String::new();
+        for next in chars.by_ref() {
+            if next == '>' {
+                break;
+            }
+            tag.push(next);
+        }
+        let lower = tag.trim().to_ascii_lowercase();
+        if lower.starts_with("br") || lower.starts_with("/p") || lower.starts_with("/div")
+            || lower.starts_with("/li") || lower.starts_with("/h")
+        {
+            out.push('\n');
+        }
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn clean_id(value: &str, prefix: &str) -> String {
     let cleaned: String = value.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(48).collect();
     if cleaned.is_empty() { prefix.to_string() } else { cleaned }
@@ -889,18 +969,17 @@ pub fn clean_flow(flow: &TaskFlow) -> Result<TaskFlow, String> {
         if !ids.insert(id.clone()) {
             return Err(crate::t("flow.error.duplicate_node").to_string());
         }
-        let (name, description) = match node.node_type {
-            FlowNodeType::Start | FlowNodeType::End => (String::new(), String::new()),
-            _ => {
-                let name = clean_text(&node.name, FLOW_NAME_MAX_CHARS);
-                let description = clean_text(&node.description, FLOW_DETAIL_MAX_CHARS);
-                if name.is_empty() {
-                    (description.chars().take(FLOW_NAME_MAX_CHARS).collect(), String::new())
-                } else {
-                    (name, description)
-                }
-            }
+        // Elements are defined by a single (rich-text) description. Merge any
+        // legacy name into the description once, in order, then clear the name.
+        let legacy_name = clean_text(&node.name, FLOW_NAME_MAX_CHARS);
+        let detail = clean_text(&node.description, FLOW_DETAIL_MAX_CHARS);
+        let description = match (legacy_name.is_empty(), detail.is_empty()) {
+            (false, false) => clean_text(&format!("{legacy_name}\n{detail}"), FLOW_DETAIL_MAX_CHARS),
+            (false, true) => legacy_name,
+            (true, false) => detail,
+            (true, true) => String::new(),
         };
+        let name = String::new();
         let mut clean = FlowNode {
             id,
             node_type: node.node_type,
@@ -974,6 +1053,11 @@ pub fn clean_flow(flow: &TaskFlow) -> Result<TaskFlow, String> {
                 .map(|&(x, y)| (x.clamp(FLOW_COORD_MIN, FLOW_COORD_MAX), y.clamp(FLOW_COORD_MIN, FLOW_COORD_MAX)))
                 .collect(),
             auto_routed: edge.auto_routed,
+            shape: if edge.shape == "straight" {
+                "straight".to_string()
+            } else {
+                String::new()
+            },
         });
     }
     Ok(TaskFlow { nodes, edges })
@@ -991,8 +1075,8 @@ pub fn starter_flow(description: &str, node_id: &str) -> TaskFlow {
             FlowNode::new("end", FlowNodeType::End, crate::t("flow.node_type.end"), 500.0, 240.0),
         ],
         edges: vec![
-            FlowEdge { id: "e1".into(), from: "start".into(), port: "out".into(), to: step_id.clone(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false },
-            FlowEdge { id: "e2".into(), from: step_id, port: "out".into(), to: "end".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false },
+            FlowEdge { id: "e1".into(), from: "start".into(), port: "out".into(), to: step_id.clone(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false, shape: String::new() },
+            FlowEdge { id: "e2".into(), from: step_id, port: "out".into(), to: "end".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false, shape: String::new() },
         ],
     }
 }
@@ -1022,11 +1106,11 @@ mod tests {
         flow.nodes.push(FlowNode::new("s3", FlowNodeType::Step, "third", 740.0, 360.0));
         flow.edges.retain(|e| e.id != "e2");
         flow.edges.extend([
-            FlowEdge { id: "e2".into(), from: "s1".into(), port: "out".into(), to: "d1".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false },
-            FlowEdge { id: "e3".into(), from: "d1".into(), port: "b1".into(), to: "s2".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false },
-            FlowEdge { id: "e4".into(), from: "d1".into(), port: "b2".into(), to: "s3".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false },
-            FlowEdge { id: "e5".into(), from: "s3".into(), port: "out".into(), to: "d1".into(), label: "retry".into(), loop_edge: true, bends: Vec::new(), auto_routed: false },
-            FlowEdge { id: "e6".into(), from: "s2".into(), port: "out".into(), to: "end".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false },
+            FlowEdge { id: "e2".into(), from: "s1".into(), port: "out".into(), to: "d1".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false, shape: String::new() },
+            FlowEdge { id: "e3".into(), from: "d1".into(), port: "b1".into(), to: "s2".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false, shape: String::new() },
+            FlowEdge { id: "e4".into(), from: "d1".into(), port: "b2".into(), to: "s3".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false, shape: String::new() },
+            FlowEdge { id: "e5".into(), from: "s3".into(), port: "out".into(), to: "d1".into(), label: "retry".into(), loop_edge: true, bends: Vec::new(), auto_routed: false, shape: String::new() },
+            FlowEdge { id: "e6".into(), from: "s2".into(), port: "out".into(), to: "end".into(), label: String::new(), loop_edge: false, bends: Vec::new(), auto_routed: false, shape: String::new() },
         ]);
         flow
     }
@@ -1058,6 +1142,7 @@ mod tests {
             loop_edge: false,
             bends: Vec::new(),
             auto_routed: false,
+            shape: String::new(),
         };
         // Vertical/leftward placement: every successor sits left of its source.
         let flow = TaskFlow {
@@ -1091,6 +1176,7 @@ mod tests {
             loop_edge: false,
             bends: Vec::new(),
             auto_routed: false,
+            shape: String::new(),
         };
         let flow = TaskFlow {
             nodes: vec![
@@ -1125,6 +1211,7 @@ mod tests {
             loop_edge: false,
             bends: Vec::new(),
             auto_routed: false,
+            shape: String::new(),
         };
         let mut decision = FlowNode::new("d1", FlowNodeType::Decision, "compare dates", 0.0, 0.0);
         decision.name = "compare dates".into();
@@ -1185,7 +1272,7 @@ mod tests {
         let mut flow = sample();
         flow.edges.push(FlowEdge {
             id: "bad".into(), from: "d1".into(), port: "missing".into(),
-            to: "s1".into(), label: String::new(), loop_edge: true, bends: Vec::new(), auto_routed: false,
+            to: "s1".into(), label: String::new(), loop_edge: true, bends: Vec::new(), auto_routed: false, shape: String::new(),
         });
         let clean = clean_flow(&flow).unwrap();
         assert_eq!(clean.edges.len(), flow.edges.len() - 1);
@@ -1303,22 +1390,28 @@ mod tests {
     }
 
     #[test]
-    fn clean_flow_migrates_legacy_description_to_name() {
+    fn clean_flow_merges_legacy_name_and_description_into_description() {
         let mut flow = starter_flow("first", "s1");
         flow.node_mut("start").unwrap().description = crate::t("flow.node_type.start").to_string();
-        flow.node_mut("s1").unwrap().name.clear();
-        flow.node_mut("s1").unwrap().description = "do work".into();
+        flow.node_mut("s1").unwrap().description = "detailed instructions".into();
         let mut decision = FlowNode::new("d1", FlowNodeType::Decision, "need more?", 500.0, 232.0);
-        decision.description = "need more?".into();
+        decision.description = "<p>extra detail</p>".into();
         decision.branches = vec![FlowBranch { id: "b1".into(), name: String::new(), description: "yes".into() }];
         flow.nodes.push(decision);
         let clean = clean_flow(&flow).unwrap();
-        assert_eq!(clean.node("s1").unwrap().name, "do work");
-        assert!(clean.node("s1").unwrap().description.is_empty());
-        assert_eq!(clean.node("start").unwrap().name, "");
-        assert!(clean.node("start").unwrap().description.is_empty());
-        assert_eq!(clean.node("d1").unwrap().name, "need more?");
+        assert_eq!(clean.node("s1").unwrap().name, "");
+        assert_eq!(clean.node("s1").unwrap().description, "first\ndetailed instructions");
+        assert_eq!(clean.node("start").unwrap().description, crate::t("flow.node_type.start"));
+        assert_eq!(clean.node("d1").unwrap().description, "need more?\n<p>extra detail</p>");
         assert_eq!(clean.node("d1").unwrap().branches[0].name, "yes");
+        // Re-cleaning an already migrated flow must not duplicate the text.
+        let clean_again = clean_flow(&clean).unwrap();
+        assert_eq!(clean_again, clean);
+        let outline = describe_flow(&clean);
+        assert!(outline.contains("first"), "outline: {outline}");
+        assert!(outline.contains("detailed instructions"), "outline: {outline}");
+        assert!(outline.contains("extra detail"), "outline: {outline}");
+        assert!(!outline.contains("<p>"), "outline: {outline}");
     }
 
     #[test]
@@ -1328,6 +1421,18 @@ mod tests {
         let text = describe_flow(&flow);
         assert!(text.contains("first"));
         assert!(text.contains("detailed instructions"));
+    }
+
+    #[test]
+    fn clean_flow_preserves_edge_shape() {
+        let mut flow = sample();
+        flow.edges[0].shape = "straight".into();
+        flow.edges[0].bends = vec![(120.0, 100.0)];
+        let clean = clean_flow(&flow).unwrap();
+        assert_eq!(clean.edges[0].shape, "straight");
+        assert_eq!(clean.edges[0].bends, vec![(120.0, 100.0)]);
+        let clean_again = clean_flow(&clean).unwrap();
+        assert_eq!(clean_again, clean);
     }
 }
 

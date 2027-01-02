@@ -3895,6 +3895,7 @@ mod tests {
             loop_edge: false,
             bends: Vec::new(),
             auto_routed: false,
+            shape: String::new(),
         });
         flow.edges.push(FlowEdge {
             id: "e3".into(),
@@ -3905,6 +3906,7 @@ mod tests {
             loop_edge: false,
             bends: Vec::new(),
             auto_routed: false,
+            shape: String::new(),
         });
         flow
     }
@@ -4428,6 +4430,7 @@ mod tests {
             loop_edge: false,
             bends: Vec::new(),
             auto_routed: false,
+            shape: String::new(),
         });
         flow.edges.push(FlowEdge {
             id: "e4".into(),
@@ -4438,6 +4441,7 @@ mod tests {
             loop_edge: true,
             bends: Vec::new(),
             auto_routed: false,
+            shape: String::new(),
         });
         let snapshot = db
             .save_task_flow(TaskFlowInput {

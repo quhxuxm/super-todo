@@ -214,6 +214,8 @@ pub fn ModalHost(
             rsx! {
                 NotesViewerModal {
                     key: "{key}",
+                    eyebrow: "NOTES".to_string(),
+                    title: tr("备注", "Notes").to_string(),
                     html: html,
                     edit_label: tr("编辑任务", "Edit task").to_string(),
                     on_close: on_close,
@@ -354,7 +356,7 @@ fn rich_call(action: &str, command: &str, extra: &str) {
 /// rich notes happens here so headings, lists and links have room to breathe.
 /// Notes can be edited as rich text or as Markdown source.
 #[component]
-fn RichTextEditorModal(
+pub(crate) fn RichTextEditorModal(
     initial: String,
     on_done: EventHandler<String>,
     on_cancel: EventHandler<()>,
@@ -799,7 +801,9 @@ fn NotesField(
 }
 
 #[component]
-fn NotesViewerModal(
+pub(crate) fn NotesViewerModal(
+    eyebrow: String,
+    title: String,
     html: String,
     edit_label: String,
     on_close: EventHandler<()>,
@@ -808,13 +812,13 @@ fn NotesViewerModal(
     let clean = crate::richtext::to_html(&html);
     let close = move |_| on_close.call(());
     rsx! {
-        div { class: "modal-overlay notes-editor-overlay",
+        div { class: "modal-overlay notes-editor-overlay", role: "dialog", aria_label: "{title}",
             div { class: "modal-backdrop", onclick: close }
-            div { class: "modal-card notes-viewer-card", role: "dialog", aria_label: tr("备注", "Notes"),
+            div { class: "modal-card notes-viewer-card",
                 div { class: "modal-head",
                     div {
-                        div { class: "modal-eyebrow", "NOTES" }
-                        h2 { class: "modal-title", {tr("备注", "Notes")} }
+                        div { class: "modal-eyebrow", "{eyebrow}" }
+                        h2 { class: "modal-title", "{title}" }
                     }
                     button {
                         class: "icon-btn modal-close",
@@ -2019,6 +2023,8 @@ fn EditTodoModal(
 
         if viewing_notes() {
             NotesViewerModal {
+                eyebrow: "NOTES".to_string(),
+                title: tr("备注", "Notes").to_string(),
                 html: notes(),
                 edit_label: tr("编辑备注", "Edit notes").to_string(),
                 on_close: move |_| viewing_notes.set(false),
@@ -2406,6 +2412,8 @@ fn CreateTaskModal(
 
         if viewing_notes() {
             NotesViewerModal {
+                eyebrow: "NOTES".to_string(),
+                title: tr("备注", "Notes").to_string(),
                 html: notes(),
                 edit_label: tr("编辑备注", "Edit notes").to_string(),
                 on_close: move |_| viewing_notes.set(false),
@@ -2654,6 +2662,8 @@ fn ListFormModal(
         }
         if viewing_notes() {
             NotesViewerModal {
+                eyebrow: "NOTES".to_string(),
+                title: tr("备注", "Notes").to_string(),
                 html: notes(),
                 edit_label: tr("编辑备注", "Edit notes").to_string(),
                 on_close: move |_| viewing_notes.set(false),
