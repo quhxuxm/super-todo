@@ -881,9 +881,57 @@ impl Database {
             dependencies,
             arrow_direction,
             graph_state: self.setting("graphState")?.unwrap_or_default(),
+            ai_context: self.setting("aiContext")?.unwrap_or_default(),
             ai_runs,
             flows,
         })
+    }
+
+    /// Returns the general AI context persisted in this database.
+    pub fn ai_context(&self) -> Result<String, String> {
+        Ok(self.setting("aiContext")?.unwrap_or_default())
+    }
+
+    /// Imports a legacy general AI context into SQLite without advancing the
+    /// sync revision, so startup migration cannot be mistaken for a local edit
+    /// that should overwrite the repository's remote backup.
+    pub fn import_ai_context(&mut self, context: String) -> Result<(), String> {
+        let clean = context.trim().to_string();
+        if clean.is_empty() || clean.len() > 8000 {
+            return Ok(());
+        }
+        if self.setting("aiContext")?.as_deref() == Some(clean.as_str()) {
+            return Ok(());
+        }
+        let tx = self.conn.transaction().map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('aiContext', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [clean.as_str()],
+        )
+        .map_err(db_error)?;
+        tx.commit().map_err(db_error)
+    }
+
+    /// Updates the general AI context included in every agent prompt. Stored
+    /// in SQLite so it is carried by GitHub backups and profile switches.
+    pub fn set_ai_context(&mut self, context: String) -> Result<AppSnapshot, String> {
+        let clean = context.trim().to_string();
+        if clean.len() > 8000 {
+            return Err(super_todo_core::t("db.ai_context.too_large").to_string());
+        }
+        if self.setting("aiContext")?.as_deref() == Some(clean.as_str()) {
+            return self.snapshot();
+        }
+        let tx = self.conn.transaction().map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('aiContext', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [clean.as_str()],
+        )
+        .map_err(db_error)?;
+        Self::commit_change(tx, true)?;
+        self.snapshot()
     }
 
     // ----------------------------------------------------------- AI actions
@@ -1312,6 +1360,7 @@ impl Database {
                 .collect();
             let pristine = !allocated_ids
                 && snapshot.todos.is_empty()
+                && snapshot.ai_context.is_empty()
                 && snapshot
                     .lists
                     .iter()
@@ -4421,4 +4470,48 @@ mod tests {
         let snapshot = db.snapshot().unwrap();
         assert!(snapshot.flows.is_empty());
     }
+    #[test]
+    fn ai_context_is_persisted_and_travels_with_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("source.db");
+        let mut db = Database::open(&source_path).unwrap();
+        assert_eq!(db.revision().unwrap(), 0);
+        assert!(db.ai_context().unwrap().is_empty());
+
+        let before = db.revision().unwrap();
+        let snapshot = db
+            .set_ai_context("  Always answer in Chinese.  ".into())
+            .unwrap();
+        assert_eq!(snapshot.ai_context, "Always answer in Chinese.");
+        assert_eq!(db.ai_context().unwrap(), "Always answer in Chinese.");
+        assert!(db.revision().unwrap() > before);
+
+        let backup_path = dir.path().join("backup.db");
+        db.export_snapshot(&backup_path).unwrap();
+        let backup = std::fs::read(&backup_path).unwrap();
+
+        let other_path = dir.path().join("other.db");
+        let mut other = Database::open(&other_path).unwrap();
+        assert!(other.snapshot().unwrap().ai_context.is_empty());
+        let (differs, _, _) = other.compare_backup(dir.path(), &backup).unwrap();
+        assert!(differs);
+        let restored = other.restore_backup(dir.path(), &backup).unwrap();
+        assert_eq!(restored.ai_context, "Always answer in Chinese.");
+        assert_eq!(other.ai_context().unwrap(), "Always answer in Chinese.");
+
+        // Startup import must not advance the sync revision: it must never
+        // masquerade as a local edit that overwrites the remote backup.
+        let mut fresh = Database::open(&dir.path().join("fresh.db")).unwrap();
+        let revision = fresh.revision().unwrap();
+        fresh.import_ai_context("Imported legacy context.".into()).unwrap();
+        assert_eq!(fresh.ai_context().unwrap(), "Imported legacy context.");
+        assert_eq!(fresh.revision().unwrap(), revision);
+        let (differs, _, _) = fresh.compare_backup(dir.path(), &backup).unwrap();
+        assert!(differs);
+
+        let cleared = other.set_ai_context(String::new()).unwrap();
+        assert!(cleared.ai_context.is_empty());
+        assert!(other.ai_context().unwrap().is_empty());
+    }
+
 }

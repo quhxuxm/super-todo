@@ -242,10 +242,7 @@ pub fn tick_state(state: &AppState) -> bool {
             {
                 if let Ok(claimed) = db.claim_ai_run(run.id, agent.id) {
                     changed = true;
-                    let general_context = settings
-                        .as_ref()
-                        .map(|settings| settings.ai_context.as_str())
-                        .unwrap_or_default();
+                    let general_context = snapshot.ai_context.as_str();
                     let prompt = build_agent_prompt_for_run(&snapshot, &claimed, general_context);
                     jobs.push((claimed.id, claimed.todo_id, agent, prompt));
                 }

@@ -243,6 +243,22 @@ fn prepare_profile_databases(
     Ok((destination, remove_legacy_main))
 }
 
+/// Moves general AI context saved in legacy `app-settings.json` into SQLite so
+/// it becomes part of the GitHub backup for the active repository.
+fn migrate_legacy_ai_context(
+    db: &mut Database,
+    settings: &mut storage::AppSettings,
+) -> Result<(), String> {
+    let legacy = settings.legacy_ai_context().to_string();
+    if legacy.is_empty() {
+        return Ok(());
+    }
+    if db.ai_context()?.is_empty() {
+        db.import_ai_context(legacy)?;
+    }
+    settings.clear_legacy_ai_context()
+}
+
 /// When only one side moved since the last successful sync, fast-forward it
 /// automatically; otherwise ask the user to pick a winner.
 async fn decide_divergence(
@@ -1404,11 +1420,15 @@ async fn ai_list_all_models() -> std::collections::HashMap<String, storage::Agen
 
 #[tauri::command]
 fn ai_get_agent_settings(state: State<'_, AppState>) -> Result<storage::AiAgentSettings, String> {
-    let settings = state
-        .settings
-        .lock()
-        .map_err(|_| super_todo_core::t("storage.error.unavailable").to_string())?;
-    Ok(settings.ai_agent_settings())
+    let mut view = {
+        let settings = state
+            .settings
+            .lock()
+            .map_err(|_| super_todo_core::t("storage.error.unavailable").to_string())?;
+        settings.ai_agent_settings()
+    };
+    view.ai_context = with_db(&state, |db| db.ai_context())?;
+    Ok(view)
 }
 
 #[tauri::command]
@@ -1416,12 +1436,18 @@ fn ai_save_agent_settings(
     state: State<'_, AppState>,
     input: storage::AiAgentSettings,
 ) -> Result<storage::AiAgentSettings, String> {
+    let context = input.ai_context.trim().to_string();
+    with_db(&state, |db| db.set_ai_context(context.clone()).map(|_| ()))?;
     let mut settings = state
         .settings
         .lock()
         .map_err(|_| super_todo_core::t("storage.error.unavailable").to_string())?;
-    settings.set_ai_agent_settings(input)?;
-    Ok(settings.ai_agent_settings())
+    let mut local = input;
+    local.ai_context = String::new();
+    settings.set_ai_agent_settings(local)?;
+    let mut view = settings.ai_agent_settings();
+    view.ai_context = context;
+    Ok(view)
 }
 
 #[cfg(desktop)]
@@ -1706,7 +1732,7 @@ pub fn run() {
                 .app_config_dir()
                 .unwrap_or_else(|_| default_data_dir.clone());
             std::fs::create_dir_all(&config_dir)?;
-            let settings =
+            let mut settings =
                 storage::AppSettings::load(storage::AppSettings::config_path(&config_dir));
             if let Err(error) = proxy::configure(&settings.proxy_settings()) {
                 eprintln!("[super-todo] invalid proxy settings ignored: {error}");
@@ -1752,10 +1778,11 @@ pub fn run() {
             let (active_db_path, remove_legacy_main) =
                 prepare_profile_databases(&data_dir, &mut sync)
                     .map_err(std::io::Error::other)?;
-            let database = Arc::new(Mutex::new(
-                Database::open(&active_db_path)
-                    .map_err(std::io::Error::other)?,
-            ));
+            let mut database = Database::open(&active_db_path)
+                .map_err(std::io::Error::other)?;
+            migrate_legacy_ai_context(&mut database, &mut settings)
+                .map_err(std::io::Error::other)?;
+            let database = Arc::new(Mutex::new(database));
             if remove_legacy_main {
                 storage::remove_database_files(&storage::db_file(&data_dir));
             }
@@ -2066,4 +2093,32 @@ mod profile_storage_tests {
         assert_eq!(local, storage::db_file(&data_dir));
         assert!(repo.starts_with(data_dir.join("repos")));
     }
+    #[test]
+    fn legacy_ai_context_migrates_into_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = storage::AppSettings::config_path(dir.path());
+        std::fs::write(&config_path, r#"{"aiContext":"Be concise."}"#).unwrap();
+        let mut settings = storage::AppSettings::load(config_path.clone());
+        let db_path = storage::db_file(&storage::data_dir(dir.path()));
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        let revision = db.revision().unwrap();
+
+        migrate_legacy_ai_context(&mut db, &mut settings).unwrap();
+        assert_eq!(db.ai_context().unwrap(), "Be concise.");
+        assert_eq!(db.revision().unwrap(), revision);
+        assert!(settings.legacy_ai_context().is_empty());
+        assert!(storage::AppSettings::load(config_path.clone())
+            .legacy_ai_context()
+            .is_empty());
+
+        // An existing database context wins over a stale legacy copy.
+        db.set_ai_context("From GitHub backup.".into()).unwrap();
+        std::fs::write(&config_path, r#"{"aiContext":"Stale local copy"}"#).unwrap();
+        let mut settings = storage::AppSettings::load(config_path);
+        migrate_legacy_ai_context(&mut db, &mut settings).unwrap();
+        assert_eq!(db.ai_context().unwrap(), "From GitHub backup.");
+        assert!(settings.legacy_ai_context().is_empty());
+    }
 }
+

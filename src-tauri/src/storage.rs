@@ -242,8 +242,26 @@ impl AppSettings {
             enabled: self.ai_agent_enabled,
             agent: self.ai_agent.clone(),
             model: self.ai_agent_model.clone(),
-            ai_context: self.ai_context.clone(),
+            ai_context: String::new(),
         }
+    }
+
+    /// Legacy general context saved before it was moved into SQLite. Read once
+    /// at startup to migrate existing installs into the active database.
+    pub fn legacy_ai_context(&self) -> &str {
+        self.ai_context.as_str()
+    }
+
+    pub fn clear_legacy_ai_context(&mut self) -> Result<(), String> {
+        let previous = std::mem::take(&mut self.ai_context);
+        if previous.is_empty() {
+            return Ok(());
+        }
+        if let Err(error) = self.persist() {
+            self.ai_context = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn proxy_settings(&self) -> ProxySettings {
@@ -296,16 +314,13 @@ impl AppSettings {
         let previous_enabled = self.ai_agent_enabled;
         let previous_agent = self.ai_agent.clone();
         let previous_model = self.ai_agent_model.clone();
-        let previous_context = self.ai_context.clone();
         self.ai_agent_enabled = settings.enabled;
         self.ai_agent = agent;
         self.ai_agent_model = settings.model.trim().to_string();
-        self.ai_context = settings.ai_context.trim().to_string();
         if let Err(error) = self.persist() {
             self.ai_agent_enabled = previous_enabled;
             self.ai_agent = previous_agent;
             self.ai_agent_model = previous_model;
-            self.ai_context = previous_context;
             return Err(error);
         }
         Ok(())
@@ -757,11 +772,23 @@ mod tests {
             enabled: true,
             agent: "opencode".into(),
             model: "anthropic/claude-sonnet-4".into(),
-            ai_context: "Always answer in Chinese.".into(),
+            ai_context: String::new(),
         };
         settings.set_ai_agent_settings(saved.clone()).unwrap();
         let reloaded = AppSettings::load(path);
         assert_eq!(reloaded.ai_agent_settings(), saved);
+
+        // Legacy general context is exposed for one-time migration into SQLite.
+        let legacy_path = dir.path().join("legacy-context.json");
+        std::fs::write(
+            &legacy_path,
+            r#"{"aiContext":"Always answer in Chinese."}"#,
+        )
+        .unwrap();
+        let mut legacy = AppSettings::load(legacy_path.clone());
+        assert_eq!(legacy.legacy_ai_context(), "Always answer in Chinese.");
+        legacy.clear_legacy_ai_context().unwrap();
+        assert!(AppSettings::load(legacy_path).legacy_ai_context().is_empty());
 
         // Old settings stored a shell command template instead of an agent id.
         let legacy_path = dir.path().join("legacy.json");

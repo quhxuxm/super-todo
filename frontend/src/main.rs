@@ -495,6 +495,25 @@ fn App() -> Element {
         }
     });
 
+    // General AI context lives in SQLite and travels with GitHub backups, so
+    // refresh the local copy whenever the active database snapshot changes.
+    use_effect(move || {
+        let Some(data) = snapshot() else {
+            return;
+        };
+        if ai_agent_settings.peek().ai_context == data.ai_context {
+            return;
+        }
+        let mut current = ai_agent_settings.peek().clone();
+        current.ai_context = data.ai_context.clone();
+        ai_agent_settings.set(current);
+        if settings_open() {
+            let mut next = settings_drafts.peek().clone();
+            next.agent.ai_context = data.ai_context;
+            settings_drafts.set(next);
+        }
+    });
+
     use_future(move || async move {
         match api::bootstrap().await {
             Ok(data) => {
@@ -1694,6 +1713,7 @@ fn App() -> Element {
                 Ok(saved) => {
                     ai_agent_settings.set(saved);
                     toast_now(toast, t("mcp.agent.saved"), ToastTone::Success);
+                    auto_sync();
                 }
                 Err(message) => {
                     ai_agent_error.set(Some(message));

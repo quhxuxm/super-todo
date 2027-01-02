@@ -222,6 +222,9 @@ pub struct AppSnapshot {
     /// and the canvas geometry stays independent of the domain model.
     #[serde(default)]
     pub graph_state: String,
+    /// General AI context shared by every agent prompt; travels with backups.
+    #[serde(default)]
+    pub ai_context: String,
     /// AI action execution requests and their recorded results.
     #[serde(default)]
     pub ai_runs: Vec<TaskAiRun>,
